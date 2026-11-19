@@ -1,0 +1,23 @@
+[package]
+name = "pcryoxy-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+autobins = false
+
+[[bin]]
+name = "pcryoxy"
+path = "src/main.rs"
+
+[lib]
+name = "pcryoxy_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+tauri = { version = "=2.12.7", default-features = true , features = [] }
+
+[build-dependencies]
+tauri-build = { version = "=2.7.6", features = [] }

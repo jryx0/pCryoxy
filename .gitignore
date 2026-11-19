@@ -1,0 +1,17 @@
+/target/
+/node_modules/
+/ui/dist/
+/.pnpm-store/
+/crates/tauri-app/gen/android/.gradle/
+/crates/tauri-app/gen/android/**/build/
+/crates/tauri-app/gen/android/local.properties
+/.idea/
+/.vscode/
+/.DS_Store
+*.log
+*.local
+*.p12
+*.keystore
+.env
+.env.*
+!.env.example

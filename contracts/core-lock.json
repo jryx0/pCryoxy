@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "releaseChannel": "stable",
+  "upstream": {
+    "repository": "https://github.com/XTLS/Xray-core",
+    "tag": "v26.11.9",
+    "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+    "publishedAt": "2026-11-09T05:31:16Z"
+  },
+  "bridge": {
+    "name": "pcryoxy-bridge",
+    "version": "0.0.1",
+    "protocol": "pcryoxy.bridge.v1",
+    "status": "baseline-declared",
+    "xrayCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+    "patchSet": []
+  },
+  "assets": [
+    {
+      "platform": "windows",
+      "architecture": "x86_64-msvc",
+      "abi": "none",
+      "filename": "Xray-windows-64.zip",
+      "size": 16697596,
+      "sha256": "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d"
+    },
+    {
+      "platform": "android",
+      "architecture": "arm64-v8a",
+      "abi": "aarch64-linux-android",
+      "filename": "Xray-android-arm64-v8a.zip",
+      "size": 15621040,
+      "sha256": "edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b"
+    },
+    {
+      "platform": "android",
+      "architecture": "x86_64",
+      "abi": "x86_64-linux-android",
+      "filename": "Xray-android-amd64.zip",
+      "size": 16900215,
+      "sha256": "48c266cdb9660dade968814e2f91d84e6aff534b7c3762ca3e385fb8aa475bd8"
+    }
+  ]
+}
