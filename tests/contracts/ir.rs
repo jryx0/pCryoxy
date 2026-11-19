@@ -1,0 +1,385 @@
+use std::num::NonZeroU64;
+
+use core_ir::{
+    Action, AffectedIds, CanonicalNodeKey, CredentialId, DisplayName, Endpoint, FinalMaskOption,
+    Fingerprint, GroupId, InputError, InputFieldError, LinkOptions, Match, Member, Network, Node,
+    NodeId, NodeState, ParsedChange, PortRange, Protocol, ProtocolOptions, ProxyGroup, RoutingRule,
+    RuleId, SecretRef, Security, SecurityOptions, Snapshot, Strategy, TlsOptions, Transport,
+    TransportOptions, VlessEncryption, VlessFlow, VlessOptions, validate_change, validate_snapshot,
+};
+
+fn credential_bytes() -> [u8; 32] {
+    std::array::from_fn(|index| index as u8)
+}
+
+fn base_link() -> LinkOptions {
+    LinkOptions {
+        transport: Transport::WebSocket,
+        security: Security::Tls,
+        sni: Some("Example.COM.".to_owned()),
+        path_or_service_name: Some("/ws".to_owned()),
+        transport_options: TransportOptions::WebSocket {
+            max_early_data: 0,
+            early_data_header: None,
+        },
+        security_options: SecurityOptions::Tls(TlsOptions {
+            alpn: vec!["h2".to_owned()],
+            fingerprint: None,
+            allow_insecure: false,
+        }),
+        final_mask: Some(vec![FinalMaskOption::None]),
+    }
+}
+
+fn node(id: u64, display_name: &str) -> Node {
+    let endpoint = Endpoint::new("Example.COM.", 443).expect("valid endpoint");
+    let link = base_link();
+    let credential_id = CredentialId::from_bytes(credential_bytes());
+    let fingerprint = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: Protocol::Vless,
+        address: endpoint.address(),
+        port: endpoint.port().get(),
+        credential_id: credential_id.as_bytes(),
+        transport: Transport::WebSocket,
+        security: Security::Tls,
+        sni: link.sni.as_deref(),
+        path_or_service_name: link.path_or_service_name.as_deref(),
+    })
+    .expect("valid fingerprint");
+    Node {
+        id: NodeId(id),
+        display_name: DisplayName::new(display_name).expect("valid display name"),
+        endpoint,
+        protocol: Protocol::Vless,
+        options: ProtocolOptions::Vless(VlessOptions {
+            flow: VlessFlow::XtlsRprxVision,
+            encryption: VlessEncryption::None,
+        }),
+        credentials: SecretRef(id + 100),
+        credential_id,
+        link,
+        fingerprint,
+        state: NodeState::Unknown,
+    }
+}
+
+fn snapshot(revision: u64, nodes: Vec<Node>) -> Snapshot {
+    Snapshot {
+        revision: NonZeroU64::new(revision).expect("nonzero revision"),
+        nodes,
+        groups: Vec::new(),
+        rules: Vec::new(),
+    }
+}
+
+fn matches(condition: Network) -> Match {
+    Match {
+        domains: Vec::new(),
+        ips: Vec::new(),
+        ports: Vec::new(),
+        networks: vec![condition],
+        sniff: Vec::new(),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn fingerprint_uses_versioned_length_encoding_and_known_vector() {
+    let credential_id = credential_bytes();
+    let fingerprint = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: Protocol::Vless,
+        address: "example.com",
+        port: 443,
+        credential_id: &credential_id,
+        transport: Transport::WebSocket,
+        security: Security::Tls,
+        sni: Some("example.com"),
+        path_or_service_name: Some("/ws"),
+    })
+    .expect("fingerprint");
+
+    assert_eq!(
+        hex(fingerprint.as_bytes()),
+        "36678812fe9426bbd1e592135228c37f44de05c5817680f3fb6dc195fe3c9e78"
+    );
+}
+
+#[test]
+fn fingerprint_ignores_display_name_and_secret_reference() {
+    let first = node(1, "Tokyo");
+    let mut second = node(1, "Singapore");
+    second.credentials = SecretRef(999);
+
+    assert!(first.fingerprint == second.fingerprint);
+}
+
+#[test]
+fn fingerprint_normalizes_dns_and_maps_absent_path_to_empty_path() {
+    let credential_id = credential_bytes();
+    let absent = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: Protocol::Vless,
+        address: "EXAMPLE.com.",
+        port: 443,
+        credential_id: &credential_id,
+        transport: Transport::Raw,
+        security: Security::Tls,
+        sni: Some("EXAMPLE.com."),
+        path_or_service_name: None,
+    })
+    .expect("absent path");
+    let empty = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: Protocol::Vless,
+        address: "example.com",
+        port: 443,
+        credential_id: &credential_id,
+        transport: Transport::Raw,
+        security: Security::Tls,
+        sni: Some("example.com"),
+        path_or_service_name: Some(""),
+    })
+    .expect("empty path");
+
+    assert!(absent == empty);
+    let unicode = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: Protocol::Vless,
+        address: "bücher.example",
+        port: 443,
+        credential_id: &credential_id,
+        transport: Transport::Raw,
+        security: Security::Tls,
+        sni: Some("BÜCHER.example."),
+        path_or_service_name: None,
+    })
+    .expect("unicode domain");
+    let punycode = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: Protocol::Vless,
+        address: "xn--bcher-kva.example",
+        port: 443,
+        credential_id: &credential_id,
+        transport: Transport::Raw,
+        security: Security::Tls,
+        sni: Some("xn--bcher-kva.example"),
+        path_or_service_name: Some(""),
+    })
+    .expect("punycode domain");
+    assert!(unicode == punycode);
+}
+
+#[test]
+fn rejects_invalid_endpoint_values() {
+    assert!(matches!(
+        Endpoint::new("example.com", 0),
+        Err(InputFieldError::InvalidPort)
+    ));
+    assert!(PortRange::new(0, 443).is_err());
+    assert!(PortRange::new(8443, 443).is_err());
+    assert!(Endpoint::new("bad host", 443).is_err());
+}
+
+#[test]
+fn rejects_missing_node_reference() {
+    let mut candidate = snapshot(1, Vec::new());
+    candidate.groups.push(ProxyGroup {
+        id: GroupId(7),
+        name: "missing".to_owned(),
+        strategy: Strategy::Failover,
+        members: vec![Member::Node(NodeId(404))],
+    });
+
+    assert!(matches!(
+        validate_snapshot(candidate),
+        Err(InputError::MissingNodeReference(NodeId(404)))
+    ));
+}
+
+#[test]
+fn rejects_duplicate_group_member() {
+    let mut candidate = snapshot(1, vec![node(1, "one")]);
+    candidate.groups.push(ProxyGroup {
+        id: GroupId(7),
+        name: "duplicate".to_owned(),
+        strategy: Strategy::RoundRobin,
+        members: vec![Member::Node(NodeId(1)), Member::Node(NodeId(1))],
+    });
+
+    assert!(matches!(
+        validate_snapshot(candidate),
+        Err(InputError::DuplicateGroupMember { .. })
+    ));
+}
+
+#[test]
+fn rejects_every_p0_group_nesting_input() {
+    for nested_id in [GroupId(7), GroupId(99)] {
+        let mut candidate = snapshot(1, vec![node(1, "one")]);
+        candidate.groups.push(ProxyGroup {
+            id: GroupId(7),
+            name: "nested".to_owned(),
+            strategy: Strategy::Failover,
+            members: vec![Member::Group(nested_id)],
+        });
+        assert!(matches!(
+            validate_snapshot(candidate),
+            Err(InputError::NestedGroupNotSupported { .. })
+        ));
+    }
+}
+
+#[test]
+fn rejects_empty_catch_all_before_last_rule() {
+    let valid_node = node(1, "one");
+    let mut candidate = snapshot(1, vec![valid_node]);
+    candidate.rules = vec![
+        RoutingRule {
+            id: RuleId(1),
+            enabled: true,
+            when: Match::default(),
+            action: Action::Node(NodeId(1)),
+        },
+        RoutingRule {
+            id: RuleId(2),
+            enabled: true,
+            when: matches(Network::Tcp),
+            action: Action::Direct,
+        },
+    ];
+
+    assert!(matches!(
+        validate_snapshot(candidate),
+        Err(InputError::CatchAllNotLast { index: 0, .. })
+    ));
+}
+
+#[test]
+fn returns_fingerprint_conflict_for_non_display_semantic_difference() {
+    let current_node = node(1, "original");
+    let current = snapshot(1, vec![current_node]);
+    let mut candidate_node = node(1, "renamed");
+    if let SecurityOptions::Tls(options) = &mut candidate_node.link.security_options {
+        options.alpn = vec!["http/1.1".to_owned()];
+    }
+    let candidate = snapshot(2, vec![candidate_node]);
+
+    assert!(matches!(
+        validate_change(&current, ParsedChange::Replace(candidate)),
+        Err(InputError::FingerprintConflict { .. })
+    ));
+}
+
+#[test]
+fn display_only_change_is_allowed_and_reported_as_affected() {
+    let current = snapshot(1, vec![node(1, "original")]);
+    let candidate = snapshot(2, vec![node(1, "renamed")]);
+
+    let change = validate_change(&current, ParsedChange::Replace(candidate))
+        .expect("display-only change is semantic alias");
+    assert!(
+        change.affected()
+            == &AffectedIds {
+                nodes: vec![NodeId(1)],
+                groups: Vec::new(),
+                rules: Vec::new(),
+            }
+    );
+}
+
+#[test]
+fn validated_storage_round_trip_preserves_parameters_and_rule_order() {
+    let first = node(1, "one");
+    let second = node(2, "two");
+    let mut candidate = snapshot(9, vec![first, second]);
+    candidate.groups.push(ProxyGroup {
+        id: GroupId(11),
+        name: "primary".to_owned(),
+        strategy: Strategy::Failover,
+        members: vec![Member::Node(NodeId(1)), Member::Node(NodeId(2))],
+    });
+    candidate.rules = vec![
+        RoutingRule {
+            id: RuleId(21),
+            enabled: true,
+            when: matches(Network::Udp),
+            action: Action::Group(GroupId(11)),
+        },
+        RoutingRule {
+            id: RuleId(22),
+            enabled: true,
+            when: Match::default(),
+            action: Action::Direct,
+        },
+    ];
+
+    let expected = candidate.clone();
+    let validated = validate_snapshot(candidate).expect("valid snapshot");
+    let stored = validated.into_snapshot();
+    let restored = validate_snapshot(stored).expect("restored snapshot");
+
+    assert!(restored.as_snapshot() == &expected);
+    assert!(
+        restored
+            .as_snapshot()
+            .rules
+            .iter()
+            .map(|rule| rule.id)
+            .collect::<Vec<_>>()
+            == vec![RuleId(21), RuleId(22)]
+    );
+}
+
+#[test]
+fn route_references_and_catch_all_at_the_end_are_valid() {
+    let mut candidate = snapshot(1, vec![node(1, "one")]);
+    candidate.groups.push(ProxyGroup {
+        id: GroupId(7),
+        name: "primary".to_owned(),
+        strategy: Strategy::RoundRobin,
+        members: vec![Member::Node(NodeId(1))],
+    });
+    candidate.rules = vec![
+        RoutingRule {
+            id: RuleId(1),
+            enabled: true,
+            when: matches(Network::Tcp),
+            action: Action::Group(GroupId(7)),
+        },
+        RoutingRule {
+            id: RuleId(2),
+            enabled: true,
+            when: Match::default(),
+            action: Action::Reject,
+        },
+    ];
+    assert!(validate_snapshot(candidate).is_ok());
+}
+
+#[test]
+fn fingerprint_detects_pipe_delimiter_ambiguity() {
+    let credential_id = credential_bytes();
+    let with_pipe = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: Protocol::Vless,
+        address: "example.com",
+        port: 443,
+        credential_id: &credential_id,
+        transport: Transport::Grpc,
+        security: Security::Tls,
+        sni: Some("edge"),
+        path_or_service_name: Some("x|svc"),
+    })
+    .expect("pipe in path is data");
+    let without_pipe = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: Protocol::Vless,
+        address: "example.com",
+        port: 443,
+        credential_id: &credential_id,
+        transport: Transport::Grpc,
+        security: Security::Tls,
+        sni: Some("edge"),
+        path_or_service_name: Some("xsvc"),
+    })
+    .expect("plain path");
+
+    assert!(with_pipe != without_pipe);
+}
