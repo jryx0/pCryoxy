@@ -7,8 +7,10 @@
 - Go：`1.27.4`
 - JDK：Temurin `21.0.13+9-LTS`
 - Android Platform：`37.2`（compile/target API `37`）
-- Android Build-Tools：`37.0.0`
+- Android Build-Tools：`37.0.0`；Tauri/AGP 9.3.1 实际也会解析 `36.0.0`
 - Android NDK：`29.0.14206865`
+- Gradle：`9.6.1`
+- Android Gradle Plugin / Kotlin：`9.3.1` / `2.2.10`
 - Android 最低 API：`24`
 - Android ABI：`arm64-v8a`、`x86_64`
 - Windows：`x86_64-pc-windows-msvc`
