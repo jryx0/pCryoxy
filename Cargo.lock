@@ -415,6 +415,9 @@ dependencies = [
 [[package]]
 name = "core-ir"
 version = "0.1.0"
+dependencies = [
+ "idna",
+]
 
 [[package]]
 name = "cpufeatures"
