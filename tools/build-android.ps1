@@ -20,7 +20,11 @@ if ($env:HTTPS_PROXY) {
 $repo = Join-Path $PSScriptRoot ".."
 Push-Location $repo
 try {
-  & ".\node_modules\.bin\pnpm.cmd" install --frozen-lockfile
+  if (Test-Path ".\node_modules\.bin\pnpm.cmd") {
+    & ".\node_modules\.bin\pnpm.cmd" install --frozen-lockfile
+  } else {
+    corepack pnpm install --frozen-lockfile
+  }
   if ($LASTEXITCODE -ne 0) { throw "pnpm install failed: $LASTEXITCODE" }
 
   Push-Location ".\crates\tauri-app"
