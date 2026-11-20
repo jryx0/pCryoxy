@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+package pcryoxy.bridge.v1;
+
+import "common/serial/typed_message.proto";
+
+service Control {
+  rpc QueryState(QueryStateRequest) returns (QueryStateResponse);
+  rpc ReplaceRoutes(ReplaceRoutesRequest) returns (CommitReceipt);
+  rpc ReloadGeo(ReloadGeoRequest) returns (CommitReceipt);
+  rpc Rollback(RollbackRequest) returns (CommitReceipt);
+  rpc QueryOperation(QueryOperationRequest) returns (QueryOperationResponse);
+  rpc ReleaseRollbackPoint(ReleaseRollbackPointRequest) returns (ReleaseRollbackPointResponse);
+}
+
+message OpHeader {
+  string operation_id = 1;
+  string instance_id = 2;
+  uint64 expected_epoch = 3;
+}
+
+message QueryStateRequest {
+  optional string instance_id = 1;
+}
+
+message QueryStateResponse {
+  string instance_id = 1;
+  uint64 epoch = 2;
+  uint64 revision = 3;
+  string geo_version = 4;
+  string bridge_version = 5;
+  string core_version = 6;
+  repeated string capabilities = 7;
+  string outbound_tag_digest = 8;
+}
+
+message Override {
+  string balancer_tag = 1;
+  string target = 2;
+}
+
+message ReplaceRoutesRequest {
+  OpHeader header = 1;
+  xray.common.serial.TypedMessage router_config = 2;
+  repeated Override desired_overrides = 3;
+}
+
+message ReloadGeoRequest {
+  OpHeader header = 1;
+  string asset_version_id = 2;
+  uint64 snapshot_revision = 3;
+}
+
+message RollbackRequest {
+  OpHeader header = 1;
+  string retained_version_id = 2;
+}
+
+enum ApplyEffect {
+  APPLY_EFFECT_UNSPECIFIED = 0;
+  APPLIED = 1;
+  UNCHANGED = 2;
+  ROLLED_BACK = 3;
+}
+
+message CommitReceipt {
+  string instance_id = 1;
+  uint64 epoch = 2;
+  uint64 revision = 3;
+  string geo_version = 4;
+  string retained_version_id = 5;
+  ApplyEffect effect = 6;
+}
+
+message QueryOperationRequest {
+  string operation_id = 1;
+}
+
+enum OperationState {
+  OPERATION_STATE_UNSPECIFIED = 0;
+  NOT_SEEN = 1;
+  RUNNING = 2;
+  OPERATION_APPLIED = 3;
+  FAILED = 4;
+  OPERATION_ROLLED_BACK = 5;
+  UNKNOWN = 6;
+}
+
+message QueryOperationResponse {
+  OperationState state = 1;
+  optional CommitReceipt receipt = 2;
+}
+
+message ReleaseRollbackPointRequest {
+  string retained_version_id = 1;
+}
+
+message ReleaseRollbackPointResponse {}

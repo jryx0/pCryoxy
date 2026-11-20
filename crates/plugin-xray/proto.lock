@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "repository": "https://github.com/XTLS/Xray-core",
+    "tag": "v26.11.9",
+    "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+    "license": "MPL-2.0"
+  },
+  "protoc": {
+    "release": "https://github.com/protocolbuffers/protobuf/releases/tag/v29.5",
+    "asset": "protoc-29.5-win64.zip",
+    "bytes": 3189582,
+    "sha256": "633d3e555fc97f0a1f55b4adb03256cd94b8059e51e7abbae98ff39e58a9dfa5",
+    "sha256Provenance": "local-observed",
+    "license": "BSD-3-Clause",
+    "versionOutput": "libprotoc 29.5",
+    "command": [
+      "--proto_path=crates/plugin-xray/proto",
+      "--proto_path=native/xray-bridge",
+      "--include_imports",
+      "--descriptor_set_out=crates/plugin-xray/proto/descriptor.pb",
+      "crates/plugin-xray/proto/app/proxyman/command/command.proto",
+      "crates/plugin-xray/proto/app/router/command/command.proto",
+      "native/xray-bridge/core_control.proto"
+    ]
+  },
+  "files": [
+    { "path": "crates/plugin-xray/proto/app/proxyman/command/command.proto", "sha256": "4b3e4e9ad1488af54429ef6a3948fc4d527033a526280d708e389883e264e7b0" },
+    { "path": "crates/plugin-xray/proto/app/router/command/command.proto", "sha256": "5fc67f46a676e0c3cbfe451fdcf73b8ecf3181aab435bd5f2c6914402a4684ae" },
+    { "path": "crates/plugin-xray/proto/common/serial/typed_message.proto", "sha256": "e0d8b7fdc4557eae7c628130d909ad648e89f2f7bab68f44bdf8ddae08e1c711" },
+    { "path": "crates/plugin-xray/proto/common/protocol/user.proto", "sha256": "33e5c5ea3cbf330e7c526c6b0c93bc8f07a3f8b4cad579bf50698e3c544270e5" },
+    { "path": "crates/plugin-xray/proto/core/config.proto", "sha256": "312ef0a4a9add73bbc044eab8864025fd8452ede49e7687fe75cccb17a749394" },
+    { "path": "crates/plugin-xray/proto/common/net/network.proto", "sha256": "c7b4623d176f5cf63995df8fa225f72fe8ffd03725df786764e5f5a5660d299b" },
+    { "path": "crates/plugin-xray/proto/LICENSE", "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5" },
+    { "path": "native/xray-bridge/core_control.proto", "sha256": "219b73833e9d369e5a47f6aa0ff16648d210b20b448e7a8dc461b263b17e6a33" }
+  ],
+  "descriptor": {
+    "path": "crates/plugin-xray/proto/descriptor.pb",
+    "sha256": "7aa1dc216b86f9ee871ce080b84a884064e2aa7842054167bb96ccc3bf04123b"
+  },
+  "typescript": {
+    "generatorDependency": "ts-rs 12.0.1",
+    "command": "cargo run -p plugin-sdk --example generate_types --features typescript --locked -- --check ui/src/api/generated.ts",
+    "files": [
+      { "path": "crates/plugin-sdk/src/public_dto.rs", "sha256": "af70a877a6e222549e89cbdefcdf19421535d68abbaff65b677a91bc195d9501" },
+      { "path": "crates/plugin-sdk/examples/generate_types.rs", "sha256": "219993ec2a9cce3337653b1b641b8a8ee642631349429f96c1e8a48cce3d3cb6" },
+      { "path": "ui/src/api/generated.ts", "sha256": "b189360cdfacd43443a2f6ece9aae3c276cc2845919c72cb0b13b23ac80565ec" }
+    ]
+  },
+  "methods": [
+    "/xray.app.proxyman.command.HandlerService/AddInbound",
+    "/xray.app.proxyman.command.HandlerService/RemoveInbound",
+    "/xray.app.proxyman.command.HandlerService/AlterInbound",
+    "/xray.app.proxyman.command.HandlerService/ListInbounds",
+    "/xray.app.proxyman.command.HandlerService/GetInboundUsers",
+    "/xray.app.proxyman.command.HandlerService/GetInboundUsersCount",
+    "/xray.app.proxyman.command.HandlerService/AddOutbound",
+    "/xray.app.proxyman.command.HandlerService/RemoveOutbound",
+    "/xray.app.proxyman.command.HandlerService/AlterOutbound",
+    "/xray.app.proxyman.command.HandlerService/ListOutbounds",
+    "/xray.app.router.command.RoutingService/SubscribeRoutingStats",
+    "/xray.app.router.command.RoutingService/TestRoute",
+    "/xray.app.router.command.RoutingService/GetBalancerInfo",
+    "/xray.app.router.command.RoutingService/OverrideBalancerTarget",
+    "/xray.app.router.command.RoutingService/AddRule",
+    "/xray.app.router.command.RoutingService/RemoveRule",
+    "/xray.app.router.command.RoutingService/ListRule",
+    "/pcryoxy.bridge.v1.Control/QueryState",
+    "/pcryoxy.bridge.v1.Control/ReplaceRoutes",
+    "/pcryoxy.bridge.v1.Control/ReloadGeo",
+    "/pcryoxy.bridge.v1.Control/Rollback",
+    "/pcryoxy.bridge.v1.Control/QueryOperation",
+    "/pcryoxy.bridge.v1.Control/ReleaseRollbackPoint"
+  ]
+}
