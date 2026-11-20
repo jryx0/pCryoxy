@@ -74,8 +74,16 @@
       "native/xray-bridge/core_control.proto"
     ],
     "outputs": [
-      "native/xray-bridge/core_control.pb.go",
-      "native/xray-bridge/core_control_grpc.pb.go"
+      {
+        "path": "native/xray-bridge/core_control.pb.go",
+        "bytes": 32541,
+        "sha256": "f6e3cf3a4e2ee59656b35ed43d01a3eae29c0167f9c7706a2c72851a7f5bd548"
+      },
+      {
+        "path": "native/xray-bridge/core_control_grpc.pb.go",
+        "bytes": 12368,
+        "sha256": "c151d7d3041bc85251b982b809108c6e359d8e2bd87262096783235345c81df9"
+      }
     ]
   },
   "typescript": {
