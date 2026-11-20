@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core-ir", "crates/plugin-sdk", "crates/tauri-app"]
+members = ["crates/core-ir", "crates/plugin-sdk", "crates/secure-store", "crates/tauri-app"]
 resolver = "3"
 
 [workspace.package]
