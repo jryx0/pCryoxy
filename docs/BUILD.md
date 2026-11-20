@@ -46,6 +46,13 @@ Android 构建优先使用 Tauri CLI。若 Windows 未启用 Developer Mode，�
 ./tools/build-linux
 ```
 
-当前 WSL 缺少 Linux Rust/Cargo 和 C 编译器，尚未实际运行 release 构建。已在 Windows 上使用 `cargo tree --locked --offline -p core-ir -p plugin-sdk --edges normal` 检查默认库依赖树，不含 Tauri、GTK 或 WebKitGTK；这是源码依赖审计，不是 Linux 产物的动态依赖检查。项目的 `pcryoxy` 可执行目标仍依赖 Tauri，不纳入此无桌面构建。
+2026-11-20 在上述 WSL 环境中，使用隔离安装的 Rust 1.100.0 与单次显式配置的 Zig 0.16.0 `cc` 包装器，实际执行 `./tools/build-linux` 成功，退出 0：
+
+| 产物 | 大小（字节） | SHA-256 |
+|---|---:|---|
+| `target/x86_64-unknown-linux-gnu/release/libcore_ir.rlib` | 809112 | `8389d5fc5fc77435643eef2012eb216e3349a1cbee41491ec5be1d0141d4be52` |
+| `target/x86_64-unknown-linux-gnu/release/libplugin_sdk.rlib` | 3443972 | `46bb3920f2263e62cdca35088c438b926401bb69d31b1f16dea9e3c44d7a9109` |
+
+上述结果来自提交 `95e0efca6770f51b5f1d4e62599ccc042ac4e2f8`；本次使用的 Zig wrapper、工具链和缓存均不进入仓库或发布物。`Cargo.lock` 构建前后 SHA-256 均为 `3e698bce0b5a664426302483b12ffa09ec911bb52287d1b575dbb5ceba52c119`。两个输出都是 `ar` 格式的 Rust 库，而不是运行时 ELF。构建过程中另有 11 个仅用于构建的 ELF；逐个用 `readelf` 和 `ldd` 检查，动态依赖未发现 Tauri、GTK 或 WebKitGTK。该环境未安装系统 `cc`，因此本次通过临时 wrapper 提供 `cc`，而非变更全局或项目默认 linker；缺少 host `cc` 时构建入口返回 10。Linux 依赖树也未发现这些 GUI 依赖。项目的 `pcryoxy` 可执行目标依赖 Tauri，不纳入此无桌面构建。
 
 构建只证明工具链、空壳与打包可复现；不代表代理互通、真机权限、TUN、DNS、升级或系统代理验收通过。

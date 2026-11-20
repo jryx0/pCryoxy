@@ -13,6 +13,7 @@ fail() {
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] ||
     fail 10 "Linux x86_64 is required"
 command -v sha256sum >/dev/null 2>&1 || fail 10 "missing tool: sha256sum"
+command -v cc >/dev/null 2>&1 || fail 10 "missing tool: cc (host build linker)"
 
 if command -v rustup >/dev/null 2>&1; then
     run_rust() { rustup run "$version" "$@"; }
