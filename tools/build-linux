@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+target=x86_64-unknown-linux-gnu
+version=1.100.0
+
+fail() {
+    printf '%s\n' "$2" >&2
+    exit "$1"
+}
+
+[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] ||
+    fail 10 "Linux x86_64 is required"
+command -v sha256sum >/dev/null 2>&1 || fail 10 "missing tool: sha256sum"
+
+if command -v rustup >/dev/null 2>&1; then
+    run_rust() { rustup run "$version" "$@"; }
+else
+    command -v rustc >/dev/null 2>&1 || fail 10 "missing tool: rustc"
+    command -v cargo >/dev/null 2>&1 || fail 10 "missing tool: cargo"
+    run_rust() { "$@"; }
+fi
+
+rust_version=$(run_rust rustc --version) || fail 10 "Rust $version is unavailable"
+case "$rust_version" in
+    "rustc $version "*) ;;
+    *) fail 10 "expected Rust $version; found $rust_version" ;;
+esac
+run_rust cargo --version || fail 10 "cargo is unavailable"
+target_libdir=$(run_rust rustc --print target-libdir --target "$target") ||
+    fail 10 "Rust target $target is unavailable"
+[ -d "$target_libdir" ] || fail 10 "Rust target $target is not installed"
+
+cd "$root"
+printf 'Building core-ir and plugin-sdk: target=%s mode=release offline\n' "$target"
+run_rust cargo build --locked --offline --release --target "$target" \
+    --target-dir "$root/target" -p core-ir -p plugin-sdk ||
+    fail 20 "Linux library build failed"
+
+core="target/$target/release/libcore_ir.rlib"
+sdk="target/$target/release/libplugin_sdk.rlib"
+[ -f "$core" ] && [ -f "$sdk" ] || fail 30 "expected library artifacts are missing"
+sha256sum "$core" "$sdk" > "target/$target/release/SHA256SUMS-pcryoxy-libraries" ||
+    fail 30 "artifact checksum generation failed"
+sha256sum -c "target/$target/release/SHA256SUMS-pcryoxy-libraries" ||
+    fail 30 "artifact checksum verification failed"
+cat "target/$target/release/SHA256SUMS-pcryoxy-libraries" ||
+    fail 30 "artifact checksum output failed"

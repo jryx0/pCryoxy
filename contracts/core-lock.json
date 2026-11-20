@@ -17,6 +17,15 @@
   },
   "assets": [
     {
+      "platform": "linux",
+      "architecture": "x86_64",
+      "abi": "unknown",
+      "filename": "Xray-linux-64.zip",
+      "source": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip",
+      "size": 16754078,
+      "sha256": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+    },
+    {
       "platform": "windows",
       "architecture": "x86_64-msvc",
       "abi": "none",
