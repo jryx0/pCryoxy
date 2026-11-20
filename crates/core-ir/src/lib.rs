@@ -17,6 +17,6 @@ pub use routing::{
     SniffProtocol,
 };
 pub use validated::{
-    AffectedIds, InputError, ParsedChange, Snapshot, ValidatedChange, ValidatedSnapshot,
-    validate_change, validate_snapshot,
+    AffectedIds, InputError, ParsedChange, Snapshot, StoredSnapshot, ValidatedChange,
+    ValidatedSnapshot, validate_change, validate_snapshot,
 };

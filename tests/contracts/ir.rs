@@ -72,6 +72,13 @@ fn snapshot(revision: u64, nodes: Vec<Node>) -> Snapshot {
     }
 }
 
+fn snapshot_with_rules(revision: u64, node: Node, rules: Vec<RoutingRule>) -> Snapshot {
+    Snapshot {
+        rules,
+        ..snapshot(revision, vec![node])
+    }
+}
+
 fn matches(condition: Network) -> Match {
     Match {
         domains: Vec::new(),
@@ -84,6 +91,20 @@ fn matches(condition: Network) -> Match {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn refresh_fingerprint(node: &mut Node) {
+    node.fingerprint = Fingerprint::compute(&CanonicalNodeKey {
+        protocol: node.protocol,
+        address: node.endpoint.address(),
+        port: node.endpoint.port().get(),
+        credential_id: node.credential_id.as_bytes(),
+        transport: node.link.transport,
+        security: node.link.security,
+        sni: node.link.sni.as_deref(),
+        path_or_service_name: node.link.path_or_service_name.as_deref(),
+    })
+    .expect("valid refreshed fingerprint");
 }
 
 #[test]
@@ -270,6 +291,65 @@ fn returns_fingerprint_conflict_for_non_display_semantic_difference() {
 }
 
 #[test]
+fn equivalent_sni_representations_do_not_conflict() {
+    let mut current_node = node(1, "current");
+    let mut candidate_node = node(1, "candidate");
+    for (current_sni, candidate_sni) in [
+        ("EXAMPLE.com.", "example.com"),
+        ("BÜCHER.example.", "xn--bcher-kva.example"),
+    ] {
+        current_node.link.sni = Some(current_sni.to_owned());
+        candidate_node.link.sni = Some(candidate_sni.to_owned());
+        refresh_fingerprint(&mut current_node);
+        refresh_fingerprint(&mut candidate_node);
+        let current = snapshot(1, vec![current_node.clone()]);
+        let candidate = snapshot(2, vec![candidate_node.clone()]);
+
+        validate_change(&current, ParsedChange::Replace(candidate))
+            .expect("equivalent SNI representations");
+    }
+}
+
+#[test]
+fn reordered_rules_are_reported_as_affected_and_same_order_is_not() {
+    let mut current = snapshot(1, vec![node(1, "one")]);
+    let first = RoutingRule {
+        id: RuleId(1),
+        enabled: true,
+        when: matches(Network::Tcp),
+        action: Action::Reject,
+    };
+    let second = RoutingRule {
+        id: RuleId(2),
+        enabled: true,
+        when: matches(Network::Tcp),
+        action: Action::Node(NodeId(1)),
+    };
+    current.rules = vec![first.clone(), second.clone()];
+
+    let unchanged = validate_change(
+        &current,
+        ParsedChange::Replace(snapshot_with_rules(
+            2,
+            node(1, "one"),
+            vec![first.clone(), second.clone()],
+        )),
+    )
+    .expect("same rule order");
+    assert!(unchanged.affected().rules.is_empty());
+
+    let reordered = validate_change(
+        &current,
+        ParsedChange::Replace(snapshot_with_rules(3, node(1, "one"), vec![second, first])),
+    )
+    .expect("new rule order");
+    assert!(
+        reordered.affected().rules == vec![RuleId(2), RuleId(1)],
+        "all rules whose execution positions changed must be affected"
+    );
+}
+
+#[test]
 fn display_only_change_is_allowed_and_reported_as_affected() {
     let current = snapshot(1, vec![node(1, "original")]);
     let candidate = snapshot(2, vec![node(1, "renamed")]);
@@ -287,7 +367,7 @@ fn display_only_change_is_allowed_and_reported_as_affected() {
 }
 
 #[test]
-fn validated_storage_round_trip_preserves_parameters_and_rule_order() {
+fn independent_storage_round_trip_preserves_parameters_groups_and_rule_order() {
     let first = node(1, "one");
     let second = node(2, "two");
     let mut candidate = snapshot(9, vec![first, second]);
@@ -314,8 +394,10 @@ fn validated_storage_round_trip_preserves_parameters_and_rule_order() {
 
     let expected = candidate.clone();
     let validated = validate_snapshot(candidate).expect("valid snapshot");
-    let stored = validated.into_snapshot();
-    let restored = validate_snapshot(stored).expect("restored snapshot");
+    let stored = validated.to_stored();
+    drop(validated);
+    let restored_snapshot = stored.restore().expect("restore from independent storage");
+    let restored = validate_snapshot(restored_snapshot).expect("restored snapshot");
 
     assert!(restored.as_snapshot() == &expected);
     assert!(

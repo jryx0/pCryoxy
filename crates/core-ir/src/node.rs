@@ -355,12 +355,20 @@ impl Node {
         })
     }
 
-    pub(crate) fn same_non_display_semantics(&self, other: &Self) -> bool {
-        self.endpoint == other.endpoint
+    pub(crate) fn same_non_display_semantics(&self, other: &Self) -> Result<bool, InputFieldError> {
+        let self_sni = self.link.normalized_sni()?;
+        let other_sni = other.link.normalized_sni()?;
+        Ok(self.endpoint == other.endpoint
             && self.protocol == other.protocol
             && self.options == other.options
             && self.credential_id == other.credential_id
-            && self.link == other.link
+            && self.link.transport == other.link.transport
+            && self.link.security == other.link.security
+            && self_sni == other_sni
+            && self.link.path_or_service_name == other.link.path_or_service_name
+            && self.link.transport_options == other.link.transport_options
+            && self.link.security_options == other.link.security_options
+            && self.link.final_mask == other.link.final_mask)
     }
 }
 
