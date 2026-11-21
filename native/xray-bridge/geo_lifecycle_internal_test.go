@@ -61,10 +61,14 @@ func TestPC04UnregisterAndCloseReleaseGeoCandidates(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				registry.Close()
+				if err := registry.Close(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			assertGeoReleased(t, geo)
-			registry.Close()
+			if err := registry.Close(); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
@@ -77,7 +81,11 @@ func TestPC04PublishedGeoLeaseTransfersToRouteView(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = r.Close() })
 	registry := NewRegisteredGeo(r)
-	t.Cleanup(registry.Close)
+	t.Cleanup(func() {
+		if err := registry.Close(); err != nil {
+			t.Errorf("close Geo registry: %v", err)
+		}
+	})
 
 	first := lifecycleGeoRoot(t, "first", "first.invalid", 1)
 	second := lifecycleGeoRoot(t, "second", "second.invalid", 2)

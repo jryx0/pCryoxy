@@ -24,6 +24,7 @@ type Runtime struct {
 	outbounds  outbound.Manager
 	instance   string
 	authorize  func(context.Context) bool
+	available  func() bool
 	writes     sync.Mutex
 	points     map[string]*router.RetainedRoutes
 	mu         sync.Mutex
@@ -34,7 +35,7 @@ type Runtime struct {
 	geo        *RegisteredGeo
 }
 
-func registerRuntime(server grpc.ServiceRegistrar, instance *core.Instance, authorize func(context.Context) bool, geo *RegisteredGeo) (*Runtime, error) {
+func registerRuntime(server grpc.ServiceRegistrar, instance *core.Instance, authorize func(context.Context) bool, available func() bool, geo *RegisteredGeo) (*Runtime, error) {
 	if server == nil || instance == nil || authorize == nil {
 		return nil, status.Error(codes.InvalidArgument, "registrar, core and authorization required")
 	}
@@ -46,14 +47,18 @@ func registerRuntime(server grpc.ServiceRegistrar, instance *core.Instance, auth
 	if instance.GetFeature((*commander.Commander)(nil)) != nil {
 		return nil, status.Error(codes.FailedPrecondition, "disable the independent Xray commander before registering Control")
 	}
-	s := &Runtime{router: r, outbounds: o, instance: rand.Text(), authorize: authorize, geo: geo,
+	s := &Runtime{router: r, outbounds: o, instance: rand.Text(), authorize: authorize, available: available, geo: geo,
 		points: make(map[string]*router.RetainedRoutes), operations: make(map[string]*operation)}
-	RegisterControlServer(server, s)
+	checked := &checkedServiceRegistrar{delegate: server}
+	RegisterControlServer(checked, s)
 	rs := &runtimeRouting{Runtime: s, RoutingServiceServer: command.NewRoutingServer(r, nil)}
-	command.RegisterRoutingServiceServer(server, rs)
+	command.RegisterRoutingServiceServer(checked, rs)
 	compat := command.RoutingService_ServiceDesc
 	compat.ServiceName = "v2ray.core.app.router.command.RoutingService"
-	server.RegisterService(&compat, rs)
+	checked.RegisterService(&compat, rs)
+	if checked.Failed() {
+		return nil, status.Error(codes.Internal, "control service registration failed")
+	}
 	return s, nil
 }
 
@@ -148,28 +153,45 @@ func (s *runtimeRouting) OverrideBalancerTarget(ctx context.Context, req *comman
 }
 
 func (s *Runtime) check(ctx context.Context) error {
+	s.mu.Lock()
+	closed := s.closed
+	available := s.available
+	s.mu.Unlock()
+	if closed || available != nil && !available() {
+		return status.Error(codes.Unavailable, "control unavailable")
+	}
 	if !s.authorize(ctx) {
 		return status.Error(codes.PermissionDenied, "management authorization required")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return status.Error(codes.Unavailable, "control closed")
+		return status.Error(codes.Unavailable, "control unavailable")
 	}
 	return nil
 }
 
-func (s *Runtime) Close() {
+func (s *Runtime) Close() error {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	s.closed = true
 	s.mu.Unlock()
-	if s.geo != nil {
-		s.geo.Close()
-	}
+	var errs []error
 	for id, point := range s.points {
-		point.Close()
+		errs = append(errs, callCleanup("rollback point", func() error {
+			point.Close()
+			return nil
+		}))
 		delete(s.points, id)
 	}
+	if s.geo != nil {
+		errs = append(errs, callCleanup("Geo registry", s.geo.Close))
+	}
+	s.geo = nil
+	return joinCleanupError(errs...)
 }

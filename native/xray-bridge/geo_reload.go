@@ -25,46 +25,96 @@ type GeoRoot struct {
 
 // RegisterRuntime owns the validated core and mounts its management APIs on a
 // caller-owned private transport. It never adopts an externally built core.
-func RegisterRuntime(server grpc.ServiceRegistrar, config *core.Config, initial GeoRoot, authorize func(context.Context) bool) (*Runtime, func() error, error) {
-	if server == nil || authorize == nil {
+func RegisterRuntime(server grpc.ServiceRegistrar, config *core.Config, initial GeoRoot, authorize func(context.Context) bool, availability ...func() bool) (runtime *Runtime, stop func() error, resultErr error) {
+	if server == nil || authorize == nil || len(availability) > 1 {
 		return nil, nil, status.Error(codes.InvalidArgument, "registrar and authorization required")
+	}
+	var available func() bool
+	if len(availability) == 1 {
+		if availability[0] == nil {
+			return nil, nil, status.Error(codes.InvalidArgument, "runtime availability check required")
+		}
+		available = availability[0]
 	}
 	if config != nil {
 		config = proto.CloneOf(config)
 	}
 	if err := ValidateRestrictedProfile(config, initial); err != nil {
-		return nil, nil, err
+		return nil, nil, newRuntimeStartError(RuntimeStartStageProfile, err)
 	}
-	g := NewRegisteredGeo(nil)
+	var g *RegisteredGeo
+	var x *core.Instance
+	var registered *Runtime
+	cleaned := false
+	cleanup := func() error {
+		if cleaned {
+			return nil
+		}
+		cleaned = true
+		var errs []error
+		if registered != nil {
+			errs = append(errs, callCleanup("runtime", registered.Close))
+		} else if g != nil {
+			errs = append(errs, callCleanup("Geo registry", g.Close))
+		}
+		if x != nil {
+			errs = append(errs, callCleanup("Xray core", x.Close))
+		}
+		return joinCleanupError(errs...)
+	}
+	fail := func(stage RuntimeStartStage, err error) error {
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			return newRuntimeStartError(RuntimeStartStageInternal, status.Error(codes.Internal, "runtime cleanup failed"))
+		}
+		return newRuntimeStartError(stage, err)
+	}
+	defer func() {
+		if recover() != nil {
+			runtime = nil
+			stop = nil
+			if cleanupErr := cleanup(); cleanupErr != nil {
+				resultErr = newRuntimeStartError(RuntimeStartStageInternal, status.Error(codes.Internal, "runtime initialization and cleanup failed"))
+			} else {
+				resultErr = newRuntimeStartError(RuntimeStartStageInternal, status.Error(codes.Internal, "runtime initialization failed"))
+			}
+		}
+	}()
+
+	g = NewRegisteredGeo(nil)
 	if err := g.Register(context.Background(), initial.ID, initial.Directory, initial.SHA256); err != nil {
-		return nil, nil, err
+		return nil, nil, fail(RuntimeStartStageGeo, err)
 	}
-	x, err := core.New(config)
+	var err error
+	x, err = core.New(config)
 	if err != nil {
-		g.Close()
-		return nil, nil, status.Error(codes.FailedPrecondition, "isolated Geo profile failed to initialize")
-	}
-	fail := func(err error) (*Runtime, func() error, error) {
-		g.Close()
-		_ = x.Close()
-		return nil, nil, err
+		return nil, nil, fail(RuntimeStartStageCoreCreate, status.Error(codes.FailedPrecondition, "isolated Geo profile failed to initialize"))
 	}
 	if err := x.Start(); err != nil {
-		return fail(status.Error(codes.FailedPrecondition, "isolated Geo profile failed to start"))
+		return nil, nil, fail(RuntimeStartStageCoreStart, status.Error(codes.FailedPrecondition, "isolated Geo profile failed to start"))
 	}
 	r := x.GetFeature(routing.RouterType()).(*router.Router)
 	g.router = r
 	epoch, revision, _ := r.RouteState()
 	point, err := g.PublishScoped(initial.ID, epoch, revision)
 	if err != nil {
-		return fail(err)
+		if point != nil {
+			point.Close()
+		}
+		return nil, nil, fail(RuntimeStartStageInitialPublish, err)
 	}
 	point.Close()
-	s, err := registerRuntime(server, x, authorize, g)
+	s, err := registerRuntime(server, x, authorize, available, g)
 	if err != nil {
-		return fail(err)
+		return nil, nil, fail(RuntimeStartStageServiceRegister, err)
 	}
-	return s, func() error { s.Close(); return x.Close() }, nil
+	registered = s
+	var stopOnce sync.Once
+	var stopErr error
+	stop = func() error {
+		stopOnce.Do(func() { stopErr = cleanup() })
+		return stopErr
+	}
+	return s, stop, nil
 }
 
 func (s *Runtime) RegisterGeoRoot(ctx context.Context, root GeoRoot) error {
@@ -173,16 +223,16 @@ func (g *RegisteredGeo) PublishScoped(id string, expected, revision uint64) (*ro
 }
 
 // Close drops the registration table's references, not published views.
-func (g *RegisteredGeo) Close() {
+func (g *RegisteredGeo) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	var errs []error
 	for _, assets := range g.assets {
-		if err := assets.Close(); err != nil {
-			panic(err)
-		}
+		errs = append(errs, callCleanup("Geo assets", assets.Close))
 	}
 	g.assets = nil
 	g.used = nil
+	return joinCleanupError(errs...)
 }
 
 func (s *Runtime) ReloadGeo(ctx context.Context, req *ReloadGeoRequest) (*CommitReceipt, error) {

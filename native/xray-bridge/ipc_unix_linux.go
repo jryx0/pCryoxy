@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -77,11 +79,23 @@ func UnixPeerUID(ctx context.Context) (uint32, bool) {
 	return auth.uid, true
 }
 
-func ListenPrivateUnix(path string) (net.Listener, error) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return nil, errors.New("absolute clean Unix socket path required")
+func ValidatePrivateUnixPath(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(path) == 0 || len(path) > 4096 || strings.ContainsRune(path, '\x00') {
+		return errors.New("absolute clean Unix socket path required")
 	}
-	info, err := os.Lstat(filepath.Dir(path))
+	return nil
+}
+
+func ListenPrivateUnix(path string) (net.Listener, error) {
+	if err := ValidatePrivateUnixPath(path); err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil || resolvedDir != dir {
+		return nil, errors.New("Unix socket directory path must not contain symlinks")
+	}
+	info, err := os.Lstat(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -98,9 +112,45 @@ func ListenPrivateUnix(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	fail := func(err error) (net.Listener, error) {
+	unixListener, ok := listener.(*net.UnixListener)
+	if !ok {
 		_ = listener.Close()
+		return nil, errors.New("Unix socket listener type mismatch")
+	}
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			return nil, errors.Join(err, closeErr)
+		}
 		return nil, err
+	}
+	socketRef := os.NewFile(uintptr(fd), path)
+	if socketRef == nil {
+		return nil, errors.Join(errors.New("failed to retain Unix socket path identity"), unix.Close(fd), listener.Close())
+	}
+	created, err := socketRef.Stat()
+	if err != nil {
+		return nil, errors.Join(err, socketRef.Close(), listener.Close())
+	}
+	stat, ok = created.Sys().(*syscall.Stat_t)
+	if !ok || created.Mode()&os.ModeSocket == 0 || stat.Uid != uint32(os.Getuid()) {
+		return nil, errors.Join(errors.New("Unix socket must be owned by the service UID"), socketRef.Close(), listener.Close())
+	}
+	unixListener.SetUnlinkOnClose(false)
+	private := &privateUnixListener{Listener: listener, path: path, created: created, socketRef: socketRef}
+	fail := func(err error) (net.Listener, error) {
+		if cleanupErr := private.Close(); cleanupErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("close partially initialized Unix listener: %w", cleanupErr))
+		}
+		return nil, err
+	}
+	pathInfo, err := os.Lstat(path)
+	if err != nil {
+		return fail(err)
+	}
+	stat, ok = pathInfo.Sys().(*syscall.Stat_t)
+	if !ok || !os.SameFile(private.created, pathInfo) || pathInfo.Mode()&os.ModeSocket == 0 || stat.Uid != uint32(os.Getuid()) {
+		return fail(errors.New("Unix socket must be owned by the service UID"))
 	}
 	if err := os.Chmod(path, 0600); err != nil {
 		return fail(err)
@@ -110,8 +160,45 @@ func ListenPrivateUnix(path string) (net.Listener, error) {
 		return fail(err)
 	}
 	stat, ok = info.Sys().(*syscall.Stat_t)
-	if !ok || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 || stat.Uid != uint32(os.Getuid()) {
+	if !ok || !os.SameFile(private.created, info) || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 || stat.Uid != uint32(os.Getuid()) {
 		return fail(fmt.Errorf("Unix socket must be owned by the service UID with mode 0600"))
 	}
-	return listener, nil
+	return private, nil
+}
+
+type privateUnixListener struct {
+	net.Listener
+	path      string
+	created   os.FileInfo
+	socketRef *os.File
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (l *privateUnixListener) Close() error {
+	l.closeOnce.Do(func() {
+		var errs []error
+		if err := l.Listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+		info, err := os.Lstat(l.path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			errs = append(errs, err)
+		case l.created != nil && info.Mode()&os.ModeSocket != 0 && os.SameFile(l.created, info):
+			if err := os.Remove(l.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		default:
+			errs = append(errs, errors.New("refusing to unlink replaced Unix socket path"))
+		}
+		if l.socketRef != nil {
+			if err := l.socketRef.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		l.closeErr = errors.Join(errs...)
+	})
+	return l.closeErr
 }
