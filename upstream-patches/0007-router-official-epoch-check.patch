@@ -1,0 +1,121 @@
+diff --git a/app/router/router.go b/app/router/router.go
+index cb25e09..b0de7e7 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -105,6 +105,14 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
+ 
+ // AddRule implements routing.Router.
+ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
++	return r.addRule(config, shouldAppend, nil)
++}
++
++func (r *Router) AddRuleAtEpoch(config *serial.TypedMessage, shouldAppend bool, epoch uint64) error {
++	return r.addRule(config, shouldAppend, &epoch)
++}
++
++func (r *Router) addRule(config *serial.TypedMessage, shouldAppend bool, expected *uint64) error {
+ 	if config == nil {
+ 		return errors.New("missing router configuration")
+ 	}
+@@ -113,7 +121,7 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
+ 		return err
+ 	}
+ 	if c, ok := inst.(*Config); ok {
+-		return r.reloadRules(c, shouldAppend, true)
++		return r.reloadRulesAt(c, shouldAppend, true, expected)
+ 	}
+ 	return errors.New("AddRule: config type error")
+ }
+@@ -123,6 +131,10 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+ }
+ 
+ func (r *Router) reloadRules(config *Config, shouldAppend, inherit bool) error {
++	return r.reloadRulesAt(config, shouldAppend, inherit, nil)
++}
++
++func (r *Router) reloadRulesAt(config *Config, shouldAppend, inherit bool, expected *uint64) error {
+ 	if config == nil {
+ 		return errors.New("missing router configuration")
+ 	}
+@@ -131,6 +143,9 @@ func (r *Router) reloadRules(config *Config, shouldAppend, inherit bool) error {
+ 		return errors.New("router closed")
+ 	}
+ 	defer base.release()
++	if expected != nil && base.epoch != *expected {
++		return ErrRouteConflict
++	}
+ 	return r.normalizeAndRebuild(base, config, shouldAppend, inherit, nil)
+ }
+ 
+@@ -326,14 +341,26 @@ func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, roo
+ 
+ // RemoveRule implements routing.Router.
+ func (r *Router) RemoveRule(tag string) error {
++	_, err := r.removeRule(tag, nil)
++	return err
++}
++
++func (r *Router) RemoveRuleAtEpoch(tag string, epoch uint64) (bool, error) {
++	return r.removeRule(tag, &epoch)
++}
++
++func (r *Router) removeRule(tag string, expected *uint64) (bool, error) {
+ 	if tag == "" {
+-		return errors.New("empty tag name!")
++		return false, errors.New("empty tag name!")
+ 	}
+ 	base := r.acquire()
+ 	if base == nil {
+-		return errors.New("router closed")
++		return false, errors.New("router closed")
+ 	}
+ 	defer base.release()
++	if expected != nil && base.epoch != *expected {
++		return false, ErrRouteConflict
++	}
+ 	rules := make([]*Rule, 0, len(base.rules))
+ 	for _, rule := range base.rules {
+ 		if rule.RuleTag != tag {
+@@ -341,13 +368,13 @@ func (r *Router) RemoveRule(tag string) error {
+ 		}
+ 	}
+ 	if len(rules) == len(base.rules) {
+-		return nil
++		return false, nil
+ 	}
+ 	next := newRouteView(base, rules, base.balancers)
+ 	next.config = proto.CloneOf(base.config)
+ 	next.revision = base.epoch + 1
+ 	next.config.Rule = slices.DeleteFunc(next.config.Rule, func(rule *RoutingRule) bool { return rule.RuleTag == tag })
+-	return r.publish(base, next)
++	return true, r.publish(base, next)
+ }
+ 
+ // ListRule implements routing.Router
+diff --git a/app/router/balancing.go b/app/router/balancing.go
+index 9603ce3..04d7c14 100644
+--- a/app/router/balancing.go
++++ b/app/router/balancing.go
+@@ -156,11 +156,22 @@ func (r *Router) GetPrincipleTarget(tag string) ([]string, error) {
+ }
+ 
+ func (r *Router) SetOverrideTarget(tag, target string) error {
++	return r.setOverrideTarget(tag, target, nil)
++}
++
++func (r *Router) SetOverrideTargetAtEpoch(tag, target string, epoch uint64) error {
++	return r.setOverrideTarget(tag, target, &epoch)
++}
++
++func (r *Router) setOverrideTarget(tag, target string, expected *uint64) error {
+ 	base := r.acquire()
+ 	if base == nil {
+ 		return errors.New("router closed")
+ 	}
+ 	defer base.release()
++	if expected != nil && base.epoch != *expected {
++		return ErrRouteConflict
++	}
+ 	b, ok := base.balancers[tag]
+ 	if !ok {
+ 		return errors.New("cannot find tag")

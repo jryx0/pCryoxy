@@ -1,0 +1,164 @@
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+index bc712c3..7eb3022 100644
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -1,22 +1,79 @@
+ package router
+ 
+ import (
++	"sync"
+ 	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
+ )
+ 
++// RetainedRoutes owns one reference to a published snapshot.
++type RetainedRoutes struct {
++	mu    sync.Mutex
++	owner *Router
++	view  *routeView
++}
++
++func (s *RetainedRoutes) Close() {
++	s.mu.Lock()
++	view := s.view
++	s.view = nil
++	s.mu.Unlock()
++	if view != nil {
++		view.release()
++	}
++}
++
++func (r *Router) RollbackRoutes(expected uint64, s *RetainedRoutes) (*RetainedRoutes, error) {
++	s.mu.Lock()
++	view := s.view
++	if s.owner != r || view == nil {
++		s.mu.Unlock()
++		return nil, errors.New("retained route snapshot unavailable")
++	}
++	view.refs.Add(1)
++	s.mu.Unlock()
++	defer view.release()
++	base := r.acquire()
++	if base == nil {
++		return nil, ErrRouteConflict
++	}
++	if base.epoch != expected {
++		base.release()
++		return nil, ErrRouteConflict
++	}
++	if err := r.restoreRouteView(base, view); err != nil {
++		base.release()
++		return nil, err
++	}
++	return &RetainedRoutes{owner: r, view: base}, nil
++}
++
+ // ErrRouteConflict denotes an epoch mismatch, including while preparing a candidate.
+ var ErrRouteConflict = errors.New("route publication conflict")
+ 
+ func (r *Router) RouteEpoch() (uint64, bool) {
++	epoch, _, ok := r.RouteState()
++	return epoch, ok
++}
++
++func (r *Router) RouteState() (uint64, uint64, bool) {
+ 	view := r.acquire()
+ 	if view == nil {
+-		return 0, false
++		return 0, 0, false
+ 	}
+ 	defer view.release()
+-	return view.epoch, true
++	return view.epoch, view.revision, true
++}
++
++func (s *RetainedRoutes) RouteRevision() uint64 {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.view == nil {
++		return 0
++	}
++	return s.view.revision
+ }
+ 
+ type viewResource struct {
+@@ -42,6 +99,7 @@ type routeView struct {
+ 	geo       *geodata.VersionMatchers
+ 	refs      atomic.Int64
+ 	epoch     uint64
++	revision  uint64
+ 	rules     []*Rule
+ 	balancers map[string]*Balancer
+ 	hooks     map[*WebhookNotifier]*viewResource
+@@ -56,6 +114,7 @@ func newRouteView(base *routeView, rules []*Rule, balancers map[string]*Balancer
+ 	if base != nil {
+ 		v.config, v.geoRoot = base.config, base.geoRoot
+ 		v.geo, v.engine = base.geo, base.engine
++		v.revision = base.revision
+ 		v.script = base.script
+ 		if v.script != nil {
+ 			v.script.refs.Add(1)
+diff --git a/app/router/router.go b/app/router/router.go
+index 6c0e31a..cb25e09 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -137,21 +137,34 @@ func (r *Router) reloadRules(config *Config, shouldAppend, inherit bool) error {
+ // ReplaceRoutes applies a complete configuration against the caller's expected epoch.
+ // A nil overrides map is authoritative empty, never the official replay mode.
+ func (r *Router) ReplaceRoutes(expectedEpoch uint64, config *Config, overrides map[string]string) error {
++	point, err := r.ReplaceRoutesRetaining(expectedEpoch, config, overrides)
++	if point != nil {
++		point.Close()
++	}
++	return err
++}
++
++// ReplaceRoutesRetaining returns the exact predecessor of the successful publication.
++func (r *Router) ReplaceRoutesRetaining(expectedEpoch uint64, config *Config, overrides map[string]string) (*RetainedRoutes, error) {
+ 	if config == nil {
+-		return errors.New("missing complete router configuration")
++		return nil, errors.New("missing complete router configuration")
+ 	}
+ 	base := r.acquire()
+ 	if base == nil {
+-		return errors.New("router closed")
++		return nil, ErrRouteConflict
+ 	}
+-	defer base.release()
+ 	if base.epoch != expectedEpoch {
+-		return ErrRouteConflict
++		base.release()
++		return nil, ErrRouteConflict
+ 	}
+ 	if overrides == nil {
+ 		overrides = map[string]string{}
+ 	}
+-	return r.normalizeAndRebuild(base, config, false, false, overrides)
++	if err := r.normalizeAndRebuild(base, config, false, false, overrides); err != nil {
++		base.release()
++		return nil, err
++	}
++	return &RetainedRoutes{owner: r, view: base}, nil
+ }
+ 
+ func (r *Router) normalizeAndRebuild(base *routeView, config *Config, appendRules, inherit bool, overrides map[string]string) error {
+@@ -295,6 +308,9 @@ func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, roo
+ 		config.BalancingRule = append(append([]*BalancingRule(nil), base.config.BalancingRule...), config.BalancingRule...)
+ 	}
+ 	next.config, next.geoRoot, next.geo = config, root, geo
++	if geo == base.geo || base.config == nil {
++		next.revision = base.epoch + 1
++	}
+ 	prepared = nil // ownership transferred; publication failure releases the candidate
+ 	if next.engine != nil && geo != base.geo && base.config != nil {
+ 		engine := &scriptEngine{program: next.engine.program}
+@@ -329,6 +345,7 @@ func (r *Router) RemoveRule(tag string) error {
+ 	}
+ 	next := newRouteView(base, rules, base.balancers)
+ 	next.config = proto.CloneOf(base.config)
++	next.revision = base.epoch + 1
+ 	next.config.Rule = slices.DeleteFunc(next.config.Rule, func(rule *RoutingRule) bool { return rule.RuleTag == tag })
+ 	return r.publish(base, next)
+ }

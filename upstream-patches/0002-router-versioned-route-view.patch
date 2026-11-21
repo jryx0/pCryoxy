@@ -1,0 +1,834 @@
+diff --git a/app/router/balancing.go b/app/router/balancing.go
+--- a/app/router/balancing.go
++++ b/app/router/balancing.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"maps"
+ 	sync "sync"
+ 
+ 	"github.com/xtls/xray-core/app/observatory"
+@@ -134,9 +135,14 @@
+ 	return tags, nil
+ }
+ 
+-// GetPrincipleTarget implements routing.BalancerPrincipleTarget
++// GetPrincipleTarget implements routing.BalancerPrincipleTarget.
+ func (r *Router) GetPrincipleTarget(tag string) ([]string, error) {
+-	if b, ok := (*r.balancers.Load())[tag]; ok {
++	view := r.acquire()
++	if view == nil {
++		return nil, errors.New("router closed")
++	}
++	defer view.release()
++	if b, ok := view.balancers[tag]; ok {
+ 		if s, ok := b.strategy.(BalancingPrincipleTarget); ok {
+ 			candidates, err := b.SelectOutbounds()
+ 			if err != nil {
+@@ -149,18 +155,40 @@
+ 	return nil, errors.New("cannot find tag")
+ }
+ 
+-// SetOverrideTarget implements routing.BalancerOverrider
+ func (r *Router) SetOverrideTarget(tag, target string) error {
+-	if b, ok := (*r.balancers.Load())[tag]; ok {
+-		b.override.Put(target)
+-		return nil
++	base := r.acquire()
++	if base == nil {
++		return errors.New("router closed")
+ 	}
+-	return errors.New("cannot find tag")
++	defer base.release()
++	b, ok := base.balancers[tag]
++	if !ok {
++		return errors.New("cannot find tag")
++	}
++	// Share only the concurrency-safe strategy, never copy the override mutex.
++	next := &Balancer{selectors: b.selectors, strategy: b.strategy, ohm: b.ohm, fallbackTag: b.fallbackTag}
++	next.override.Put(target)
++	balancers := maps.Clone(base.balancers)
++	balancers[tag] = next
++	rules := make([]*Rule, len(base.rules))
++	for i, rule := range base.rules {
++		rules[i] = rule
++		if rule.Balancer == b {
++			copy := *rule
++			copy.Balancer = next
++			rules[i] = &copy
++		}
++	}
++	return r.publish(base, newRouteView(base, rules, balancers))
+ }
+ 
+-// GetOverrideTarget implements routing.BalancerOverrider
+ func (r *Router) GetOverrideTarget(tag string) (string, error) {
+-	if b, ok := (*r.balancers.Load())[tag]; ok {
++	view := r.acquire()
++	if view == nil {
++		return "", errors.New("router closed")
++	}
++	defer view.release()
++	if b, ok := view.balancers[tag]; ok {
+ 		return b.override.Get(), nil
+ 	}
+ 	return "", errors.New("cannot find tag")
+diff --git a/app/router/config.go b/app/router/config.go
+--- a/app/router/config.go
++++ b/app/router/config.go
+@@ -6,6 +6,7 @@
+ 	"strings"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/geodata"
+ 	"github.com/xtls/xray-core/features/outbound"
+ 	"github.com/xtls/xray-core/features/routing"
+ )
+@@ -31,6 +32,28 @@
+ }
+ 
+ func (rr *RoutingRule) BuildCondition() (Condition, error) {
++	return rr.buildCondition(nil)
++}
++
++func (rr *RoutingRule) buildCondition(geo *geodata.VersionMatchers) (Condition, error) {
++	domain := NewDomainMatcher
++	ip := NewIPMatcher
++	if geo != nil {
++		domain = func(rules []*geodata.DomainRule) (*DomainMatcher, error) {
++			m, err := geo.BuildDomainMatcher(rules)
++			if err != nil {
++				return nil, err
++			}
++			return &DomainMatcher{DomainMatcher: m}, nil
++		}
++		ip = func(rules []*geodata.IPRule, kind MatcherAsType) (*IPMatcher, error) {
++			m, err := geo.BuildIPMatcher(rules)
++			if err != nil {
++				return nil, err
++			}
++			return &IPMatcher{matcher: m, asType: kind}, nil
++		}
++	}
+ 	conds := NewConditionChan()
+ 
+ 	if len(rr.LocalOs) > 0 {
+@@ -78,7 +101,7 @@
+ 	}
+ 
+ 	if len(rr.Ip) > 0 {
+-		cond, err := NewIPMatcher(rr.Ip, MatcherAsType_Target)
++		cond, err := ip(rr.Ip, MatcherAsType_Target)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -86,7 +109,7 @@
+ 	}
+ 
+ 	if len(rr.SourceIp) > 0 {
+-		cond, err := NewIPMatcher(rr.SourceIp, MatcherAsType_Source)
++		cond, err := ip(rr.SourceIp, MatcherAsType_Source)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -94,7 +117,7 @@
+ 	}
+ 
+ 	if len(rr.LocalIp) > 0 {
+-		cond, err := NewIPMatcher(rr.LocalIp, MatcherAsType_Local)
++		cond, err := ip(rr.LocalIp, MatcherAsType_Local)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -103,7 +126,7 @@
+ 	}
+ 
+ 	if len(rr.Domain) > 0 {
+-		cond, err := NewDomainMatcher(rr.Domain)
++		cond, err := domain(rr.Domain)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+diff --git a/app/router/lua.go b/app/router/lua.go
+--- a/app/router/lua.go
++++ b/app/router/lua.go
+@@ -12,6 +12,7 @@
+ )
+ 
+ const (
++	luaRouteViewKey   = "xray.router.internal.active-view"
+ 	luaContextType    = "xray.router.Context"
+ 	luaAttributesType = "xray.router.Attributes"
+ )
+@@ -35,7 +36,20 @@
+ 				L.ArgError(1, "balancer tag must be a string")
+ 				return 0
+ 			}
+-			balancer, found := (*r.balancers.Load())[string(tag)]
++			var view *routeView
++			if pinned, ok := L.G.Registry.RawGetString(luaRouteViewKey).(*lua.LUserData); ok {
++				view, _ = pinned.Value.(*routeView)
++			}
++			if view == nil {
++				view = r.acquire()
++				if view == nil {
++					xlua.PushNil(L)
++					xlua.PushError(L, errors.New("router closed"))
++					return 2
++				}
++				defer view.release()
++			}
++			balancer, found := view.balancers[string(tag)]
+ 			if !found {
+ 				xlua.PushNil(L)
+ 				xlua.PushError(L, errors.New("balancer ", tag, " not found"))
+diff --git a/app/router/lua_benchmark_test.go b/app/router/lua_benchmark_test.go
+--- a/app/router/lua_benchmark_test.go
++++ b/app/router/lua_benchmark_test.go
+@@ -106,7 +106,9 @@
+ 				route func() (string, string, error)
+ 			}{
+ 				{"rules/native", func() (string, string, error) {
+-					rule, _, err := native.pickRouteInternal(ctx)
++					view := native.acquire()
++					rule, _, err := native.pickRouteView(ctx, view)
++					view.release()
+ 					if err != nil {
+ 						return "", "", err
+ 					}
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+new file mode 100644
+--- /dev/null
++++ b/app/router/route_view.go
+@@ -0,0 +1,103 @@
++package router
++
++import (
++	"sync/atomic"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++type viewResource struct {
++	refs  atomic.Int64
++	close func()
++}
++
++func newViewResource(close func()) *viewResource {
++	resource := &viewResource{close: close}
++	resource.refs.Store(1)
++	return resource
++}
++
++func (r *viewResource) release() {
++	if r.refs.Add(-1) == 0 {
++		r.close()
++	}
++}
++
++type routeView struct {
++	config    *Config
++	geoRoot   string
++	refs      atomic.Int64
++	epoch     uint64
++	rules     []*Rule
++	balancers map[string]*Balancer
++	hooks     map[*WebhookNotifier]*viewResource
++	script    *viewResource
++}
++
++// The caller keeps base alive until the candidate has its own resource references.
++func newRouteView(base *routeView, rules []*Rule, balancers map[string]*Balancer) *routeView {
++	v := &routeView{rules: rules, balancers: balancers, hooks: make(map[*WebhookNotifier]*viewResource)}
++	v.refs.Store(1)
++	if base != nil {
++		v.config, v.geoRoot = base.config, base.geoRoot
++		v.script = base.script
++		if v.script != nil {
++			v.script.refs.Add(1)
++		}
++	}
++	for _, rule := range rules {
++		h := rule.Webhook
++		if h == nil || v.hooks[h] != nil {
++			continue
++		}
++		if base != nil && base.hooks[h] != nil {
++			v.hooks[h] = base.hooks[h]
++			v.hooks[h].refs.Add(1)
++		} else {
++			v.hooks[h] = newViewResource(func() { _ = h.Close() })
++		}
++	}
++	return v
++}
++
++func (v *routeView) release() {
++	if v.refs.Add(-1) != 0 {
++		return
++	}
++	for _, resource := range v.hooks {
++		resource.release()
++	}
++	if v.script != nil {
++		v.script.release()
++	}
++}
++
++func (r *Router) acquire() *routeView {
++	r.mu.Lock()
++	v := r.active
++	if v != nil {
++		v.refs.Add(1)
++	}
++	r.mu.Unlock()
++	return v
++}
++
++func (r *Router) publish(base, next *routeView) error {
++	r.mu.Lock()
++	if r.closed || r.active != base || base.epoch == ^uint64(0) {
++		r.mu.Unlock()
++		next.release()
++		return errors.New("route publication conflict")
++	}
++	next.epoch = base.epoch + 1
++	r.active = next
++	r.mu.Unlock()
++	base.release() // release the reference formerly held by active
++	return nil
++}
++
++// restoreRouteView publishes retained in-memory routing state with a new epoch.
++// The caller must own references to both retained and current until this returns.
++func (r *Router) restoreRouteView(current, retained *routeView) error {
++	return r.publish(current, newRouteView(retained, retained.rules, retained.balancers))
++}
+diff --git a/app/router/router.go b/app/router/router.go
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -3,32 +3,34 @@
+ import (
+ 	"context"
+ 	"maps"
++	"slices"
+ 	"sync"
+-	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/geodata"
+ 	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/outbound"
+ 	"github.com/xtls/xray-core/features/routing"
+ 	routing_dns "github.com/xtls/xray-core/features/routing/dns"
++	"google.golang.org/protobuf/proto"
+ )
+ 
+ // Router is an implementation of routing.Router.
+ type Router struct {
+ 	domainStrategy Config_DomainStrategy
+-	rules          atomic.Pointer[[]*Rule]
+ 	script         *scriptEngine
+ 	scriptSource   string
+-	balancers      atomic.Pointer[map[string]*Balancer]
+ 	dns            dns.Client
+ 
+ 	ctx        context.Context
+ 	ohm        outbound.Manager
+ 	dispatcher routing.Dispatcher
+-	mu         sync.Mutex
++	mu         sync.Mutex // protects only publication and acquisition
++	active     *routeView
++	closed     bool
+ }
+ 
+ // Route is an implementation of routing.Route.
+@@ -41,6 +43,10 @@
+ 
+ // Init initializes the Router.
+ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm outbound.Manager, dispatcher routing.Dispatcher) error {
++	return r.initWithGeoRoot(ctx, config, d, ohm, dispatcher, "")
++}
++
++func (r *Router) initWithGeoRoot(ctx context.Context, config *Config, d dns.Client, ohm outbound.Manager, dispatcher routing.Dispatcher, root string) error {
+ 	r.domainStrategy = config.DomainStrategy
+ 	r.scriptSource = config.Script
+ 	r.dns = d
+@@ -56,19 +62,31 @@
+ 		r.script = script
+ 	}
+ 
+-	r.rules.Store(new([]*Rule))
+-	r.balancers.Store(&map[string]*Balancer{})
+-	return r.ReloadRules(config, false)
++	r.active = newRouteView(nil, nil, nil)
++	r.active.geoRoot = root
++	if r.script != nil {
++		r.active.script = newViewResource(r.script.close)
++	}
++	if err := r.ReloadRules(config, false); err != nil {
++		_ = r.Close()
++		return err
++	}
++	return nil
+ }
+ 
+ // PickRoute implements routing.Router.
+ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
++	view := r.acquire()
++	if view == nil {
++		return nil, common.ErrNoClue
++	}
++	defer view.release()
+ 	if r.script != nil {
+-		return r.script.pickRoute(ctx)
++		return r.script.pickRoute(ctx, view)
+ 	}
+ 
+ 	originalCtx := ctx
+-	rule, ctx, err := r.pickRouteInternal(ctx)
++	rule, ctx, err := r.pickRouteView(ctx, view)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -95,9 +113,6 @@
+ }
+ 
+ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+-	r.mu.Lock()
+-	defer r.mu.Unlock()
+-
+ 	if config.DomainStrategy != r.domainStrategy {
+ 		return errors.New("domainStrategy changes require a router restart")
+ 	}
+@@ -106,8 +121,46 @@
+ 		return errors.New("routing script changes require a router restart")
+ 	}
+ 
+-	oldRules := *r.rules.Load()
+-	oldBalancers := *r.balancers.Load()
++	base := r.acquire()
++	if base == nil {
++		return errors.New("router closed")
++	}
++	defer base.release()
++	return r.rebuild(base, config, shouldAppend, base.geoRoot)
++}
++
++// reloadGeoRoot rebuilds routing conditions against one registered immutable asset root.
++// This is the router-side operation; callers must not use it to imply DNS Geo publication.
++func (r *Router) reloadGeoRoot(root string) error {
++	if root == "" {
++		return errors.New("Geo asset root required")
++	}
++	base := r.acquire()
++	if base == nil {
++		return errors.New("router closed")
++	}
++	defer base.release()
++	return r.rebuild(base, base.config, false, root)
++}
++
++func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, root string) error {
++	config = proto.CloneOf(config)
++	var geo *geodata.VersionMatchers
++	if root != "" {
++		var err error
++		geo, err = geodata.OpenVersionMatchers(root)
++		if err != nil {
++			return err
++		}
++		defer geo.Close()
++	}
++	oldRules, oldBalancers := base.rules, base.balancers
++	var prepared []*WebhookNotifier
++	defer func() {
++		for _, h := range prepared {
++			_ = h.Close()
++		}
++	}()
+ 
+ 	var newRules []*Rule
+ 	newBalancers := make(map[string]*Balancer)
+@@ -132,8 +185,21 @@
+ 		newBalancers[rule.Tag] = balancer
+ 	}
+ 
++	if !shouldAppend {
++		for tag, b := range oldBalancers {
++			if b.override.Get() == "" {
++				continue
++			}
++			next, ok := newBalancers[tag]
++			if !ok {
++				return errors.New("replacement would drop an active override")
++			}
++			next.override.Put(b.override.Get())
++		}
++	}
++
+ 	for _, rule := range config.Rule {
+-		cond, err := rule.BuildCondition()
++		cond, err := rule.buildCondition(geo)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -151,6 +217,9 @@
+ 			if err != nil {
+ 				return err
+ 			}
++			if notifier != nil {
++				prepared = append(prepared, notifier)
++			}
+ 			rr.Webhook = notifier
+ 		}
+ 		if btag := rule.GetBalancingTag(); len(btag) > 0 {
+@@ -163,12 +232,14 @@
+ 		newRules = append(newRules, rr)
+ 	}
+ 
+-	r.balancers.Store(&newBalancers)
+-	r.rules.Store(&newRules)
+-	if !shouldAppend {
+-		closeWebhooks(oldRules)
+-	}
+-	return nil
++	next := newRouteView(base, newRules, newBalancers)
++	if shouldAppend {
++		config.Rule = append(append([]*RoutingRule(nil), base.config.Rule...), config.Rule...)
++		config.BalancingRule = append(append([]*BalancingRule(nil), base.config.BalancingRule...), config.BalancingRule...)
++	}
++	next.config, next.geoRoot = config, root
++	prepared = nil // ownership transferred; publication failure releases the candidate
++	return r.publish(base, next)
+ }
+ 
+ // RemoveRule implements routing.Router.
+@@ -176,28 +247,34 @@
+ 	if tag == "" {
+ 		return errors.New("empty tag name!")
+ 	}
+-
+-	r.mu.Lock()
+-	defer r.mu.Unlock()
+-
+-	oldRules := *r.rules.Load()
+-	newRules := make([]*Rule, 0, len(oldRules))
+-	var removed []*Rule
+-	for _, rule := range oldRules {
++	base := r.acquire()
++	if base == nil {
++		return errors.New("router closed")
++	}
++	defer base.release()
++	rules := make([]*Rule, 0, len(base.rules))
++	for _, rule := range base.rules {
+ 		if rule.RuleTag != tag {
+-			newRules = append(newRules, rule)
+-		} else {
+-			removed = append(removed, rule)
+-		}
+-	}
+-	r.rules.Store(&newRules)
+-	closeWebhooks(removed)
+-	return nil
++			rules = append(rules, rule)
++		}
++	}
++	if len(rules) == len(base.rules) {
++		return nil
++	}
++	next := newRouteView(base, rules, base.balancers)
++	next.config = proto.CloneOf(base.config)
++	next.config.Rule = slices.DeleteFunc(next.config.Rule, func(rule *RoutingRule) bool { return rule.RuleTag == tag })
++	return r.publish(base, next)
+ }
+ 
+ // ListRule implements routing.Router
+ func (r *Router) ListRule() []routing.Route {
+-	rules := *r.rules.Load()
++	view := r.acquire()
++	if view == nil {
++		return nil
++	}
++	defer view.release()
++	rules := view.rules
+ 	ruleList := make([]routing.Route, 0, len(rules))
+ 	for _, rule := range rules {
+ 		ruleList = append(ruleList, &Route{
+@@ -208,7 +285,7 @@
+ 	return ruleList
+ }
+ 
+-func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
++func (r *Router) pickRouteView(ctx routing.Context, view *routeView) (*Rule, routing.Context, error) {
+ 	// SkipDNSResolve is set from DNS module.
+ 	// the DOH remote server maybe a domain name,
+ 	// this prevents cycle resolving dead loop
+@@ -218,7 +295,7 @@
+ 		ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
+ 	}
+ 
+-	rules := *r.rules.Load()
++	rules := view.rules
+ 
+ 	for _, rule := range rules {
+ 		if rule.Apply(ctx) {
+@@ -252,23 +329,16 @@
+ 	return nil
+ }
+ 
+-// closeWebhooks closes all webhook notifiers in the given rule set.
+-func closeWebhooks(rules []*Rule) {
+-	for _, rule := range rules {
+-		if rule.Webhook != nil {
+-			rule.Webhook.Close()
+-		}
+-	}
+-}
+-
+-// Close implements common.Closable.
++// Close lets already acquired route views finish before closing their resources.
+ func (r *Router) Close() error {
+-	if r.script != nil {
+-		r.script.close()
+-	}
+ 	r.mu.Lock()
+-	defer r.mu.Unlock()
+-	closeWebhooks(*r.rules.Load())
++	r.closed = true
++	old := r.active
++	r.active = nil
++	r.mu.Unlock()
++	if old != nil {
++		old.release()
++	}
+ 	return nil
+ }
+ 
+diff --git a/app/router/script.go b/app/router/script.go
+--- a/app/router/script.go
++++ b/app/router/script.go
+@@ -59,11 +59,18 @@
+ 	}
+ }
+ 
+-func (e *scriptEngine) pickRoute(ctx routing.Context) (routing.Route, error) {
++func (e *scriptEngine) pickRoute(ctx routing.Context, view *routeView) (routing.Route, error) {
+ 	var outboundTag, ruleTag string
+ 	var routeErr error
+ 
+ 	if err := e.pool.WithState(nil, 0, func(L *lua.LState) error {
++		previous := L.G.Registry.RawGetString(luaRouteViewKey)
++		if view != nil {
++			pinned := L.NewUserData()
++			pinned.Value = view
++			L.G.Registry.RawSetString(luaRouteViewKey, pinned)
++		}
++		defer L.G.Registry.RawSetString(luaRouteViewKey, previous)
+ 		if err := callLuaRoute(L, ctx); err != nil {
+ 			return err
+ 		}
+diff --git a/app/router/script_test.go b/app/router/script_test.go
+--- a/app/router/script_test.go
++++ b/app/router/script_test.go
+@@ -123,7 +123,7 @@
+ 	if err := engine.start(&Router{ctx: context.Background()}); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	route, err := engine.pickRoute(newLuaRouteTestContext())
++	route, err := engine.pickRoute(newLuaRouteTestContext(), nil)
+ 	if err != nil || route == nil || route.GetOutboundTag() != "compiled" || route.GetRuleTag() != "compiled-rule" {
+ 		t.Fatalf("route = %v, %v; want compiled, compiled-rule", route, err)
+ 	}
+diff --git a/common/geodata/domain_matcher.go b/common/geodata/domain_matcher.go
+--- a/common/geodata/domain_matcher.go
++++ b/common/geodata/domain_matcher.go
+@@ -26,6 +26,7 @@
+ 
+ type MphDomainMatcherFactory struct {
+ 	sync.Mutex
++	open   assetOpener
+ 	shared *utils.WeakCacheMap[string, strmatcher.MphValueMatcher]
+ }
+ 
+@@ -82,7 +83,7 @@
+ 			}
+ 			g.Add(m, uint32(i))
+ 		case *DomainRule_Geosite:
+-			err := loadSiteMatchers(v.Geosite, func(m strmatcher.Matcher) { g.Add(m, uint32(i)) })
++			err := loadSiteMatchers(f.open.source(), v.Geosite, func(m strmatcher.Matcher) { g.Add(m, uint32(i)) })
+ 			if err != nil {
+ 				return nil, err
+ 			}
+@@ -101,6 +102,7 @@
+ 
+ type CompactMphDomainMatcherFactory struct {
+ 	sync.Mutex
++	open   assetOpener
+ 	shared *utils.WeakCacheMap[string, strmatcher.MphValueMatcher]
+ }
+ 
+@@ -117,7 +119,7 @@
+ 	errors.LogDebug(context.Background(), "geodata geosite matcher cache MISS ", key)
+ 
+ 	s := strmatcher.NewMphValueMatcher()
+-	if err := loadSiteMatchers(rule, func(m strmatcher.Matcher) { s.Add(m, 0) }); err != nil {
++	if err := loadSiteMatchers(f.open.source(), rule, func(m strmatcher.Matcher) { s.Add(m, 0) }); err != nil {
+ 		return nil, err
+ 	}
+ 	if err := s.Build(); err != nil {
+@@ -180,9 +182,9 @@
+ }
+ 
+ // loadSiteMatchers calls add with a matcher for every domain of the geosite rule and logs the invalid ones.
+-func loadSiteMatchers(rule *GeoSiteRule, add func(strmatcher.Matcher)) error {
++func loadSiteMatchers(open assetOpener, rule *GeoSiteRule, add func(strmatcher.Matcher)) error {
+ 	i := 0
+-	return loadSite(rule.File, rule.Code, rule.Attrs, func(t Domain_Type, value []byte) {
++	return loadSiteFrom(open, rule.File, rule.Code, rule.Attrs, func(t Domain_Type, value []byte) {
+ 		m, err := parseDomain(&Domain{Type: t, Value: string(value)})
+ 		if err != nil {
+ 			errors.LogError(context.Background(), "ignore invalid geosite entry in ", rule.File, ":", rule.Code, " at index ", i, ", ", err)
+diff --git a/common/geodata/geodat_loader.go b/common/geodata/geodat_loader.go
+--- a/common/geodata/geodat_loader.go
++++ b/common/geodata/geodat_loader.go
+@@ -29,8 +29,12 @@
+ }
+ 
+ func loadFile(file, code string) ([]byte, error) {
++	return loadFileFrom(filesystem.OpenAsset, file, code)
++}
++
++func loadFileFrom(open assetOpener, file, code string) ([]byte, error) {
+ 	runtime.GC() // peak mem
+-	r, size, err := filesystem.OpenAsset(file)
++	r, size, err := open(file)
+ 	if err != nil {
+ 		return nil, errors.New("failed to open ", file).Base(err)
+ 	}
+@@ -42,8 +46,8 @@
+ 	return bs, nil
+ }
+ 
+-func loadIP(file, code string) ([]*CIDR, error) {
+-	bs, err := loadFile(file, code)
++func loadIP(open assetOpener, file, code string) ([]*CIDR, error) {
++	bs, err := loadFileFrom(open, file, code)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -59,8 +63,12 @@
+ // that has all the "@"-separated attrs. It decodes the entry while reading the file instead of
+ // unmarshalling it into a []*Domain, so value is only valid during fn.
+ func loadSite(file, code, attrs string, fn func(Domain_Type, []byte)) error {
++	return loadSiteFrom(filesystem.OpenAsset, file, code, attrs, fn)
++}
++
++func loadSiteFrom(open assetOpener, file, code, attrs string, fn func(Domain_Type, []byte)) error {
+ 	runtime.GC() // peak mem
+-	r, size, err := filesystem.OpenAsset(file)
++	r, size, err := open(file)
+ 	if err != nil {
+ 		return errors.New("failed to open ", file).Base(err)
+ 	}
+diff --git a/common/geodata/ip_matcher.go b/common/geodata/ip_matcher.go
+--- a/common/geodata/ip_matcher.go
++++ b/common/geodata/ip_matcher.go
+@@ -807,6 +807,7 @@
+ 
+ type IPSetFactory struct {
+ 	sync.Mutex
++	open   assetOpener
+ 	shared *utils.WeakCacheMap[string, IPSet]
+ }
+ 
+@@ -824,7 +825,7 @@
+ 
+ 	ipset, err := f.createFrom(func(add func(*CIDR)) error {
+ 		for _, r := range rules {
+-			cidrs, err := loadIP(r.File, r.Code)
++			cidrs, err := loadIP(f.open.source(), r.File, r.Code)
+ 			if err != nil {
+ 				return err
+ 			}
+diff --git a/common/geodata/version_matchers.go b/common/geodata/version_matchers.go
+new file mode 100644
+--- /dev/null
++++ b/common/geodata/version_matchers.go
+@@ -0,0 +1,71 @@
++package geodata
++
++import (
++	"fmt"
++	"io"
++	"os"
++
++	"github.com/xtls/xray-core/common/platform/filesystem"
++)
++
++type assetOpener func(string) (io.ReadCloser, int64, error)
++
++func (o assetOpener) source() assetOpener {
++	if o == nil {
++		return filesystem.OpenAsset
++	}
++	return o
++}
++
++// VersionMatchers builds detached matchers using one explicitly confined root.
++// Closing preparation does not invalidate already-built matchers.
++type VersionMatchers struct {
++	root   *os.Root
++	ip     *IPSetFactory
++	domain DomainMatcherFactory
++}
++
++func OpenVersionMatchers(dir string) (*VersionMatchers, error) {
++	root, err := os.OpenRoot(dir)
++	if err != nil {
++		return nil, err
++	}
++	open := func(name string) (io.ReadCloser, int64, error) {
++		file, err := root.Open(name)
++		if err != nil {
++			return nil, 0, err
++		}
++		st, err := file.Stat()
++		if err != nil || !st.Mode().IsRegular() {
++			_ = file.Close()
++			if err == nil {
++				err = fmt.Errorf("Geo asset is not a regular file")
++			}
++			return nil, 0, err
++		}
++		return file, st.Size(), nil
++	}
++	ip := newIPSetFactory()
++	ip.open = open
++	domain := newDomainMatcherFactory()
++	switch f := domain.(type) {
++	case *MphDomainMatcherFactory:
++		f.open = open
++	case *CompactMphDomainMatcherFactory:
++		f.open = open
++	default:
++		_ = root.Close()
++		return nil, fmt.Errorf("unsupported Geo matcher factory")
++	}
++	return &VersionMatchers{root: root, ip: ip, domain: domain}, nil
++}
++
++func (v *VersionMatchers) Close() error { return v.root.Close() }
++
++func (v *VersionMatchers) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {
++	return buildOptimizedIPMatcher(v.ip, rules)
++}
++
++func (v *VersionMatchers) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher, error) {
++	return v.domain.BuildMatcher(rules)
++}

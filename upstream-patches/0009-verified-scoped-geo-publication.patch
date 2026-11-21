@@ -1,0 +1,211 @@
+diff --git a/app/router/router.go b/app/router/router.go
+index cf770a5..444d5da 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -234,15 +234,42 @@ func (r *Router) reloadGeoRoot(root string) error {
+ }
+ 
+ func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, root string, overrides map[string]string) error {
+-	config = proto.CloneOf(config)
+ 	geo := base.geo
++	version := base.geoVersion
+ 	if root != "" && (geo == nil || root != base.geoRoot) {
+ 		var err error
+ 		geo, err = geodata.FreezeVersionMatchers(root)
+ 		if err != nil {
+ 			return err
+ 		}
++		version = ""
++	}
++	return r.rebuildPrepared(base, config, shouldAppend, root, version, geo, overrides)
++}
++
++// PublishScopedGeo publishes only router-owned consumers. It does not assert
++// that an arbitrary Xray instance has no other Geo readers.
++func (r *Router) PublishScopedGeo(expected, revision uint64, version string, geo *geodata.VersionMatchers) (*RetainedRoutes, error) {
++	if version == "" || geo == nil || !geo.IsVerifiedSnapshot() {
++		return nil, errors.New("verified scoped Geo snapshot required")
++	}
++	base := r.acquire()
++	if base == nil {
++		return nil, ErrRouteConflict
++	}
++	if base.epoch != expected || base.revision != revision {
++		base.release()
++		return nil, ErrRouteConflict
++	}
++	if err := r.rebuildPrepared(base, base.config, false, "", version, geo, nil); err != nil {
++		base.release()
++		return nil, err
+ 	}
++	return &RetainedRoutes{owner: r, view: base}, nil
++}
++
++func (r *Router) rebuildPrepared(base *routeView, config *Config, shouldAppend bool, root, version string, geo *geodata.VersionMatchers, overrides map[string]string) error {
++	config = proto.CloneOf(config)
+ 	oldRules, oldBalancers := base.rules, base.balancers
+ 	var prepared []*WebhookNotifier
+ 	defer func() {
+@@ -341,6 +368,7 @@ func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, roo
+ 		config.BalancingRule = append(append([]*BalancingRule(nil), base.config.BalancingRule...), config.BalancingRule...)
+ 	}
+ 	next.config, next.geoRoot, next.geo = config, root, geo
++	next.geoVersion = version
+ 	if geo == base.geo || base.config == nil {
+ 		next.revision = base.epoch + 1
+ 	}
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+index be8a4ed..5412430 100644
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -60,12 +60,17 @@ func (r *Router) RouteEpoch() (uint64, bool) {
+ }
+ 
+ func (r *Router) RouteState() (uint64, uint64, bool) {
++	epoch, revision, _, live := r.RouteGeoState()
++	return epoch, revision, live
++}
++
++func (r *Router) RouteGeoState() (uint64, uint64, string, bool) {
+ 	view := r.acquire()
+ 	if view == nil {
+-		return 0, 0, false
++		return 0, 0, "", false
+ 	}
+ 	defer view.release()
+-	return view.epoch, view.revision, true
++	return view.epoch, view.revision, view.geoVersion, true
+ }
+ 
+ func (s *RetainedRoutes) RouteRevision() uint64 {
+@@ -95,19 +100,20 @@ func (r *viewResource) release() {
+ }
+ 
+ type routeView struct {
+-	config    *Config
+-	geoRoot   string
+-	geo       *geodata.VersionMatchers
+-	refs      atomic.Int64
+-	epoch     uint64
+-	revision  uint64
+-	rules     []*Rule
+-	balancers map[string]*Balancer
+-	hooks     map[*WebhookNotifier]*viewResource
+-	script    *viewResource
+-	engine    *scriptEngine
+-	dns       dns.Client
+-	dnsLife   *viewResource
++	config     *Config
++	geoRoot    string
++	geoVersion string
++	geo        *geodata.VersionMatchers
++	refs       atomic.Int64
++	epoch      uint64
++	revision   uint64
++	rules      []*Rule
++	balancers  map[string]*Balancer
++	hooks      map[*WebhookNotifier]*viewResource
++	script     *viewResource
++	engine     *scriptEngine
++	dns        dns.Client
++	dnsLife    *viewResource
+ }
+ 
+ type dispatchScope struct {
+@@ -130,6 +136,7 @@ func newRouteView(base *routeView, rules []*Rule, balancers map[string]*Balancer
+ 	v.refs.Store(1)
+ 	if base != nil {
+ 		v.config, v.geoRoot = base.config, base.geoRoot
++		v.geoVersion = base.geoVersion
+ 		v.geo, v.engine = base.geo, base.engine
+ 		v.dns, v.dnsLife = base.dns, base.dnsLife
+ 		if v.dnsLife != nil {
+diff --git a/common/geodata/version_matchers.go b/common/geodata/version_matchers.go
+index 5bf1dc0..19d9fb8 100644
+--- a/common/geodata/version_matchers.go
++++ b/common/geodata/version_matchers.go
+@@ -2,6 +2,7 @@ package geodata
+ 
+ import (
+ 	"bytes"
++	"crypto/sha256"
+ 	"fmt"
+ 	"io"
+ 	"io/fs"
+@@ -22,12 +23,15 @@ func (o assetOpener) source() assetOpener {
+ // VersionMatchers builds detached matchers using one explicitly confined root.
+ // Closing preparation does not invalidate already-built matchers.
+ type VersionMatchers struct {
+-	root   *os.Root
+-	open   assetOpener
+-	ip     *IPSetFactory
+-	domain DomainMatcherFactory
++	verified bool
++	root     *os.Root
++	open     assetOpener
++	ip       *IPSetFactory
++	domain   DomainMatcherFactory
+ }
+ 
++func (v *VersionMatchers) IsVerifiedSnapshot() bool { return v.verified }
++
+ func OpenVersionMatchers(dir string) (*VersionMatchers, error) {
+ 	root, err := os.OpenRoot(dir)
+ 	if err != nil {
+@@ -60,6 +64,21 @@ func OpenVersionMatchers(dir string) (*VersionMatchers, error) {
+ // FreezeVersionMatchers detaches a registered asset directory from disk. Lua
+ // can request a previously unused label when growing a pool after publication.
+ func FreezeVersionMatchers(dir string) (*VersionMatchers, error) {
++	return freezeVersionMatchers(dir, nil)
++}
++
++// FreezeVerifiedVersionMatchers verifies the exact bytes that the candidate
++// will read, not a second open of files hashed by a separate pass.
++func FreezeVerifiedVersionMatchers(dir string, inventory map[string][32]byte) (*VersionMatchers, error) {
++	for _, file := range []string{DefaultGeoIPDat, DefaultGeoSiteDat} {
++		if _, ok := inventory[file]; !ok {
++			return nil, fmt.Errorf("Geo inventory missing %s", file)
++		}
++	}
++	return freezeVersionMatchers(dir, inventory)
++}
++
++func freezeVersionMatchers(dir string, inventory map[string][32]byte) (*VersionMatchers, error) {
+ 	const maxBytes = int64(512) << 20
+ 	root, err := os.OpenRoot(dir)
+ 	if err != nil {
+@@ -94,19 +113,33 @@ func FreezeVersionMatchers(dir string) (*VersionMatchers, error) {
+ 		if int64(len(content)) != st.Size() {
+ 			return fmt.Errorf("Geo asset %q changed during snapshot", name)
+ 		}
++		if inventory != nil {
++			expected, ok := inventory[name]
++			if !ok || sha256.Sum256(content) != expected {
++				return fmt.Errorf("Geo asset %q is not in the verified inventory or has a different digest", name)
++			}
++		}
+ 		assets[name] = content
+ 		remaining -= int64(len(content))
+ 		return nil
+ 	}); err != nil {
+ 		return nil, err
+ 	}
+-	return newVersionMatchers(func(name string) (io.ReadCloser, int64, error) {
++	if inventory != nil && len(assets) != len(inventory) {
++		return nil, fmt.Errorf("Geo inventory files missing from asset root")
++	}
++	v, err := newVersionMatchers(func(name string) (io.ReadCloser, int64, error) {
+ 		data, ok := assets[name]
+ 		if !ok {
+ 			return nil, 0, fs.ErrNotExist
+ 		}
+ 		return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+ 	})
++	if err != nil {
++		return nil, err
++	}
++	v.verified = inventory != nil
++	return v, nil
+ }
+ 
+ func newVersionMatchers(open assetOpener) (*VersionMatchers, error) {

@@ -1,0 +1,169 @@
+diff --git a/app/router/router.go b/app/router/router.go
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -102,31 +102,72 @@
+ 
+ // AddRule implements routing.Router.
+ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
++	if config == nil {
++		return errors.New("missing router configuration")
++	}
+ 	inst, err := config.GetInstance()
+ 	if err != nil {
+ 		return err
+ 	}
+ 	if c, ok := inst.(*Config); ok {
+-		return r.ReloadRules(c, shouldAppend)
++		return r.reloadRules(c, shouldAppend, true)
+ 	}
+ 	return errors.New("AddRule: config type error")
+ }
+ 
+ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+-	if config.DomainStrategy != r.domainStrategy {
+-		return errors.New("domainStrategy changes require a router restart")
+-	}
+-	// The scalar cannot distinguish omission from an explicitly empty script.
+-	if config.Script != "" && config.Script != r.scriptSource {
+-		return errors.New("routing script changes require a router restart")
+-	}
+-
++	return r.reloadRules(config, shouldAppend, true)
++}
++
++func (r *Router) reloadRules(config *Config, shouldAppend, inherit bool) error {
++	if config == nil {
++		return errors.New("missing router configuration")
++	}
+ 	base := r.acquire()
+ 	if base == nil {
+ 		return errors.New("router closed")
+ 	}
+ 	defer base.release()
+-	return r.rebuild(base, config, shouldAppend, base.geoRoot)
++	return r.normalizeAndRebuild(base, config, shouldAppend, inherit, nil)
++}
++
++// ReplaceRoutes applies a complete configuration against the caller's expected epoch.
++// A nil overrides map is authoritative empty, never the official replay mode.
++func (r *Router) ReplaceRoutes(expectedEpoch uint64, config *Config, overrides map[string]string) error {
++	if config == nil {
++		return errors.New("missing complete router configuration")
++	}
++	base := r.acquire()
++	if base == nil {
++		return errors.New("router closed")
++	}
++	defer base.release()
++	if base.epoch != expectedEpoch {
++		return ErrRouteConflict
++	}
++	if overrides == nil {
++		overrides = map[string]string{}
++	}
++	return r.normalizeAndRebuild(base, config, false, false, overrides)
++}
++
++func (r *Router) normalizeAndRebuild(base *routeView, config *Config, appendRules, inherit bool, overrides map[string]string) error {
++	config = proto.CloneOf(config)
++	if inherit {
++		if config.DomainStrategy == Config_AsIs {
++			config.DomainStrategy = r.domainStrategy
++		}
++		if config.Script == "" {
++			config.Script = r.scriptSource
++		}
++	}
++	if config.DomainStrategy != r.domainStrategy {
++		return errors.New("domainStrategy changes require a router restart")
++	}
++	if config.Script != r.scriptSource {
++		return errors.New("routing script changes require a router restart")
++	}
++	return r.rebuild(base, config, appendRules, base.geoRoot, overrides)
+ }
+ 
+ // reloadGeoRoot rebuilds routing conditions against one registered immutable asset root.
+@@ -140,10 +181,10 @@
+ 		return errors.New("router closed")
+ 	}
+ 	defer base.release()
+-	return r.rebuild(base, base.config, false, root)
+-}
+-
+-func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, root string) error {
++	return r.rebuild(base, base.config, false, root, nil)
++}
++
++func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, root string, overrides map[string]string) error {
+ 	config = proto.CloneOf(config)
+ 	var geo *geodata.VersionMatchers
+ 	if root != "" {
+@@ -174,6 +215,9 @@
+ 	}
+ 
+ 	for _, rule := range config.BalancingRule {
++		if rule == nil || rule.Tag == "" {
++			return errors.New("invalid balancer configuration")
++		}
+ 		if _, found := newBalancers[rule.Tag]; found {
+ 			return errors.New("duplicate balancer tag")
+ 		}
+@@ -185,7 +229,15 @@
+ 		newBalancers[rule.Tag] = balancer
+ 	}
+ 
+-	if !shouldAppend {
++	if overrides != nil {
++		for tag, target := range overrides {
++			b, ok := newBalancers[tag]
++			if !ok {
++				return errors.New("invalid override balancer tag")
++			}
++			b.override.Put(target)
++		}
++	} else if !shouldAppend {
+ 		for tag, b := range oldBalancers {
+ 			if b.override.Get() == "" {
+ 				continue
+@@ -199,6 +251,9 @@
+ 	}
+ 
+ 	for _, rule := range config.Rule {
++		if rule == nil || rule.TargetTag == nil {
++			return errors.New("missing routing rule target")
++		}
+ 		cond, err := rule.buildCondition(geo)
+ 		if err != nil {
+ 			return err
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -5,6 +5,18 @@
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ )
++
++// ErrRouteConflict denotes an epoch mismatch, including while preparing a candidate.
++var ErrRouteConflict = errors.New("route publication conflict")
++
++func (r *Router) RouteEpoch() (uint64, bool) {
++	view := r.acquire()
++	if view == nil {
++		return 0, false
++	}
++	defer view.release()
++	return view.epoch, true
++}
+ 
+ type viewResource struct {
+ 	refs  atomic.Int64
+@@ -87,7 +99,7 @@
+ 	if r.closed || r.active != base || base.epoch == ^uint64(0) {
+ 		r.mu.Unlock()
+ 		next.release()
+-		return errors.New("route publication conflict")
++		return ErrRouteConflict
+ 	}
+ 	next.epoch = base.epoch + 1
+ 	r.active = next
