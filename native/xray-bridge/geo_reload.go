@@ -82,9 +82,14 @@ func RegisterRuntime(server grpc.ServiceRegistrar, config *core.Config, initial 
 	}
 	x, err := core.New(config)
 	if err != nil {
+		g.Close()
 		return nil, nil, status.Error(codes.FailedPrecondition, "isolated Geo profile failed to initialize")
 	}
-	fail := func(err error) (*Runtime, func() error, error) { _ = x.Close(); return nil, nil, err }
+	fail := func(err error) (*Runtime, func() error, error) {
+		g.Close()
+		_ = x.Close()
+		return nil, nil, err
+	}
 	if err := x.Start(); err != nil {
 		return fail(status.Error(codes.FailedPrecondition, "isolated Geo profile failed to start"))
 	}
@@ -196,6 +201,9 @@ func (g *RegisteredGeo) Register(ctx context.Context, id, root string, inventory
 		return status.Error(codes.InvalidArgument, "registered asset root verification failed")
 	}
 	if err := ctx.Err(); err != nil {
+		if closeErr := assets.Close(); closeErr != nil {
+			return status.Error(codes.Internal, "failed to release cancelled Geo candidate")
+		}
 		return status.FromContextError(err).Err()
 	}
 	g.assets[id] = assets
@@ -219,8 +227,12 @@ func (g *RegisteredGeo) Unregister(ctx context.Context, id string) error {
 	if g.assets[id] == nil {
 		return status.Error(codes.NotFound, "unpublished asset handle not registered")
 	}
+	assets := g.assets[id]
 	delete(g.assets, id)
 	g.used[id] = true
+	if err := assets.Close(); err != nil {
+		return status.Error(codes.Internal, "failed to release unregistered Geo candidate")
+	}
 	return nil
 }
 
@@ -241,6 +253,9 @@ func (g *RegisteredGeo) PublishScoped(id string, expected, revision uint64) (*ro
 	}
 	delete(g.assets, id)
 	g.used[id] = true
+	if err := assets.Close(); err != nil {
+		panic(err)
+	}
 	return point, nil
 }
 
@@ -248,6 +263,11 @@ func (g *RegisteredGeo) PublishScoped(id string, expected, revision uint64) (*ro
 func (g *RegisteredGeo) Close() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	for _, assets := range g.assets {
+		if err := assets.Close(); err != nil {
+			panic(err)
+		}
+	}
 	g.assets = nil
 	g.used = nil
 }

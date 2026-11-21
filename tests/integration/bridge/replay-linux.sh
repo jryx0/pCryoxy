@@ -34,8 +34,13 @@ mkdir "$X" "$B"
 tar -xzf "$A" -C "$X" --strip-components=1
 cd "$X"
 for patch in "$W"/upstream-patches/00*.patch; do
-	git apply --check "$patch"
-	git apply "$patch"
+	if [[ ${patch##*/} == 0011-* ]]; then
+		git apply --unidiff-zero --check "$patch"
+		git apply --unidiff-zero "$patch"
+	else
+		git apply --check "$patch"
+		git apply "$patch"
+	fi
 done
 for f in entry_normalization hot_config route_view lua_geo_view dns_geo_candidate dns_route_epoch; do
 	dest=app/router
@@ -43,7 +48,7 @@ for f in entry_normalization hot_config route_view lua_geo_view dns_geo_candidat
 	cp "$P/${f}_test.go" "$dest/pc04_${f}_test.go"
 done
 for race in '' -race; do
-	"$G" test $race -mod=readonly -count=1 -v -run '^(TestPC04|TestRouterScriptDNSDispatcherReentry)' ./app/router ./app/dns
+	"$G" test $race -mod=readonly -count=1 -v -run '^(TestPC04|TestRouterScriptDNSDispatcherReentry)' ./app/router ./app/dns ./common/geodata
 done
 cd "$B"
 cp "$W/native/xray-bridge/"*.go "$W/native/xray-bridge/"go.{mod,sum} "$P/control_ipc_test.go" .

@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -180,41 +179,94 @@ func TestPC04RetirementAndPublishConflict(t *testing.T) {
 	}
 }
 
-func TestPC04RetiredGeoSnapshotReclaimable(t *testing.T) {
+func TestPC04RetiredGeoSnapshotReleasedAfterLastReader(t *testing.T) {
 	oldRoot, newRoot := pc04GeoRoot(t, "before.invalid", 1), pc04GeoRoot(t, "after.invalid", 2)
+	config := &Config{
+		BalancingRule: []*BalancingRule{{Tag: "pool", Strategy: "roundrobin", OutboundSelector: []string{"rr"}}},
+		Rule: []*RoutingRule{{
+			RuleTag:   "geo",
+			TargetTag: &RoutingRule_BalancingTag{BalancingTag: "pool"},
+			Domain:    []*geodata.DomainRule{{Value: &geodata.DomainRule_Geosite{Geosite: &geodata.GeoSiteRule{File: "geosite.dat", Code: "TEST"}}}},
+			Ip:        []*geodata.IPRule{{Value: &geodata.IPRule_Geoip{Geoip: &geodata.GeoIPRule{File: "geoip.dat", Code: "TEST"}}}},
+		}},
+	}
 	r := new(Router)
-	if err := r.initWithGeoRoot(context.Background(), &Config{}, nil, &luaRouteOutboundManager{}, nil, oldRoot); err != nil {
+	if err := r.initWithGeoRoot(context.Background(), config, nil, &luaRouteOutboundManager{}, nil, oldRoot); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
 	retired := r.acquire()
-	collected := make(chan struct{})
-	runtime.SetFinalizer(retired.geo, func(*geodata.VersionMatchers) { close(collected) })
+	snapshot := retired.geo
+	entered, unblock, answer := make(chan struct{}), make(chan struct{}), make(chan string, 1)
+	go func() {
+		route, err := r.PickRoute(pc04Flow("before.invalid", 1, func() {
+			close(entered)
+			<-unblock
+		}))
+		if err != nil {
+			answer <- "error: " + err.Error()
+			return
+		}
+		answer <- route.GetOutboundTag()
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader did not retain the old route view")
+	}
 	if err := r.reloadGeoRoot(newRoot); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(oldRoot); err != nil {
 		t.Fatal(err)
 	}
-	runtime.GC()
-	select {
-	case <-collected:
-		t.Fatal("Geo snapshot was reclaimed while a RouteView still referenced it")
-	default:
-	}
 	retired.release()
-	retired = nil
-	deadline := time.After(5 * time.Second)
-	for {
-		runtime.GC()
-		select {
-		case <-collected:
-			return
-		case <-deadline:
-			t.Fatal("retired Geo snapshot remained reachable after its final RouteView reference exited")
-		default:
-			runtime.Gosched()
-			time.Sleep(10 * time.Millisecond)
+	if refs, readers, released := snapshot.SnapshotState(); refs != 1 || released {
+		t.Fatalf("snapshot state while reader is active = refs:%d readers:%d released:%t", refs, readers, released)
+	}
+	close(unblock)
+	select {
+	case got := <-answer:
+		if got != "rr" {
+			t.Fatalf("old reader selected %q after asset root removal", got)
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("old reader did not finish")
+	}
+	select {
+	case <-snapshot.SnapshotReleased():
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot assets were not released after the final route reader exited")
+	}
+	if refs, readers, released := snapshot.SnapshotState(); refs != 0 || readers != 0 || !released {
+		t.Fatalf("final snapshot state = refs:%d readers:%d released:%t", refs, readers, released)
+	}
+}
+
+func TestPC04RollbackPointOwnsGeoSnapshotLease(t *testing.T) {
+	oldRoot, newRoot := pc04GeoRoot(t, "before.invalid", 1), pc04GeoRoot(t, "after.invalid", 2)
+	r := new(Router)
+	if err := r.initWithGeoRoot(context.Background(), &Config{}, nil, &luaRouteOutboundManager{}, nil, oldRoot); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	retained := &RetainedRoutes{owner: r, view: r.acquire()}
+	snapshot := retained.view.geo
+	if err := r.reloadGeoRoot(newRoot); err != nil {
+		retained.Close()
+		t.Fatal(err)
+	}
+	if refs, readers, released := snapshot.SnapshotState(); refs != 1 || released {
+		retained.Close()
+		t.Fatalf("rollback point did not retain retired snapshot: refs:%d readers:%d released:%t", refs, readers, released)
+	}
+	retained.Close()
+	select {
+	case <-snapshot.SnapshotReleased():
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot assets were not released after rollback point close")
+	}
+	if refs, readers, released := snapshot.SnapshotState(); refs != 0 || readers != 0 || !released {
+		t.Fatalf("final snapshot state = refs:%d readers:%d released:%t", refs, readers, released)
 	}
 }
