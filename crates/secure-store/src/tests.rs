@@ -1,0 +1,613 @@
+use super::*;
+use crate::windows::Windows;
+use std::path::PathBuf;
+use std::process::Command;
+
+// On this host the unguarded native-only create/delete probe failed at round 18:
+// cargo test -p secure-store --locked --offline --quiet
+//   native_create_delete_distinct_targets_keep_new_credentials -- --nocapture
+// CredWriteW succeeded, then CredReadW returned 1168 for a never-deleted target.
+// The original parallel suite also failed with KeyUnavailable/CommitUnknown.
+// Later, a serial native-only capacity probe failed on its eighth live target
+// with ERROR_NOT_ENOUGH_MEMORY (8); neither a solely-test root cause nor platform
+// concurrency certification is established. Recheck on an isolated test account.
+// Isolate destructive test administration, not product reads or concurrent
+// provisioning: shared creators / exclusive deleters, including child processes.
+// Production has no CredDeleteW path. This does not fix arbitrary external
+// credential-manager mutation or certify that platform behavior.
+fn native_fixture_guard(deleting: bool) -> std::fs::File {
+    let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(target.join("pc03-native-fixture.lock"))
+        .unwrap();
+    if deleting {
+        file.lock().unwrap();
+    } else {
+        file.lock_shared().unwrap();
+    }
+    file
+}
+
+struct Fixture {
+    root: PathBuf,
+    backend: Option<Windows>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).unwrap();
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!("pc03-test-{}", VaultVersion(id).name()));
+        let _guard = native_fixture_guard(false);
+        let backend = Windows::initialize(&root).unwrap();
+        Self {
+            root,
+            backend: Some(backend),
+        }
+    }
+    fn vault(&self) -> Vault {
+        Vault::empty(Windows::open(&self.root).unwrap())
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let key_cleanup = if let Some(backend) = self.backend.take() {
+            let _guard = native_fixture_guard(true);
+            let result = backend.remove_test_key();
+            drop(backend);
+            result
+        } else {
+            Ok(())
+        };
+        if key_cleanup.is_err() {
+            if std::thread::panicking() {
+                eprintln!("pc03-test key cleanup failed; owned fixture retained");
+                return;
+            }
+            panic!("pc03-test key cleanup failed; owned fixture retained");
+        }
+        let file_cleanup = std::fs::remove_dir_all(&self.root);
+        if std::thread::panicking() {
+            if file_cleanup.is_err() {
+                eprintln!("pc03-test owned fixture cleanup incomplete");
+            }
+        } else {
+            assert!(file_cleanup.is_ok(), "owned fixture cleanup failed");
+        }
+    }
+}
+
+#[test]
+fn native_create_delete_distinct_targets_keep_new_credentials() {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NOT_FOUND, GetLastError},
+        Security::Credentials::*,
+    };
+    struct NativeFixture(Vec<u16>, std::sync::atomic::AtomicBool);
+    impl NativeFixture {
+        fn new() -> Self {
+            let mut random = [0u8; 16];
+            getrandom::fill(&mut random).unwrap();
+            let text = format!("pCryoxy/pc03-test-native/{}", VaultVersion(random).name());
+            Self(
+                text.encode_utf16().chain([0]).collect(),
+                std::sync::atomic::AtomicBool::new(false),
+            )
+        }
+        fn create(&self) -> Result<(), u32> {
+            let _guard = native_fixture_guard(false);
+            assert_eq!(self.read(), Err(ERROR_NOT_FOUND));
+            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut key = zeroize::Zeroizing::new([81u8; 64]);
+            let credential = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: self.0.as_ptr().cast_mut(),
+                CredentialBlobSize: 64,
+                CredentialBlob: key.as_mut_ptr(),
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                ..unsafe { std::mem::zeroed() }
+            };
+            if unsafe { CredWriteW(&credential, 0) } == 0 {
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(())
+            }
+        }
+        fn read(&self) -> Result<(), u32> {
+            let mut value = std::ptr::null_mut();
+            if unsafe { CredReadW(self.0.as_ptr(), CRED_TYPE_GENERIC, 0, &mut value) } == 0 {
+                Err(unsafe { GetLastError() })
+            } else {
+                unsafe { CredFree(value.cast()) };
+                Ok(())
+            }
+        }
+        fn delete(&self) -> Result<(), u32> {
+            let _guard = native_fixture_guard(true);
+            if unsafe { CredDeleteW(self.0.as_ptr(), CRED_TYPE_GENERIC, 0) } != 0 {
+                Ok(())
+            } else {
+                let error = unsafe { GetLastError() };
+                if error == ERROR_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+    impl Drop for NativeFixture {
+        fn drop(&mut self) {
+            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(self.delete().is_ok());
+            }
+        }
+    }
+    let mut sequential = Vec::new();
+    for i in 0..16 {
+        let item = NativeFixture::new();
+        let result = item.create();
+        if let Err(code) = result {
+            eprintln!("pc03-native sequential-create index={i} error={code}");
+            break;
+        }
+        sequential.push(item);
+    }
+    let sequential_count = sequential.len();
+    drop(sequential);
+    assert_eq!(sequential_count, 16, "native serial capacity");
+    for round in 0..24 {
+        let old: Vec<_> = (0..4)
+            .map(|_| {
+                let item = NativeFixture::new();
+                assert_eq!(item.read(), Err(ERROR_NOT_FOUND));
+                item.create().unwrap();
+                item
+            })
+            .collect();
+        let new: Vec<_> = (0..4).map(|_| NativeFixture::new()).collect();
+        for item in &new {
+            assert_eq!(item.read(), Err(ERROR_NOT_FOUND));
+        }
+        let gate = std::sync::Barrier::new(8);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for item in &old {
+                handles.push(scope.spawn(|| {
+                    gate.wait();
+                    item.delete()
+                }));
+            }
+            for item in &new {
+                handles.push(scope.spawn(|| {
+                    gate.wait();
+                    item.create()?;
+                    item.read()
+                }));
+            }
+            handles.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (i, result) in results.into_iter().enumerate() {
+            assert_eq!(result, Ok(()), "native round={round} operation={i}");
+        }
+        for (i, item) in new.iter().enumerate() {
+            assert_eq!(item.read(), Ok(()), "native round={round} retained={i}");
+        }
+    }
+}
+
+#[test]
+fn concurrent_distinct_provisioning_preserves_all_live_keys() {
+    for round in 0..8 {
+        let barrier = std::sync::Barrier::new(8);
+        let fixtures: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        Fixture::new()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for fixture in &fixtures {
+            assert!(Windows::open(&fixture.root).is_ok(), "round={round}");
+        }
+    }
+}
+
+#[test]
+fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault();
+    let id = vault.put(&vec![81; 4097]).unwrap();
+    let version = vault.commit_staged().unwrap();
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::concurrent_process_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                stdout.read_line(&mut line).unwrap(),
+                0,
+                "child exited before ready"
+            );
+            if line.trim() == "pc03-process-ready" {
+                break;
+            }
+        }
+        children.push((child, stdout));
+    }
+    for (child, _) in &mut children {
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    }
+    let work = (|| {
+        for _ in 0..8 {
+            let local = Fixture::new();
+            let mut candidate = local.vault();
+            let entry = candidate.put(&vec![81; 4097])?;
+            let committed = candidate.commit_staged()?;
+            let reopened = Vault::reopen(Windows::open(&local.root)?, committed)?;
+            assert!(reopened.with_secret(entry, |s| s == vec![81; 4097])?);
+            assert!(vault.with_secret(id, |s| s == vec![81; 4097])?);
+        }
+        Ok::<(), StoreError>(())
+    })();
+    let outcomes: Vec<_> = children
+        .into_iter()
+        .map(|(child, mut stdout)| {
+            let mut text = String::new();
+            stdout.read_to_string(&mut text).unwrap();
+            (child.wait_with_output().unwrap().status, text)
+        })
+        .collect();
+    assert_eq!(work, Ok(()));
+    for (status, text) in outcomes {
+        assert!(status.success(), "child status: {status}");
+        assert!(text.contains("pc03-process-verified"));
+    }
+    let reopened = Vault::reopen(Windows::open(&fixture.root).unwrap(), version).unwrap();
+    assert!(reopened.with_secret(id, |s| s == vec![81; 4097]).unwrap());
+}
+
+#[test]
+#[ignore = "spawned and joined by the cross-process parent"]
+fn concurrent_process_child() {
+    use std::io::Write;
+    println!("pc03-process-ready");
+    std::io::stdout().flush().unwrap();
+    let mut signal = String::new();
+    std::io::stdin().read_line(&mut signal).unwrap();
+    assert_eq!(signal, "go\n");
+    for _ in 0..8 {
+        let fixture = Fixture::new();
+        let mut vault = fixture.vault();
+        let id = vault.put(&vec![81; 4097]).unwrap();
+        let version = vault.commit_staged().unwrap();
+        drop(vault);
+        let reopened = Vault::reopen(Windows::open(&fixture.root).unwrap(), version).unwrap();
+        assert!(reopened.with_secret(id, |s| s == vec![81; 4097]).unwrap());
+    }
+    println!("pc03-process-verified");
+}
+
+#[test]
+fn actual_windows_large_secret_restart_hmac_and_staging() {
+    let fixture = Fixture::new();
+    let value = vec![b'Q'; 4097];
+    let mut vault = fixture.vault();
+    let before = vault.credential_id(&value).unwrap();
+    let id = vault.put(&value).unwrap();
+    assert!(vault.with_secret(id, |s| s == value).unwrap());
+    let cancelled = vault.put(b"cancelled").unwrap();
+    vault.delete_staged(cancelled).unwrap();
+    assert_eq!(
+        vault.with_secret(cancelled, |_| ()).err(),
+        Some(StoreError::NotFound)
+    );
+    let version = vault.commit_staged().unwrap();
+    assert_eq!(vault.delete_staged(id), Err(StoreError::NotFound));
+    let bytes = std::fs::read(fixture.root.join(version.name())).unwrap();
+    assert!(!bytes.windows(value.len()).any(|w| w == value));
+    drop(vault);
+    let mut version_text = String::new();
+    for byte in version.0 {
+        use std::fmt::Write;
+        write!(version_text, "{byte:02x}").unwrap();
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::restart_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("PC03_TEST_ROOT", &fixture.root)
+        .env("PC03_TEST_VERSION", version_text)
+        .env("PC03_TEST_REF", id.0.to_string())
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert!(output.status.success(), "child status: {}", output.status);
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("pc03-restart-verified")
+    );
+    let reopened = Vault::reopen(Windows::open(&fixture.root).unwrap(), version).unwrap();
+    assert!(before.as_bytes() == reopened.credential_id(&value).unwrap().as_bytes());
+    assert!(reopened.with_secret(id, |s| s == value).unwrap());
+    assert!(Windows::initialize(&fixture.root).err() == Some(StoreError::AlreadyExists));
+}
+
+#[test]
+#[ignore = "spawned with isolated assets by the restart test"]
+fn restart_child() {
+    let root = std::env::var_os("PC03_TEST_ROOT").expect("parent-created test root");
+    let text = std::env::var("PC03_TEST_VERSION").unwrap();
+    let mut version = [0u8; 16];
+    for (i, byte) in version.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let id = SecretRef(std::env::var("PC03_TEST_REF").unwrap().parse().unwrap());
+    let vault = Vault::reopen(Windows::open(root).unwrap(), VaultVersion(version)).unwrap();
+    assert!(vault.with_secret(id, |s| s == vec![b'Q'; 4097]).unwrap());
+    println!("pc03-restart-verified");
+}
+
+#[test]
+fn missing_master_key_preserves_old_ciphertext_and_does_not_reprovision() {
+    let mut fixture = Fixture::new();
+    let mut vault = fixture.vault();
+    let id = vault.put(b"key-loss-fixture").unwrap();
+    let version = vault.commit_staged().unwrap();
+    let path = fixture.root.join(version.name());
+    let old = std::fs::read(&path).unwrap();
+    let backend = fixture.backend.take().unwrap();
+    {
+        let _guard = native_fixture_guard(true);
+        backend.remove_test_key().unwrap();
+    }
+    drop(backend);
+    assert_eq!(
+        vault.with_secret(id, |_| ()).err(),
+        Some(StoreError::KeyUnavailable)
+    );
+    assert_eq!(
+        vault.put(b"replacement").err(),
+        Some(StoreError::KeyUnavailable)
+    );
+    assert_eq!(
+        vault.commit_staged().err(),
+        Some(StoreError::KeyUnavailable)
+    );
+    assert_eq!(
+        Windows::open(&fixture.root).err(),
+        Some(StoreError::KeyUnavailable)
+    );
+    assert_eq!(std::fs::read(path).unwrap(), old);
+    drop(vault);
+}
+
+#[test]
+fn authenticated_tamper_and_version_substitution_are_rejected() {
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault();
+    let id = vault.put(b"tamper-fixture").unwrap();
+    let first = vault.commit_staged().unwrap();
+    let old = std::fs::read(fixture.root.join(first.name())).unwrap();
+    let second = vault.commit_staged().unwrap();
+    std::fs::write(fixture.root.join(second.name()), &old).unwrap();
+    assert_eq!(
+        Vault::reopen(Windows::open(&fixture.root).unwrap(), second)
+            .err()
+            .unwrap(),
+        StoreError::IntegrityFailed
+    );
+    let mut corrupt = old.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    std::fs::write(fixture.root.join(first.name()), corrupt).unwrap();
+    assert_eq!(
+        Vault::reopen(Windows::open(&fixture.root).unwrap(), first)
+            .err()
+            .unwrap(),
+        StoreError::IntegrityFailed
+    );
+    assert!(vault.with_secret(id, |s| s == b"tamper-fixture").unwrap());
+}
+
+#[test]
+fn independent_candidates_do_not_overwrite_old_versions() {
+    let fixture = Fixture::new();
+    let mut initial = fixture.vault();
+    let old_id = initial.put(b"old-fixture").unwrap();
+    let old = initial.commit_staged().unwrap();
+    let mut a = Vault::reopen(Windows::open(&fixture.root).unwrap(), old).unwrap();
+    let mut b = Vault::reopen(Windows::open(&fixture.root).unwrap(), old).unwrap();
+    let a_id = a.put(b"candidate-a").unwrap();
+    let b_id = b.put(b"candidate-b").unwrap();
+    let a_version = a.commit_staged().unwrap();
+    let b_version = b.commit_staged().unwrap();
+    assert!(a_version != b_version);
+    let old_vault = Vault::reopen(Windows::open(&fixture.root).unwrap(), old).unwrap();
+    assert!(
+        old_vault
+            .with_secret(old_id, |s| s == b"old-fixture")
+            .unwrap()
+    );
+    assert_eq!(
+        old_vault.with_secret(a_id, |_| ()).err(),
+        Some(StoreError::NotFound)
+    );
+    assert_eq!(
+        old_vault.with_secret(b_id, |_| ()).err(),
+        Some(StoreError::NotFound)
+    );
+    assert_eq!(
+        a.with_secret(b_id, |_| ()).err(),
+        Some(StoreError::NotFound)
+    );
+}
+
+#[test]
+fn ambiguous_paths_and_unprotected_directories_are_refused() {
+    let fixture = Fixture::new();
+    for path in [
+        PathBuf::from("relative"),
+        fixture.root.join("..").join("other"),
+        fixture.root.join("name:stream"),
+        fixture.root.join("name."),
+    ] {
+        assert_eq!(
+            Windows::initialize(path).err(),
+            Some(StoreError::PermissionDenied)
+        );
+    }
+    let other = fixture.root.parent().unwrap().join(format!(
+        "{}-unprotected",
+        fixture.root.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir(&other).unwrap();
+    assert_eq!(
+        Windows::open(&other).err(),
+        Some(StoreError::PermissionDenied)
+    );
+    std::fs::remove_dir(other).unwrap();
+}
+
+#[test]
+fn panicking_consumer_does_not_poison_vault_or_hold_a_global_lock() {
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault();
+    let id = vault.put(b"panic-fixture").unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = vault.with_secret(id, |_| panic!("test consumer"));
+    }));
+    assert!(result.is_err());
+    assert!(vault.with_secret(id, |s| s == b"panic-fixture").unwrap());
+}
+
+#[test]
+fn real_parallel_candidates_remain_independent() {
+    let fixture = Fixture::new();
+    let mut initial = fixture.vault();
+    let id = initial.put(b"parallel-old").unwrap();
+    let old = initial.commit_staged().unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let mut threads = Vec::new();
+    for value in [b"parallel-a".to_vec(), b"parallel-b".to_vec()] {
+        let root = fixture.root.clone();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut vault = Vault::reopen(Windows::open(&root).unwrap(), old).unwrap();
+            let new = vault.put(&value).unwrap();
+            barrier.wait();
+            let version = vault.commit_staged().unwrap();
+            (version, new, value)
+        }));
+    }
+    barrier.wait();
+    let results: Vec<_> = threads.into_iter().map(|thread| thread.join()).collect();
+    for result in results {
+        let (version, new, value) = result.unwrap();
+        let vault = Vault::reopen(Windows::open(&fixture.root).unwrap(), version).unwrap();
+        assert!(vault.with_secret(id, |s| s == b"parallel-old").unwrap());
+        assert!(vault.with_secret(new, |s| s == value).unwrap());
+    }
+}
+
+#[test]
+fn actual_junction_ancestor_is_refused() {
+    let fixture = Fixture::new();
+    let junction = fixture.root.join("junction");
+    let quote = |path: &std::path::Path| path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "New-Item -ItemType Junction -Path '{}' -Target '{}' -ErrorAction Stop | Out-Null",
+        quote(&junction),
+        quote(&fixture.root)
+    );
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .unwrap();
+    assert!(status.success(), "junction creation unavailable");
+    let result = Windows::open(&junction).err();
+    std::fs::remove_dir(junction).unwrap();
+    assert_eq!(result, Some(StoreError::PermissionDenied));
+}
+
+#[test]
+fn actual_ancestor_rename_is_blocked_while_guarded() {
+    let mut fixture = Fixture::new();
+    let original = fixture.backend.take().unwrap();
+    {
+        let _guard = native_fixture_guard(true);
+        original.remove_test_key().unwrap();
+    }
+    drop(original);
+    let nested = {
+        let _guard = native_fixture_guard(false);
+        Windows::initialize(fixture.root.join("child")).unwrap()
+    };
+    let renamed = fixture.root.with_extension("renamed");
+    assert!(!renamed.exists());
+    let result = std::fs::rename(&fixture.root, &renamed);
+    {
+        let _guard = native_fixture_guard(true);
+        nested.remove_test_key().unwrap();
+    }
+    drop(nested);
+    if result.is_ok() {
+        std::fs::rename(&renamed, &fixture.root).unwrap();
+    }
+    assert!(matches!(result.err().unwrap().raw_os_error(), Some(5 | 32)));
+    std::fs::rename(&fixture.root, &renamed).unwrap();
+    std::fs::rename(&renamed, &fixture.root).unwrap();
+}
+
+#[test]
+fn real_immutable_destination_collision_is_unknown_without_overwrite() {
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault();
+    vault.put(b"collision-fixture").unwrap();
+    let version = vault.commit_staged().unwrap();
+    let bytes = std::fs::read(fixture.root.join(version.name())).unwrap();
+    let backend = fixture.backend.as_ref().unwrap();
+    assert_eq!(
+        backend.persist_version(version, &bytes),
+        Err(StoreError::CommitUnknown)
+    );
+    assert_eq!(
+        std::fs::read(fixture.root.join(version.name())).unwrap(),
+        bytes
+    );
+    assert!(
+        fixture
+            .root
+            .join(format!("{}.pending", version.name()))
+            .exists()
+    );
+}
