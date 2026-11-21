@@ -52,12 +52,22 @@ for race in '' -race; do
 done
 cd "$B"
 cp "$W/native/xray-bridge/"*.go "$W/native/xray-bridge/"go.{mod,sum} "$P/control_ipc_test.go" .
+mkdir -p "$B/abi/cmd" "$B/abi/include"
+cp "$W/native/xray-bridge/abi/cmd/"*.go "$B/abi/cmd/"
+cp "$W/native/xray-bridge/abi/include/pc04_preflight_v1.h" "$B/abi/include/"
 "$G" mod edit "-replace=github.com/xtls/xray-core=$X"
 "$G" mod graph > "$B/module-graph.txt"
 for race in '' -race; do
-	"$G" test $race -mod=readonly -count=1 -v .
+	"$G" test $race -mod=readonly -count=1 -v ./...
 done
 cmp go.sum "$W/native/xray-bridge/go.sum"
+"$G" build -mod=readonly -trimpath -buildvcs=false -buildmode=c-shared -o "$B/libpc04_preflight.so" ./abi/cmd
+"$Z" version
+sha256sum "$B/libpc04_preflight.so"
+"$Z" cc --version
+"$Z" cc -std=c11 -O2 -pthread -I"$B/abi/include" "$P/pc04_preflight_abi_smoke.c" \
+	-L"$B" -lpc04_preflight -Wl,-rpath,"$B" -o "$B/pc04_preflight_abi_smoke"
+"$B/pc04_preflight_abi_smoke"
 test ! -e "$O"
 GOCACHE="$S/build-cache-first" GOTMPDIR="$S/scratch-first" "$G" build -mod=readonly -trimpath -buildvcs=false -buildmode=archive -o "$B/first.a" .
 GOCACHE="$S/build-cache-second" GOTMPDIR="$S/scratch-second" "$G" build -mod=readonly -trimpath -buildvcs=false -buildmode=archive -o "$B/second.a" .

@@ -5,12 +5,8 @@ import (
 	"errors"
 	"maps"
 	"path/filepath"
-	"strings"
 	"sync"
 
-	"github.com/xtls/xray-core/app/dispatcher"
-	appdns "github.com/xtls/xray-core/app/dns"
-	"github.com/xtls/xray-core/app/proxyman"
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/geodata"
@@ -20,7 +16,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type GeoRoot struct {
@@ -31,50 +26,14 @@ type GeoRoot struct {
 // RegisterRuntime owns the validated core and mounts its management APIs on a
 // caller-owned private transport. It never adopts an externally built core.
 func RegisterRuntime(server grpc.ServiceRegistrar, config *core.Config, initial GeoRoot, authorize func(context.Context) bool) (*Runtime, func() error, error) {
-	if config == nil || server == nil || authorize == nil {
-		return nil, nil, status.Error(codes.InvalidArgument, "core config, registrar and authorization required")
+	if server == nil || authorize == nil {
+		return nil, nil, status.Error(codes.InvalidArgument, "registrar and authorization required")
 	}
-	config = proto.CloneOf(config)
-	if len(config.Inbound) != 0 || len(config.Outbound) != 0 || len(config.Extension) != 0 || len(config.ProtoReflect().GetUnknown()) != 0 {
-		return nil, nil, status.Error(codes.FailedPrecondition, "isolated Geo profile cannot attest configured inbounds, outbounds or extensions")
+	if config != nil {
+		config = proto.CloneOf(config)
 	}
-	types := map[string]bool{}
-	for _, raw := range config.App {
-		if raw == nil {
-			return nil, nil, status.Error(codes.InvalidArgument, "missing Geo profile feature")
-		}
-		switch raw.GetType() {
-		case "xray.app.router.Config", "xray.app.dns.Config", "xray.app.dispatcher.Config", "xray.app.proxyman.OutboundConfig":
-		default:
-			return nil, nil, status.Error(codes.FailedPrecondition, "isolated Geo profile cannot attest configured feature: "+raw.GetType())
-		}
-		app, err := raw.GetInstance()
-		if err != nil {
-			return nil, nil, status.Error(codes.InvalidArgument, "invalid Geo profile feature")
-		}
-		if !knownGeoFields(app.ProtoReflect()) || len(raw.ProtoReflect().GetUnknown()) != 0 {
-			return nil, nil, status.Error(codes.FailedPrecondition, "unknown field in isolated Geo profile")
-		}
-		switch app := app.(type) {
-		case *appdns.Config:
-			if err := validateIsolatedDNS(app); err != nil {
-				return nil, nil, err
-			}
-		case *router.Config:
-			if err := validateProfileRoutes(app, true); err != nil {
-				return nil, nil, err
-			}
-		case *dispatcher.Config, *proxyman.OutboundConfig:
-		default:
-			return nil, nil, status.Error(codes.FailedPrecondition, "isolated Geo profile cannot attest configured feature: "+raw.GetType())
-		}
-		if types[raw.GetType()] {
-			return nil, nil, status.Error(codes.FailedPrecondition, "duplicate Geo profile feature")
-		}
-		types[raw.GetType()] = true
-	}
-	if len(types) != 4 {
-		return nil, nil, status.Error(codes.FailedPrecondition, "isolated Geo profile requires router, DNS, dispatcher and outbound manager")
+	if err := ValidateRestrictedProfile(config, initial); err != nil {
+		return nil, nil, err
 	}
 	g := NewRegisteredGeo(nil)
 	if err := g.Register(context.Background(), initial.ID, initial.Directory, initial.SHA256); err != nil {
@@ -106,52 +65,6 @@ func RegisterRuntime(server grpc.ServiceRegistrar, config *core.Config, initial 
 		return fail(err)
 	}
 	return s, func() error { s.Close(); return x.Close() }, nil
-}
-
-func knownGeoFields(msg protoreflect.Message) bool {
-	if len(msg.GetUnknown()) != 0 {
-		return false
-	}
-	returnFields := true
-	msg.Range(func(field protoreflect.FieldDescriptor, val protoreflect.Value) bool {
-		switch {
-		case field.IsMap():
-			if field.MapValue().Message() != nil {
-				val.Map().Range(func(_ protoreflect.MapKey, value protoreflect.Value) bool {
-					returnFields = knownGeoFields(value.Message())
-					return returnFields
-				})
-			}
-		case field.Message() != nil && field.IsList():
-			for i := 0; i < val.List().Len() && returnFields; i++ {
-				returnFields = knownGeoFields(val.List().Get(i).Message())
-			}
-		case field.Message() != nil:
-			returnFields = knownGeoFields(val.Message())
-		}
-		return returnFields
-	})
-	return returnFields
-}
-
-func validateIsolatedDNS(cfg *appdns.Config) error {
-	if len(cfg.GetStaticHosts()) != 0 || cfg.GetScript() != "" {
-		return status.Error(codes.FailedPrecondition, "isolated Geo bootstrap cannot use static host matchers or DNS script")
-	}
-	for _, ns := range cfg.GetNameServer() {
-		if len(ns.GetDomain()) != 0 || len(ns.GetExpectedIp()) != 0 || len(ns.GetUnexpectedIp()) != 0 {
-			return status.Error(codes.FailedPrecondition, "isolated Geo bootstrap cannot use DNS matchers")
-		}
-		ep := ns.GetAddress()
-		if ep == nil || ep.GetAddress() == nil || ep.GetPort() > 65535 {
-			return status.Error(codes.InvalidArgument, "invalid Geo DNS endpoint")
-		}
-		// Classic UDP needs a dispatchable outbound, absent in this profile.
-		if !strings.EqualFold(ep.GetAddress().GetDomain(), "localhost") || ep.GetPort() != 0 || ep.GetNetwork() != 0 {
-			return status.Error(codes.FailedPrecondition, "profile supports only the built-in localhost DNS backend")
-		}
-	}
-	return nil
 }
 
 func (s *Runtime) RegisterGeoRoot(ctx context.Context, root GeoRoot) error {

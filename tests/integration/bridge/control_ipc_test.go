@@ -160,7 +160,7 @@ func TestPC04ProfileGeoRPC(t *testing.T) {
 	cfg := &core.Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{}), serial.ToTypedMessage(&dispatcher.Config{}), serial.ToTypedMessage(&appdns.Config{}), serial.ToTypedMessage(&router.Config{})}}
 	s := grpc.NewServer()
 	defer s.Stop()
-	for _, name := range []string{"sniffing", "proxy/dns", "freedom", "finalmask", "cron", "routing bootstrap", "DNS bootstrap", "unknown", "extension",
+	for _, name := range []string{"sniffing", "proxy/dns", "freedom", "finalmask", "cron", "routing bootstrap", "DNS bootstrap", "unknown", "unknown core field", "extension",
 		"https://127.0.0.1", "h2c://127.0.0.1", "https+local://127.0.0.1", "h2c+local://127.0.0.1",
 		"quic+local://127.0.0.1", "tcp://127.0.0.1", "tcp+local://127.0.0.1", "fakedns", "raw TCP", "hostname UDP"} {
 		t.Run(name, func(t *testing.T) {
@@ -181,6 +181,8 @@ func TestPC04ProfileGeoRPC(t *testing.T) {
 				feature := &appdns.Config{}
 				feature.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 100, protowire.VarintType), 1))
 				rejected.App[2] = serial.ToTypedMessage(feature)
+			case "unknown core field":
+				rejected.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 100, protowire.VarintType), 1))
 			case "extension":
 				rejected.Extension = []*serial.TypedMessage{{Type: "unregistered.Config"}}
 			default:
@@ -191,15 +193,22 @@ func TestPC04ProfileGeoRPC(t *testing.T) {
 				}
 				rejected.App[2] = serial.ToTypedMessage(&appdns.Config{NameServer: []*appdns.NameServer{{Address: addr}}})
 			}
+			prepareErr := bridge.ValidateRestrictedProfile(rejected, old)
+			if prepareErr == nil || len(s.GetServiceInfo()) != 0 {
+				t.Fatalf("pure prepare accepted rejected configuration or registered services: %v", prepareErr)
+			}
 			_, _, err := bridge.RegisterRuntime(s, rejected, old, func(context.Context) bool { return true })
-			if (status.Code(err) != codes.FailedPrecondition && status.Code(err) != codes.InvalidArgument) || len(s.GetServiceInfo()) != 0 {
-				t.Fatalf("configuration registered services: %v", err)
+			if status.Code(err) != status.Code(prepareErr) || err.Error() != prepareErr.Error() || len(s.GetServiceInfo()) != 0 {
+				t.Fatalf("runtime prepare result differs or registered services: prepare=%v runtime=%v", prepareErr, err)
 			}
 		})
 	}
 	cfg.App[2] = serial.ToTypedMessage(&appdns.Config{NameServer: []*appdns.NameServer{{
 		Address: &xnet.Endpoint{Address: &xnet.IPOrDomain{Address: &xnet.IPOrDomain_Domain{Domain: "localhost"}}},
 	}}})
+	if err := bridge.ValidateRestrictedProfile(cfg, old); err != nil {
+		t.Fatalf("valid profile rejected by pure prepare: %v", err)
+	}
 	rt, stop, err := bridge.RegisterRuntime(s, cfg, old, func(context.Context) bool { return true })
 	if err != nil {
 		t.Fatal(err)
