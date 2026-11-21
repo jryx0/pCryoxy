@@ -56,7 +56,7 @@ ABI v1 保持原样、继续只做纯 prepare。新运行时接口使用独立�
 | `PC04ABI_v2_runtime_status` | 以 handle 查询固定大小的安全状态投影。 |
 | `PC04ABI_v2_runtime_close` | 停止并释放 handle 持有的全部 Go/Xray/transport 资源。 |
 
-每个函数都先比较 `expected_abi_version`；不匹配时返回 `ABI_VERSION_MISMATCH`，不得先解引用其他参数。函数只接收 C caller-owned 的只读输入内存和 caller-owned 输出内存；Go 立即复制输入，不保存任何 C/Go 跨调用指针。长度使用 `uint32_t`，不使用依赖平台位数的 `size_t`。
+每个 runtime 操作函数都先比较 `expected_abi_version`；不匹配时返回 `ABI_VERSION_MISMATCH`，不得先解引用其他参数。版本查询函数 `PC04ABI_v2_version()` 用于发现版本，不接收 `expected_abi_version`。函数只接收 C caller-owned 的只读输入内存和 caller-owned 输出内存；Go 立即复制输入，不保存任何 C/Go 跨调用指针。长度使用 `uint32_t`，不使用依赖平台位数的 `size_t`。
 
 输入上限沿用现有边界：`proto.Marshal(*core.Config)` 配置 bytes 16 MiB、Geo assets 2-4096 项、单路径及 ID 最多 4096 bytes、socket path 最多 4096 bytes。Geo asset path 为相对 slash-separated 路径。Geo version ID 在 ABI v2 边界额外限定为 `[A-Za-z0-9._-]{1,128}`，避免 status 把路径或控制字符投影给 Rust；此为 ABI 安全编码约束，不复制或替代 profile 校验。socket path 必须为绝对 clean path，父目录由 PC-18 预建且无 symlink、owner 为服务 UID、权限精确 `0700`；目标 socket path 必须不存在，遇到普通文件、socket 或 symlink 均拒绝，不覆盖。调用方必须提供有效、在调用期间可读/可写的内存；ABI 无法安全探测任意未映射/只读错误地址。
 
@@ -69,6 +69,7 @@ ABI v1 保持原样、继续只做纯 prepare。新运行时接口使用独立�
 - 全局 registry 保存一个 STARTING/READY/CLOSING/FAILED record。校验顺序为：sequence 非零、常数时间比较 HMAC、sequence 不大于 `lastIssued`，之后再查 registry。活动记录按状态返回；合法已签发但记录已删除的 handle 重复 close 返回 `ALREADY_CLOSED`，status 返回 `INVALID_HANDLE`。从未签发序号大于 `lastIssued`，即使测试构造出有效 HMAC 也返回 `INVALID_HANDLE`。只有成功写出 handle 后才推进 `lastIssued`，序号耗尽时拒绝新建且不得回绕。进程重启后随机 key 改变，旧 handle 返回 `INVALID_HANDLE`。
 - Serve 在 READY 后异常退出时，registry 保留不持有任何资源的 FAILED record，直到 close；资源 cleanup 完成前 status 可见 CLOSING。正常 close 与 Serve exit 通过同一 record mutex/状态区分，intentional close 不记为 FAILED。
 - `status` 是固定 296-byte caller-owned struct，头文件用静态断言冻结 `sizeof`、alignment 与 offsets。字段依序为 `uint32_t struct_size/phase/safe_error/ready`、`uint64_t epoch/revision`、`char instance_id[129]`、`char geo_version[129]`、`uint8_t reserved[6]`；整数使用本机 ABI byte order（仅同进程调用），reserved 和 unused buffer 字节写零。
+- v2 status struct 不内嵌 ABI/version 字段，版本由版本查询函数和 `expected_abi_version` 参数表达；这是为保持 296-byte v2 布局兼容而作出的冻结规格选择。不得在 v2 中改变字段顺序、宽度、alignment、padding 或总大小；未来扩展须使用新 ABI 版本或显式扩展结构。
 - 调用方先把 `struct_size` 设为其可写 buffer 大小。小于 296 返回 `INVALID_ARGUMENT` 且不写输出；大于等于 296 时只写前 296 bytes，并将输出 `struct_size` 设为 296，不碰调用方 tail bytes。`instance_id`/`geo_version` 为 ASCII C string，1-128 bytes，加一个 NUL；不截断，越界视为 `INTERNAL_ERROR`。
 - 固定 phase：`UNINITIALIZED=0`、`STARTING=1`、`READY=2`、`FAILED=3`、`CLOSING=4`、`CLOSED=5`。正常 create 同步返回后首次可见 `READY`；STARTING/UNINITIALIZED/CLOSED 作为定义值但 status 不返回（无 handle/handle 已关闭）。`FAILED` status 返回 `OK`、`ready=0`，safe error 仅为固定 transport/internal enum；CLOSING 返回 `OK`、`ready=0`。READY 返回 `OK`、`ready=1`、`safe_error=NONE`。
 - status 不返回配置、credential/ref、ticket、完整 Geo 路径/内容、outbound digest、Go pointer 或错误原文。
