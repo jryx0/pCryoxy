@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -176,5 +177,44 @@ func TestPC04RetirementAndPublishConflict(t *testing.T) {
 	}
 	if got := r.ListRule(); len(got) != 0 {
 		t.Fatal("conflict restored a removed rule")
+	}
+}
+
+func TestPC04RetiredGeoSnapshotReclaimable(t *testing.T) {
+	oldRoot, newRoot := pc04GeoRoot(t, "before.invalid", 1), pc04GeoRoot(t, "after.invalid", 2)
+	r := new(Router)
+	if err := r.initWithGeoRoot(context.Background(), &Config{}, nil, &luaRouteOutboundManager{}, nil, oldRoot); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	retired := r.acquire()
+	collected := make(chan struct{})
+	runtime.SetFinalizer(retired.geo, func(*geodata.VersionMatchers) { close(collected) })
+	if err := r.reloadGeoRoot(newRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(oldRoot); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	select {
+	case <-collected:
+		t.Fatal("Geo snapshot was reclaimed while a RouteView still referenced it")
+	default:
+	}
+	retired.release()
+	retired = nil
+	deadline := time.After(5 * time.Second)
+	for {
+		runtime.GC()
+		select {
+		case <-collected:
+			return
+		case <-deadline:
+			t.Fatal("retired Geo snapshot remained reachable after its final RouteView reference exited")
+		default:
+			runtime.Gosched()
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 }
