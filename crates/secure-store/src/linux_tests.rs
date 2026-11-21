@@ -1,6 +1,6 @@
 use crate::{Backend, StoreError, Vault, VaultVersion, linux::Linux};
 use core_ir::SecretRef;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 
 struct Fixture(PathBuf);
@@ -36,6 +36,22 @@ fn linux_real_roundtrip_restart_permissions_and_missing_key() {
     let version = vault.commit_staged().unwrap();
     let old_path = fixture.0.join(version.name());
     let old = std::fs::read(&old_path).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let root_metadata = std::fs::metadata(&fixture.0).unwrap();
+    let key_metadata = std::fs::metadata(fixture.0.join("master.key")).unwrap();
+    let vault_metadata = std::fs::metadata(&old_path).unwrap();
+    assert_eq!(
+        (root_metadata.uid(), root_metadata.mode() & 0o777),
+        (uid, 0o700)
+    );
+    assert_eq!(
+        (key_metadata.uid(), key_metadata.mode() & 0o777),
+        (uid, 0o600)
+    );
+    assert_eq!(
+        (vault_metadata.uid(), vault_metadata.mode() & 0o777),
+        (uid, 0o600)
+    );
     assert!(vault.with_secret(id, |s| s == value).unwrap());
     drop(vault);
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -105,6 +121,34 @@ fn linux_restart_child() {
     .unwrap();
     assert!(vault.with_secret(id, |s| s == vec![81; 4097]).unwrap());
     println!("pc03-restart-verified");
+}
+
+#[test]
+#[ignore = "prepared and cleaned by the isolated service-UID harness"]
+fn linux_prepare_service_uid_fixture() {
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault();
+    let id = vault.put(&vec![81; 4097]).unwrap();
+    let version = vault.commit_staged().unwrap();
+    drop(vault);
+    println!(
+        "pc03-service-fixture|{}|{}|{}",
+        fixture.0.display(),
+        version.name().trim_end_matches(".vault"),
+        id.0
+    );
+    std::mem::forget(fixture);
+}
+
+#[test]
+#[ignore = "spawned as a different UID by the isolated service-UID harness"]
+fn linux_other_uid_open_denied_child() {
+    let root = std::env::var_os("PCRYOXY_PC03_LINUX_CHILD_ROOT").unwrap();
+    assert!(matches!(
+        Linux::open(PathBuf::from(root)),
+        Err(StoreError::PermissionDenied)
+    ));
+    println!("pc03-other-uid-denied");
 }
 
 #[test]
