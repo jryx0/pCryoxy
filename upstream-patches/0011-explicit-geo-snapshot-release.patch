@@ -1,0 +1,178 @@
+--- a/common/geodata/version_matchers.go
++++ b/common/geodata/version_matchers.go
+@@ -9,0 +10,2 @@
++	"sync"
++	"sync/atomic"
+@@ -30,0 +33,2 @@
++	snapshot *assetSnapshot
++	released atomic.Bool
+@@ -34,0 +39,112 @@
++type assetSnapshot struct {
++	mu         sync.Mutex
++	assets     map[string][]byte
++	references int
++	readers    int
++	released   chan struct{}
++	closed     bool
++}
++
++type snapshotReader struct {
++	*bytes.Reader
++	snapshot *assetSnapshot
++	once     sync.Once
++}
++
++func (r *snapshotReader) Close() error {
++	r.once.Do(func() {
++		r.Reader.Reset(nil)
++		r.snapshot.releaseReader()
++	})
++	return nil
++}
++
++func (s *assetSnapshot) open(name string) (io.ReadCloser, int64, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed || s.references == 0 {
++		return nil, 0, fmt.Errorf("Geo snapshot is released")
++	}
++	data, ok := s.assets[name]
++	if !ok {
++		return nil, 0, fs.ErrNotExist
++	}
++	s.readers++
++	return &snapshotReader{Reader: bytes.NewReader(data), snapshot: s}, int64(len(data)), nil
++}
++
++func (s *assetSnapshot) retain() error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed || s.references == 0 {
++		return fmt.Errorf("Geo snapshot is released")
++	}
++	s.references++
++	return nil
++}
++
++func (s *assetSnapshot) release() error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.references == 0 {
++		return fmt.Errorf("Geo snapshot reference underflow")
++	}
++	s.references--
++	s.releaseIfUnused()
++	return nil
++}
++
++func (s *assetSnapshot) releaseReader() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.readers == 0 {
++		panic("Geo snapshot reader reference underflow")
++	}
++	s.readers--
++	s.releaseIfUnused()
++}
++
++func (s *assetSnapshot) releaseIfUnused() {
++	if !s.closed && s.references == 0 && s.readers == 0 {
++		s.assets = nil
++		s.closed = true
++		close(s.released)
++	}
++}
++
++func (s *assetSnapshot) state() (int, int, bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.references, s.readers, s.closed
++}
++
++func (v *VersionMatchers) Retain() *VersionMatchers {
++	if v.snapshot == nil || v.released.Load() {
++		panic("cannot retain a non-frozen or released Geo matcher")
++	}
++	if err := v.snapshot.retain(); err != nil {
++		panic(err)
++	}
++	return &VersionMatchers{
++		verified: v.verified,
++		open:     v.open,
++		ip:       v.ip,
++		domain:   v.domain,
++		snapshot: v.snapshot,
++	}
++}
++
++func (v *VersionMatchers) SnapshotState() (references, readers int, released bool) {
++	if v.snapshot == nil {
++		return 0, 0, false
++	}
++	return v.snapshot.state()
++}
++
++func (v *VersionMatchers) SnapshotReleased() <-chan struct{} {
++	if v.snapshot == nil {
++		return nil
++	}
++	return v.snapshot.released
++}
++
+@@ -131,7 +247,2 @@
+-	v, err := newVersionMatchers(func(name string) (io.ReadCloser, int64, error) {
+-		data, ok := assets[name]
+-		if !ok {
+-			return nil, 0, fs.ErrNotExist
+-		}
+-		return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+-	})
++	snapshot := &assetSnapshot{assets: assets, references: 1, released: make(chan struct{})}
++	v, err := newVersionMatchers(snapshot.open)
+@@ -138,0 +250 @@
++		_ = snapshot.release()
+@@ -141,0 +254 @@
++	v.snapshot = snapshot
+@@ -160,0 +274,6 @@
++	if v.snapshot != nil {
++		if !v.released.CompareAndSwap(false, true) {
++			return fmt.Errorf("Geo snapshot lease already released")
++		}
++		return v.snapshot.release()
++	}
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -150 +150,4 @@
+-		v.geo, v.engine = base.geo, base.engine
++		v.engine = base.engine
++		if base.geo != nil {
++			v.geo = base.geo.Retain()
++		}
+@@ -187,0 +191,5 @@
++	}
++	if v.geo != nil {
++		if err := v.geo.Close(); err != nil {
++			panic(err)
++		}
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -245,0 +246,5 @@
++		defer func() {
++			if err := geo.Close(); err != nil {
++				panic(err)
++			}
++		}()
+@@ -371 +376,12 @@
+-	next.config, next.geoRoot, next.geo = config, root, geo
++	if geo != base.geo {
++		if next.geo != nil {
++			if err := next.geo.Close(); err != nil {
++				panic(err)
++			}
++		}
++		next.geo = nil
++		if geo != nil {
++			next.geo = geo.Retain()
++		}
++	}
++	next.config, next.geoRoot = config, root

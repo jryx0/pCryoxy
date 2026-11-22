@@ -1,0 +1,146 @@
+diff --git a/app/dns/dns.go b/app/dns/dns.go
+index e452bda..2840755 100644
+--- a/app/dns/dns.go
++++ b/app/dns/dns.go
+@@ -32,6 +32,7 @@ type DNS struct {
+ 	matcherInfos           []*DomainMatcherInfo
+ 	checkSystem            bool
+ 	script                 *scriptEngine
++	geo                    *geodata.VersionMatchers
+ }
+ 
+ // DomainMatcherInfo contains information attached to index returned by Server.domainMatcher.
+@@ -42,6 +43,15 @@ type DomainMatcherInfo struct {
+ 
+ // New creates a new DNS server with given configuration.
+ func New(ctx context.Context, config *Config) (*DNS, error) {
++	return newDNS(ctx, config, nil)
++}
++
++func newDNS(ctx context.Context, config *Config, geo *geodata.VersionMatchers) (*DNS, error) {
++	buildDomain := geodata.DomainReg.BuildDomainMatcher
++	buildIP := geodata.IPReg.BuildIPMatcher
++	if geo != nil {
++		buildDomain, buildIP = geo.BuildDomainMatcher, geo.BuildIPMatcher
++	}
+ 	var clientIP net.IP
+ 	switch len(config.ClientIp) {
+ 	case 0, net.IPv4len, net.IPv6len:
+@@ -82,7 +92,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
+ 		return nil, errors.New("unexpected query strategy ", config.QueryStrategy)
+ 	}
+ 
+-	hosts, err := NewStaticHosts(config.StaticHosts)
++	hosts, err := newStaticHosts(config.StaticHosts, buildDomain)
+ 	if err != nil {
+ 		return nil, errors.New("failed to create hosts").Base(err)
+ 	}
+@@ -150,7 +160,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
+ 			return nil, errors.New("no QueryStrategy available for ", ns.Address)
+ 		}
+ 
+-		client, err := NewClient(ctx, ns, myClientIP, disableCache, serveStale, serveExpiredTTL, tag, clientIPOption, updateRules)
++		client, err := newClient(ctx, ns, myClientIP, disableCache, serveStale, serveExpiredTTL, tag, clientIPOption, updateRules, buildIP)
+ 		if err != nil {
+ 			return nil, errors.New("failed to create client").Base(err)
+ 		}
+@@ -159,7 +169,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
+ 
+ 	var domainMatcher geodata.DomainMatcher
+ 	if len(effectiveRules) > 0 {
+-		domainMatcher, err = geodata.DomainReg.BuildDomainMatcher(effectiveRules)
++		domainMatcher, err = buildDomain(effectiveRules)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -189,6 +199,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
+ 		enableParallelQuery:    config.EnableParallelQuery,
+ 		checkSystem:            checkSystem,
+ 		script:                 script,
++		geo:                    geo,
+ 	}, nil
+ }
+ 
+diff --git a/app/dns/hosts.go b/app/dns/hosts.go
+index a17d121..f596be5 100644
+--- a/app/dns/hosts.go
++++ b/app/dns/hosts.go
+@@ -19,6 +19,10 @@ type StaticHosts struct {
+ 
+ // NewStaticHosts creates a new StaticHosts instance.
+ func NewStaticHosts(hosts []*Config_HostMapping) (*StaticHosts, error) {
++	return newStaticHosts(hosts, geodata.DomainReg.BuildDomainMatcher)
++}
++
++func newStaticHosts(hosts []*Config_HostMapping, build func([]*geodata.DomainRule) (geodata.DomainMatcher, error)) (*StaticHosts, error) {
+ 	reps := make([][]net.Address, 0, len(hosts))
+ 	rules := make([]*geodata.DomainRule, 0, len(hosts))
+ 
+@@ -53,7 +57,7 @@ func NewStaticHosts(hosts []*Config_HostMapping) (*StaticHosts, error) {
+ 		return &StaticHosts{}, nil
+ 	}
+ 
+-	matcher, err := geodata.DomainReg.BuildDomainMatcher(rules)
++	matcher, err := build(rules)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/app/dns/nameserver.go b/app/dns/nameserver.go
+index 5112f35..466d340 100644
+--- a/app/dns/nameserver.go
++++ b/app/dns/nameserver.go
+@@ -97,6 +97,19 @@ func NewClient(
+ 	tag string,
+ 	ipOption dns.IPOption,
+ 	updateRules func(bool),
++) (*Client, error) {
++	return newClient(ctx, ns, clientIP, disableCache, serveStale, serveExpiredTTL, tag, ipOption, updateRules, geodata.IPReg.BuildIPMatcher)
++}
++
++func newClient(
++	ctx context.Context,
++	ns *NameServer,
++	clientIP net.IP,
++	disableCache bool, serveStale bool, serveExpiredTTL uint32,
++	tag string,
++	ipOption dns.IPOption,
++	updateRules func(bool),
++	buildIP func([]*geodata.IPRule) (geodata.IPMatcher, error),
+ ) (*Client, error) {
+ 	client := &Client{id: ns.Id}
+ 	err := core.RequireFeatures(ctx, func(dispatcher routing.Dispatcher) error {
+@@ -112,7 +125,7 @@ func NewClient(
+ 		// Establish expected IPs
+ 		var expectedMatcher geodata.IPMatcher
+ 		if len(ns.ExpectedIp) > 0 {
+-			expectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.ExpectedIp)
++			expectedMatcher, err = buildIP(ns.ExpectedIp)
+ 			if err != nil {
+ 				return errors.New("failed to create expected ip matcher").Base(err)
+ 			}
+@@ -121,7 +134,7 @@ func NewClient(
+ 		// Establish unexpected IPs
+ 		var unexpectedMatcher geodata.IPMatcher
+ 		if len(ns.UnexpectedIp) > 0 {
+-			unexpectedMatcher, err = geodata.IPReg.BuildIPMatcher(ns.UnexpectedIp)
++			unexpectedMatcher, err = buildIP(ns.UnexpectedIp)
+ 			if err != nil {
+ 				return errors.New("failed to create unexpected ip matcher").Base(err)
+ 			}
+diff --git a/app/dns/script.go b/app/dns/script.go
+index c4cae51..f9e94a5 100644
+--- a/app/dns/script.go
++++ b/app/dns/script.go
+@@ -32,7 +32,11 @@ func (e *scriptEngine) start(server *DNS) error {
+ 		scriptExecutionTimeout*20,
+ 		256,
+ 		func(L *lua.LState) {
+-			geodata.RegisterLua(L)
++			if server.geo == nil {
++				geodata.RegisterLua(L)
++			} else {
++				server.geo.RegisterLua(L)
++			}
+ 			log.RegisterLua(L)
+ 			server.registerLua(L)
+ 		},

@@ -1,0 +1,67 @@
+diff --git a/common/geodata/version_matchers_lifecycle_test.go b/common/geodata/version_matchers_lifecycle_test.go
+new file mode 100644
+--- /dev/null
++++ b/common/geodata/version_matchers_lifecycle_test.go
+@@ -0,0 +1,62 @@
++package geodata
++
++import (
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestPC04SnapshotLeaseWaitsForReaders(t *testing.T) {
++	root := t.TempDir()
++	for _, name := range []string{DefaultGeoIPDat, DefaultGeoSiteDat} {
++		if err := os.WriteFile(filepath.Join(root, name), []byte("fixture"), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	geo, err := FreezeVersionMatchers(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var asset io.ReadCloser
++	t.Cleanup(func() {
++		_ = asset.Close()
++		if !geo.released.Load() {
++			_ = geo.Close()
++		}
++	})
++	release := geo.SnapshotReleased()
++	asset, size, err := geo.open(DefaultGeoSiteDat)
++	if err != nil || size != int64(len("fixture")) {
++		t.Fatalf("open snapshot asset: size=%d err=%v", size, err)
++	}
++	reader := asset.(*snapshotReader)
++	if refs, readers, released := geo.SnapshotState(); refs != 1 || readers != 1 || released {
++		t.Fatalf("snapshot state with open reader = refs:%d readers:%d released:%t", refs, readers, released)
++	}
++	if err := geo.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if refs, readers, released := geo.SnapshotState(); refs != 0 || readers != 1 || released {
++		t.Fatalf("snapshot released before reader close: refs:%d readers:%d released:%t", refs, readers, released)
++	}
++	data, err := io.ReadAll(reader)
++	if err != nil || string(data) != "fixture" {
++		t.Fatalf("read frozen asset after owner close: %q %v", data, err)
++	}
++	if err := reader.Close(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-release:
++	case <-time.After(5 * time.Second):
++		t.Fatal("snapshot release was not signalled after final reader close")
++	}
++	if reader.Size() != 0 {
++		t.Fatal("closed snapshot reader retained the asset bytes")
++	}
++	if refs, readers, released := geo.SnapshotState(); refs != 0 || readers != 0 || !released || geo.snapshot.assets != nil {
++		t.Fatalf("final snapshot state = refs:%d readers:%d released:%t", refs, readers, released)
++	}
++}

@@ -1,0 +1,117 @@
+diff --git a/app/router/router.go b/app/router/router.go
+index 444d5da..9723ca4 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -10,6 +10,7 @@ import (
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/dns"
+@@ -508,9 +509,39 @@ func (r *Router) Start() error {
+ 			return errors.New("failed to initialize routing script").Base(err)
+ 		}
+ 	}
++	if d, ok := r.dns.(*appdns.DNS); ok {
++		if err := d.BindLookup(r.lookupDNS); err != nil {
++			return err
++		}
++	}
+ 	return nil
+ }
+ 
++func (r *Router) lookupDNS(ctx context.Context, name string, option dns.IPOption) ([]net.IP, uint32, error) {
++	var view *routeView
++	var release func()
++	if scope, ok := routing.DispatchScopeFrom(ctx).(dispatchScope); ok && scope.owner == r {
++		var live bool
++		release, live = scope.Borrow()
++		if !live {
++			return nil, 0, errors.New("expired DNS dispatch scope")
++		}
++		view = scope.view
++	} else {
++		view = r.acquire()
++		if view == nil {
++			return nil, 0, errors.New("DNS route snapshot unavailable")
++		}
++		release = view.release
++	}
++	defer release()
++	d, ok := view.dns.(*appdns.DNS)
++	if !ok {
++		return nil, 0, errors.New("DNS route snapshot has no DNS")
++	}
++	return d.LookupBoundIP(r.dnsContext(view), name, option)
++}
++
+ // Close lets already acquired route views finish before closing their resources.
+ func (r *Router) Close() error {
+ 	r.mu.Lock()
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+index 5412430..0e5c889 100644
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -79,9 +79,19 @@ func (s *RetainedRoutes) RouteRevision() uint64 {
+ 	if s.view == nil {
+ 		return 0
+ 	}
++
+ 	return s.view.revision
+ }
+ 
++func (s *RetainedRoutes) GeoVersion() string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.view == nil {
++		return ""
++	}
++	return s.view.geoVersion
++}
++
+ type viewResource struct {
+ 	refs  atomic.Int64
+ 	close func()
+diff --git a/app/dns/dns.go b/app/dns/dns.go
+index e845b29..3d8e81c 100644
+--- a/app/dns/dns.go
++++ b/app/dns/dns.go
+@@ -36,6 +36,7 @@ type DNS struct {
+ 	script                 *scriptEngine
+ 	geo                    *geodata.VersionMatchers
+ 	config                 *Config
++	lookup                 func(context.Context, string, dns.IPOption) ([]net.IP, uint32, error)
+ }
+ 
+ // DomainMatcherInfo contains information attached to index returned by Server.domainMatcher.
+@@ -295,6 +296,28 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
+ }
+ 
+ func (s *DNS) LookupIPContext(parent context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
++	s.Lock()
++	lookup := s.lookup
++	s.Unlock()
++	if lookup != nil {
++		return lookup(parent, domain, option)
++	}
++	return s.LookupBoundIP(parent, domain, option)
++}
++
++// BindLookup installs one instance owner; candidates themselves are not bound.
++func (s *DNS) BindLookup(lookup func(context.Context, string, dns.IPOption) ([]net.IP, uint32, error)) error {
++	s.Lock()
++	defer s.Unlock()
++	if s.lookup != nil || lookup == nil {
++		return errors.New("DNS already bound or invalid lookup")
++	}
++	s.lookup = lookup
++	return nil
++}
++
++// LookupBoundIP performs DNS work on the DNS component of a pinned RouteView.
++func (s *DNS) LookupBoundIP(parent context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+ 	queryCtx := s.ctx
+ 	if scope := routing.DispatchScopeFrom(parent); scope != nil {
+ 		queryCtx = routing.WithDispatchScope(queryCtx, scope)

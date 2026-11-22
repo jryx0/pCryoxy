@@ -1,0 +1,509 @@
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+index 039acae..bc712c3 100755
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -4,6 +4,7 @@ import (
+ 	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/geodata"
+ )
+ 
+ // ErrRouteConflict denotes an epoch mismatch, including while preparing a candidate.
+@@ -38,12 +39,14 @@ func (r *viewResource) release() {
+ type routeView struct {
+ 	config    *Config
+ 	geoRoot   string
++	geo       *geodata.VersionMatchers
+ 	refs      atomic.Int64
+ 	epoch     uint64
+ 	rules     []*Rule
+ 	balancers map[string]*Balancer
+ 	hooks     map[*WebhookNotifier]*viewResource
+ 	script    *viewResource
++	engine    *scriptEngine
+ }
+ 
+ // The caller keeps base alive until the candidate has its own resource references.
+@@ -52,6 +55,7 @@ func newRouteView(base *routeView, rules []*Rule, balancers map[string]*Balancer
+ 	v.refs.Store(1)
+ 	if base != nil {
+ 		v.config, v.geoRoot = base.config, base.geoRoot
++		v.geo, v.engine = base.geo, base.engine
+ 		v.script = base.script
+ 		if v.script != nil {
+ 			v.script.refs.Add(1)
+diff --git a/app/router/router.go b/app/router/router.go
+index 2202937..6c0e31a 100755
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -54,20 +54,23 @@ func (r *Router) initWithGeoRoot(ctx context.Context, config *Config, d dns.Clie
+ 	r.ohm = ohm
+ 	r.dispatcher = dispatcher
+ 
++	r.active = newRouteView(nil, nil, nil)
+ 	if config.Script != "" {
+ 		script, err := newScriptEngine(config.Script)
+ 		if err != nil {
++			_ = r.Close()
+ 			return errors.New("failed to prepare routing script").Base(err)
+ 		}
+-		r.script = script
+-	}
+-
+-	r.active = newRouteView(nil, nil, nil)
+-	r.active.geoRoot = root
+-	if r.script != nil {
+-		r.active.script = newViewResource(r.script.close)
++		if root == "" {
++			r.script = script
++		}
++		r.active.engine = script
++		r.active.script = newViewResource(script.close)
+ 	}
+-	if err := r.ReloadRules(config, false); err != nil {
++	base := r.active
++	base.refs.Add(1)
++	defer base.release()
++	if err := r.rebuild(base, config, false, root, nil); err != nil {
+ 		_ = r.Close()
+ 		return err
+ 	}
+@@ -81,8 +84,8 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
+ 		return nil, common.ErrNoClue
+ 	}
+ 	defer view.release()
+-	if r.script != nil {
+-		return r.script.pickRoute(ctx, view)
++	if view.engine != nil {
++		return view.engine.pickRoute(ctx, view)
+ 	}
+ 
+ 	originalCtx := ctx
+@@ -186,14 +189,13 @@ func (r *Router) reloadGeoRoot(root string) error {
+ 
+ func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, root string, overrides map[string]string) error {
+ 	config = proto.CloneOf(config)
+-	var geo *geodata.VersionMatchers
+-	if root != "" {
++	geo := base.geo
++	if root != "" && (geo == nil || root != base.geoRoot) {
+ 		var err error
+-		geo, err = geodata.OpenVersionMatchers(root)
++		geo, err = geodata.FreezeVersionMatchers(root)
+ 		if err != nil {
+ 			return err
+ 		}
+-		defer geo.Close()
+ 	}
+ 	oldRules, oldBalancers := base.rules, base.balancers
+ 	var prepared []*WebhookNotifier
+@@ -292,8 +294,17 @@ func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, roo
+ 		config.Rule = append(append([]*RoutingRule(nil), base.config.Rule...), config.Rule...)
+ 		config.BalancingRule = append(append([]*BalancingRule(nil), base.config.BalancingRule...), config.BalancingRule...)
+ 	}
+-	next.config, next.geoRoot = config, root
++	next.config, next.geoRoot, next.geo = config, root, geo
+ 	prepared = nil // ownership transferred; publication failure releases the candidate
++	if next.engine != nil && geo != base.geo && base.config != nil {
++		engine := &scriptEngine{program: next.engine.program}
++		if err := engine.startView(r, next); err != nil {
++			next.release()
++			return err
++		}
++		next.script.release()
++		next.engine, next.script = engine, newViewResource(engine.close)
++	}
+ 	return r.publish(base, next)
+ }
+ 
+@@ -376,8 +387,13 @@ func (r *Router) pickRouteView(ctx routing.Context, view *routeView) (*Rule, rou
+ 
+ // Start implements common.Runnable.
+ func (r *Router) Start() error {
+-	if r.script != nil {
+-		if err := r.script.start(r); err != nil {
++	view := r.acquire()
++	if view == nil {
++		return errors.New("router closed")
++	}
++	defer view.release()
++	if view.engine != nil && view.engine.pool == nil {
++		if err := view.engine.startView(r, view); err != nil {
+ 			return errors.New("failed to initialize routing script").Base(err)
+ 		}
+ 	}
+diff --git a/app/router/script.go b/app/router/script.go
+index 8e3d846..00014b3 100755
+--- a/app/router/script.go
++++ b/app/router/script.go
+@@ -1,6 +1,7 @@
+ package router
+ 
+ import (
++	"context"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/app/dns"
+@@ -18,6 +19,7 @@ const scriptExecutionTimeout = 6 * time.Second
+ type scriptEngine struct {
+ 	program *xlua.Program
+ 	pool    *xlua.Pool
++	ctx     context.Context
+ }
+ 
+ func newScriptEngine(script string) (*scriptEngine, error) {
+@@ -28,27 +30,50 @@ func newScriptEngine(script string) (*scriptEngine, error) {
+ 	return &scriptEngine{program: program}, nil
+ }
+ 
+-func (e *scriptEngine) start(router *Router) error {
+-	pool, err := xlua.NewPool(router.ctx, scriptExecutionTimeout, e.program.NewStateFactory(
++type initViewKey struct{}
++
++func (e *scriptEngine) start(router *Router) error { return e.startView(router, nil) }
++
++func (e *scriptEngine) startView(router *Router, initial *routeView) error {
++	var geo *geodata.VersionMatchers
++	if initial != nil {
++		geo = initial.geo
++	}
++	factory := e.program.NewStateFactory(
+ 		scriptExecutionTimeout*20,
+ 		256,
+ 		func(L *lua.LState) {
+-			geodata.RegisterLua(L)
++			if pinned, ok := L.Context().Value(initViewKey{}).(*routeView); ok && pinned != nil {
++				setLuaView(L, pinned)
++			}
++			if geo == nil {
++				geodata.RegisterLua(L)
++			} else {
++				geo.RegisterLua(L)
++			}
+ 			log.RegisterLua(L)
+ 			router.RegisterLua(L)
+ 			dns.RegisterLua(L, router.dns)
+ 		},
+ 		func(L *lua.LState) error {
++			L.G.Registry.RawSetString(luaRouteViewKey, lua.LNil)
+ 			if L.GetGlobal("HandleRoute").Type() != lua.LTFunction {
+ 				return errors.New("routing script must define HandleRoute(...)")
+ 			}
+ 			return nil
+-		}))
++		})
++	pool, err := xlua.NewPool(router.ctx, scriptExecutionTimeout, func(ctx context.Context) (*lua.LState, error) {
++		if initial != nil {
++			ctx = context.WithValue(ctx, initViewKey{}, initial)
++		}
++		return factory(ctx)
++	})
++	initial = nil // NewPool initialized its first state synchronously.
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+-	e.pool = pool
++	e.pool, e.ctx = pool, router.ctx
+ 	errors.LogInfo(router.ctx, "routing script initialized")
+ 	return nil
+ }
+@@ -59,16 +84,24 @@ func (e *scriptEngine) close() {
+ 	}
+ }
+ 
++func setLuaView(L *lua.LState, view *routeView) {
++	pinned := L.NewUserData()
++	pinned.Value = view
++	L.G.Registry.RawSetString(luaRouteViewKey, pinned)
++}
++
+ func (e *scriptEngine) pickRoute(ctx routing.Context, view *routeView) (routing.Route, error) {
+ 	var outboundTag, ruleTag string
+ 	var routeErr error
+ 
+-	if err := e.pool.WithState(nil, 0, func(L *lua.LState) error {
++	poolCtx := e.ctx
++	if view != nil {
++		poolCtx = context.WithValue(poolCtx, initViewKey{}, view)
++	}
++	if err := e.pool.WithState(poolCtx, 0, func(L *lua.LState) error {
+ 		previous := L.G.Registry.RawGetString(luaRouteViewKey)
+ 		if view != nil {
+-			pinned := L.NewUserData()
+-			pinned.Value = view
+-			L.G.Registry.RawSetString(luaRouteViewKey, pinned)
++			setLuaView(L, view)
+ 		}
+ 		defer L.G.Registry.RawSetString(luaRouteViewKey, previous)
+ 		if err := callLuaRoute(L, ctx); err != nil {
+diff --git a/common/geodata/geodat_loader.go b/common/geodata/geodat_loader.go
+index 0cb3b90..f813aaf 100755
+--- a/common/geodata/geodat_loader.go
++++ b/common/geodata/geodat_loader.go
+@@ -17,7 +17,11 @@ import (
+ )
+ 
+ func checkFile(file, code string) error {
+-	r, size, err := filesystem.OpenAsset(file)
++	return checkFileFrom(filesystem.OpenAsset, file, code)
++}
++
++func checkFileFrom(open assetOpener, file, code string) error {
++	r, size, err := open(file)
+ 	if err != nil {
+ 		return errors.New("failed to open ", file).Base(err)
+ 	}
+diff --git a/common/geodata/lua.go b/common/geodata/lua.go
+index e144aa4..c67f83d 100755
+--- a/common/geodata/lua.go
++++ b/common/geodata/lua.go
+@@ -8,16 +8,28 @@ import (
+ 
+ // RegisterLua makes xray.geodata available to require in an LState.
+ func RegisterLua(L *lua.LState) {
++	registerLua(L, checkFile, DomainReg.BuildDomainMatcher, IPReg.BuildIPMatcher)
++}
++
++func (v *VersionMatchers) RegisterLua(L *lua.LState) {
++	registerLua(L, func(file, code string) error {
++		return checkFileFrom(v.open, file, code)
++	}, v.BuildDomainMatcher, v.BuildIPMatcher)
++}
++
++func registerLua(L *lua.LState, check func(string, string) error,
++	buildDomain func([]*DomainRule) (DomainMatcher, error), buildIP func([]*IPRule) (IPMatcher, error),
++) {
+ 	L.PreloadModule("xray.geodata", func(L *lua.LState) int {
+ 		module := L.CreateTable(0, 2)
+ 
+ 		module.RawSetString("BuildDomainMatcher", L.NewFunction(func(L *lua.LState) int {
+-			parsed, err := ParseDomainRules(luaRules(L), Domain_Domain)
++			parsed, err := parseDomainRules(luaRules(L), Domain_Domain, check)
+ 			if err != nil {
+ 				L.RaiseError("%v", err)
+ 				return 0
+ 			}
+-			matcher, err := DomainReg.BuildDomainMatcher(parsed)
++			matcher, err := buildDomain(parsed)
+ 			if err != nil {
+ 				L.RaiseError("%v", err)
+ 				return 0
+@@ -30,12 +42,12 @@ func RegisterLua(L *lua.LState) {
+ 		}))
+ 
+ 		module.RawSetString("BuildIPMatcher", L.NewFunction(func(L *lua.LState) int {
+-			parsed, err := ParseIPRules(luaRules(L))
++			parsed, err := parseIPRules(luaRules(L), check)
+ 			if err != nil {
+ 				L.RaiseError("%v", err)
+ 				return 0
+ 			}
+-			matcher, err := IPReg.BuildIPMatcher(parsed)
++			matcher, err := buildIP(parsed)
+ 			if err != nil {
+ 				L.RaiseError("%v", err)
+ 				return 0
+diff --git a/common/geodata/rule_parser.go b/common/geodata/rule_parser.go
+index 16b80b7..bb35b17 100755
+--- a/common/geodata/rule_parser.go
++++ b/common/geodata/rule_parser.go
+@@ -14,6 +14,10 @@ const (
+ )
+ 
+ func ParseIPRules(rules []string) ([]*IPRule, error) {
++	return parseIPRules(rules, checkFile)
++}
++
++func parseIPRules(rules []string, check func(string, string) error) ([]*IPRule, error) {
+ 	var ipRules []*IPRule
+ 
+ 	for i, r := range rules {
+@@ -34,7 +38,7 @@ func ParseIPRules(rules []string) ([]*IPRule, error) {
+ 		var rule isIPRule_Value
+ 		var err error
+ 		if prefix > 0 {
+-			rule, err = parseGeoIPRule(r[prefix:], reverse)
++			rule, err = parseGeoIPRule(r[prefix:], reverse, check)
+ 		} else {
+ 			rule, err = parseCustomIPRule(r, reverse)
+ 		}
+@@ -56,7 +60,7 @@ func cutReversePrefix(s string) (string, bool) {
+ 	return s, reverse
+ }
+ 
+-func parseGeoIPRule(rule string, reverse bool) (*IPRule_Geoip, error) {
++func parseGeoIPRule(rule string, reverse bool, check func(string, string) error) (*IPRule_Geoip, error) {
+ 	file, code, ok := strings.Cut(rule, ":")
+ 	if !ok {
+ 		return nil, errors.New("syntax error")
+@@ -73,7 +77,7 @@ func parseGeoIPRule(rule string, reverse bool) (*IPRule_Geoip, error) {
+ 	}
+ 	code = strings.ToUpper(code)
+ 
+-	if err := checkFile(file, code); err != nil {
++	if err := check(file, code); err != nil {
+ 		return nil, err
+ 	}
+ 
+@@ -148,7 +152,7 @@ func ParseDomainRule(r string, defaultType Domain_Type) (*DomainRule, error) {
+ 	var rule isDomainRule_Value
+ 	var err error
+ 	if prefix > 0 {
+-		rule, err = parseGeoSiteRule(r[prefix:])
++		rule, err = parseGeoSiteRule(r[prefix:], checkFile)
+ 	} else {
+ 		rule, err = parseCustomDomainRule(r, defaultType)
+ 	}
+@@ -159,6 +163,10 @@ func ParseDomainRule(r string, defaultType Domain_Type) (*DomainRule, error) {
+ }
+ 
+ func ParseDomainRules(rules []string, defaultType Domain_Type) ([]*DomainRule, error) {
++	return parseDomainRules(rules, defaultType, checkFile)
++}
++
++func parseDomainRules(rules []string, defaultType Domain_Type, check func(string, string) error) ([]*DomainRule, error) {
+ 	var domainRules []*DomainRule
+ 
+ 	for i, r := range rules {
+@@ -177,7 +185,7 @@ func ParseDomainRules(rules []string, defaultType Domain_Type) ([]*DomainRule, e
+ 		var rule isDomainRule_Value
+ 		var err error
+ 		if prefix > 0 {
+-			rule, err = parseGeoSiteRule(r[prefix:])
++			rule, err = parseGeoSiteRule(r[prefix:], check)
+ 		} else {
+ 			rule, err = parseCustomDomainRule(r, defaultType)
+ 		}
+@@ -190,7 +198,7 @@ func ParseDomainRules(rules []string, defaultType Domain_Type) ([]*DomainRule, e
+ 	return domainRules, nil
+ }
+ 
+-func parseGeoSiteRule(rule string) (*DomainRule_Geosite, error) {
++func parseGeoSiteRule(rule string, check func(string, string) error) (*DomainRule_Geosite, error) {
+ 	file, codeWithAttrs, ok := strings.Cut(rule, ":")
+ 	if !ok {
+ 		return nil, errors.New("syntax error")
+@@ -210,7 +218,7 @@ func parseGeoSiteRule(rule string) (*DomainRule_Geosite, error) {
+ 	}
+ 	code = strings.ToUpper(code)
+ 
+-	if err := checkFile(file, code); err != nil {
++	if err := check(file, code); err != nil {
+ 		return nil, err
+ 	}
+ 
+diff --git a/common/geodata/version_matchers.go b/common/geodata/version_matchers.go
+index 6f8a6f7..5bf1dc0 100755
+--- a/common/geodata/version_matchers.go
++++ b/common/geodata/version_matchers.go
+@@ -1,8 +1,10 @@
+ package geodata
+ 
+ import (
++	"bytes"
+ 	"fmt"
+ 	"io"
++	"io/fs"
+ 	"os"
+ 
+ 	"github.com/xtls/xray-core/common/platform/filesystem"
+@@ -21,6 +23,7 @@ func (o assetOpener) source() assetOpener {
+ // Closing preparation does not invalidate already-built matchers.
+ type VersionMatchers struct {
+ 	root   *os.Root
++	open   assetOpener
+ 	ip     *IPSetFactory
+ 	domain DomainMatcherFactory
+ }
+@@ -45,6 +48,68 @@ func OpenVersionMatchers(dir string) (*VersionMatchers, error) {
+ 		}
+ 		return file, st.Size(), nil
+ 	}
++	v, err := newVersionMatchers(open)
++	if err != nil {
++		_ = root.Close()
++		return nil, err
++	}
++	v.root = root
++	return v, nil
++}
++
++// FreezeVersionMatchers detaches a registered asset directory from disk. Lua
++// can request a previously unused label when growing a pool after publication.
++func FreezeVersionMatchers(dir string) (*VersionMatchers, error) {
++	const maxBytes = int64(512) << 20
++	root, err := os.OpenRoot(dir)
++	if err != nil {
++		return nil, err
++	}
++	defer root.Close()
++	assets := make(map[string][]byte)
++	remaining := maxBytes
++	if err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
++		if err != nil || entry.IsDir() {
++			return err
++		}
++		if !entry.Type().IsRegular() {
++			return fmt.Errorf("Geo asset %q is not a regular file", name)
++		}
++		file, err := root.Open(name)
++		if err != nil {
++			return err
++		}
++		defer file.Close()
++		st, err := file.Stat()
++		if err != nil {
++			return err
++		}
++		if !st.Mode().IsRegular() || st.Size() > remaining || len(assets) >= 4096 {
++			return fmt.Errorf("Geo asset %q exceeds snapshot limits or is not a regular file", name)
++		}
++		content, err := io.ReadAll(io.LimitReader(file, st.Size()+1))
++		if err != nil {
++			return err
++		}
++		if int64(len(content)) != st.Size() {
++			return fmt.Errorf("Geo asset %q changed during snapshot", name)
++		}
++		assets[name] = content
++		remaining -= int64(len(content))
++		return nil
++	}); err != nil {
++		return nil, err
++	}
++	return newVersionMatchers(func(name string) (io.ReadCloser, int64, error) {
++		data, ok := assets[name]
++		if !ok {
++			return nil, 0, fs.ErrNotExist
++		}
++		return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
++	})
++}
++
++func newVersionMatchers(open assetOpener) (*VersionMatchers, error) {
+ 	ip := newIPSetFactory()
+ 	ip.open = open
+ 	domain := newDomainMatcherFactory()
+@@ -54,13 +119,17 @@ func OpenVersionMatchers(dir string) (*VersionMatchers, error) {
+ 	case *CompactMphDomainMatcherFactory:
+ 		f.open = open
+ 	default:
+-		_ = root.Close()
+ 		return nil, fmt.Errorf("unsupported Geo matcher factory")
+ 	}
+-	return &VersionMatchers{root: root, ip: ip, domain: domain}, nil
++	return &VersionMatchers{open: open, ip: ip, domain: domain}, nil
+ }
+ 
+-func (v *VersionMatchers) Close() error { return v.root.Close() }
++func (v *VersionMatchers) Close() error {
++	if v.root != nil {
++		return v.root.Close()
++	}
++	return nil
++}
+ 
+ func (v *VersionMatchers) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {
+ 	return buildOptimizedIPMatcher(v.ip, rules)

@@ -1,0 +1,671 @@
+diff --git a/app/router/router.go b/app/router/router.go
+index b0de7e7..cf770a5 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -6,6 +6,7 @@ import (
+ 	"slices"
+ 	"sync"
+ 
++	appdns "github.com/xtls/xray-core/app/dns"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
+@@ -55,6 +56,7 @@ func (r *Router) initWithGeoRoot(ctx context.Context, config *Config, d dns.Clie
+ 	r.dispatcher = dispatcher
+ 
+ 	r.active = newRouteView(nil, nil, nil)
++	r.active.dns = d
+ 	if config.Script != "" {
+ 		script, err := newScriptEngine(config.Script)
+ 		if err != nil {
+@@ -79,11 +81,27 @@ func (r *Router) initWithGeoRoot(ctx context.Context, config *Config, d dns.Clie
+ 
+ // PickRoute implements routing.Router.
+ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
++	return r.PickRouteContext(r.ctx, ctx)
++}
++
++func (r *Router) PickRouteContext(parent context.Context, ctx routing.Context) (routing.Route, error) {
++	if scope, ok := routing.DispatchScopeFrom(parent).(dispatchScope); ok && scope.owner == r {
++		release, live := scope.Borrow()
++		if !live {
++			return nil, errors.New("expired route dispatch scope")
++		}
++		defer release()
++		return r.pickPinnedRoute(ctx, scope.view)
++	}
+ 	view := r.acquire()
+ 	if view == nil {
+ 		return nil, common.ErrNoClue
+ 	}
+ 	defer view.release()
++	return r.pickPinnedRoute(ctx, view)
++}
++
++func (r *Router) pickPinnedRoute(ctx routing.Context, view *routeView) (routing.Route, error) {
+ 	if view.engine != nil {
+ 		return view.engine.pickRoute(ctx, view)
+ 	}
+@@ -201,8 +219,8 @@ func (r *Router) normalizeAndRebuild(base *routeView, config *Config, appendRule
+ 	return r.rebuild(base, config, appendRules, base.geoRoot, overrides)
+ }
+ 
+-// reloadGeoRoot rebuilds routing conditions against one registered immutable asset root.
+-// This is the router-side operation; callers must not use it to imply DNS Geo publication.
++// reloadGeoRoot rebuilds routing and scoped DNS against one immutable asset root.
++// Standalone DNS and other instance consumers are not covered by this operation.
+ func (r *Router) reloadGeoRoot(root string) error {
+ 	if root == "" {
+ 		return errors.New("Geo asset root required")
+@@ -327,6 +345,19 @@ func (r *Router) rebuild(base *routeView, config *Config, shouldAppend bool, roo
+ 		next.revision = base.epoch + 1
+ 	}
+ 	prepared = nil // ownership transferred; publication failure releases the candidate
++	if geo != nil && geo != base.geo {
++		if dnsApp, ok := r.dns.(*appdns.DNS); ok {
++			version, err := dnsApp.PrepareVersion(geo)
++			if err != nil {
++				next.release()
++				return err
++			}
++			if next.dnsLife != nil {
++				next.dnsLife.release()
++			}
++			next.dns, next.dnsLife = version, newViewResource(func() { _ = version.Close() })
++		}
++	}
+ 	if next.engine != nil && geo != base.geo && base.config != nil {
+ 		engine := &scriptEngine{program: next.engine.program}
+ 		if err := engine.startView(r, next); err != nil {
+@@ -402,7 +433,7 @@ func (r *Router) pickRouteView(ctx routing.Context, view *routeView) (*Rule, rou
+ 	skipDNSResolve := ctx.GetSkipDNSResolve()
+ 
+ 	if r.domainStrategy == Config_IpOnDemand && !skipDNSResolve {
+-		ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
++		ctx = routing_dns.ContextWithLookupContext(r.dnsContext(view), ctx, view.dns)
+ 	}
+ 
+ 	rules := view.rules
+@@ -417,18 +448,26 @@ func (r *Router) pickRouteView(ctx routing.Context, view *routeView) (*Rule, rou
+ 		return nil, ctx, common.ErrNoClue
+ 	}
+ 
+-	ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
++	ctx = routing_dns.ContextWithLookupContext(r.dnsContext(view), ctx, view.dns)
+ 
+ 	// Try applying rules again if we have IPs.
+ 	for _, rule := range rules {
+ 		if rule.Apply(ctx) {
+ 			return rule, ctx, nil
+ 		}
++
+ 	}
+ 
+ 	return nil, ctx, common.ErrNoClue
+ }
+ 
++func (r *Router) dnsContext(view *routeView) context.Context {
++	if view.dnsLife != nil {
++		return routing.WithDispatchScope(r.ctx, dispatchScope{r, view})
++	}
++	return r.ctx
++}
++
+ // Start implements common.Runnable.
+ func (r *Router) Start() error {
+ 	view := r.acquire()
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+index 7eb3022..be8a4ed 100644
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/features/dns"
+ )
+ 
+ // RetainedRoutes owns one reference to a published snapshot.
+@@ -105,6 +106,22 @@ type routeView struct {
+ 	hooks     map[*WebhookNotifier]*viewResource
+ 	script    *viewResource
+ 	engine    *scriptEngine
++	dns       dns.Client
++	dnsLife   *viewResource
++}
++
++type dispatchScope struct {
++	owner *Router
++	view  *routeView
++}
++
++func (s dispatchScope) Borrow() (func(), bool) {
++	for refs := s.view.refs.Load(); refs > 0; refs = s.view.refs.Load() {
++		if s.view.refs.CompareAndSwap(refs, refs+1) {
++			return s.view.release, true
++		}
++	}
++	return nil, false
+ }
+ 
+ // The caller keeps base alive until the candidate has its own resource references.
+@@ -114,6 +131,10 @@ func newRouteView(base *routeView, rules []*Rule, balancers map[string]*Balancer
+ 	if base != nil {
+ 		v.config, v.geoRoot = base.config, base.geoRoot
+ 		v.geo, v.engine = base.geo, base.engine
++		v.dns, v.dnsLife = base.dns, base.dnsLife
++		if v.dnsLife != nil {
++			v.dnsLife.refs.Add(1)
++		}
+ 		v.revision = base.revision
+ 		v.script = base.script
+ 		if v.script != nil {
+@@ -145,6 +166,9 @@ func (v *routeView) release() {
+ 	if v.script != nil {
+ 		v.script.release()
+ 	}
++	if v.dnsLife != nil {
++		v.dnsLife.release()
++	}
+ }
+ 
+ func (r *Router) acquire() *routeView {
+diff --git a/app/router/script.go b/app/router/script.go
+index 00014b3..8fbaf45 100644
+--- a/app/router/script.go
++++ b/app/router/script.go
+@@ -20,6 +20,7 @@ type scriptEngine struct {
+ 	program *xlua.Program
+ 	pool    *xlua.Pool
+ 	ctx     context.Context
++	owner   *Router
+ }
+ 
+ func newScriptEngine(script string) (*scriptEngine, error) {
+@@ -36,8 +37,10 @@ func (e *scriptEngine) start(router *Router) error { return e.startView(router,
+ 
+ func (e *scriptEngine) startView(router *Router, initial *routeView) error {
+ 	var geo *geodata.VersionMatchers
++	client := router.dns
+ 	if initial != nil {
+ 		geo = initial.geo
++		client = initial.dns
+ 	}
+ 	factory := e.program.NewStateFactory(
+ 		scriptExecutionTimeout*20,
+@@ -53,7 +56,7 @@ func (e *scriptEngine) startView(router *Router, initial *routeView) error {
+ 			}
+ 			log.RegisterLua(L)
+ 			router.RegisterLua(L)
+-			dns.RegisterLua(L, router.dns)
++			dns.RegisterLua(L, client)
+ 		},
+ 		func(L *lua.LState) error {
+ 			L.G.Registry.RawSetString(luaRouteViewKey, lua.LNil)
+@@ -73,7 +76,7 @@ func (e *scriptEngine) startView(router *Router, initial *routeView) error {
+ 		return err
+ 	}
+ 
+-	e.pool, e.ctx = pool, router.ctx
++	e.pool, e.ctx, e.owner = pool, router.ctx, router
+ 	errors.LogInfo(router.ctx, "routing script initialized")
+ 	return nil
+ }
+@@ -96,7 +99,7 @@ func (e *scriptEngine) pickRoute(ctx routing.Context, view *routeView) (routing.
+ 
+ 	poolCtx := e.ctx
+ 	if view != nil {
+-		poolCtx = context.WithValue(poolCtx, initViewKey{}, view)
++		poolCtx = context.WithValue(e.owner.dnsContext(view), initViewKey{}, view)
+ 	}
+ 	if err := e.pool.WithState(poolCtx, 0, func(L *lua.LState) error {
+ 		previous := L.G.Registry.RawGetString(luaRouteViewKey)
+diff --git a/app/dns/dns.go b/app/dns/dns.go
+index 2840755..e845b29 100644
+--- a/app/dns/dns.go
++++ b/app/dns/dns.go
+@@ -16,6 +16,8 @@ import (
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/utils"
+ 	"github.com/xtls/xray-core/features/dns"
++	"github.com/xtls/xray-core/features/routing"
++	"google.golang.org/protobuf/proto"
+ )
+ 
+ // DNS is a DNS rely server.
+@@ -33,6 +35,7 @@ type DNS struct {
+ 	checkSystem            bool
+ 	script                 *scriptEngine
+ 	geo                    *geodata.VersionMatchers
++	config                 *Config
+ }
+ 
+ // DomainMatcherInfo contains information attached to index returned by Server.domainMatcher.
+@@ -200,9 +203,33 @@ func newDNS(ctx context.Context, config *Config, geo *geodata.VersionMatchers) (
+ 		checkSystem:            checkSystem,
+ 		script:                 script,
+ 		geo:                    geo,
++		config:                 proto.CloneOf(config),
+ 	}, nil
+ }
+ 
++// PrepareVersion constructs and starts a DNS snapshot without publishing it.
++func (s *DNS) PrepareVersion(geo *geodata.VersionMatchers) (*DNS, error) {
++	if geo == nil || s.config == nil {
++		return nil, errors.New("DNS configuration and frozen Geo are required")
++	}
++	for _, client := range s.clients {
++		switch client.server.(type) {
++		case *ClassicNameServer, *LocalNameServer:
++		default:
++			return nil, errors.New("DNS transport does not support a versioned query: ", client.Name())
++		}
++	}
++	next, err := newDNS(s.ctx, s.config, geo)
++	if err != nil {
++		return nil, err
++	}
++	if err := next.Start(); err != nil {
++		_ = next.Close()
++		return nil, err
++	}
++	return next, nil
++}
++
+ // Type implements common.HasType.
+ func (*DNS) Type() interface{} {
+ 	return dns.ClientType()
+@@ -264,6 +291,14 @@ func (s *DNS) MayUseSystemResolver() bool {
+ 
+ // LookupIP implements dns.Client.
+ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
++	return s.LookupIPContext(s.ctx, domain, option)
++}
++
++func (s *DNS) LookupIPContext(parent context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
++	queryCtx := s.ctx
++	if scope := routing.DispatchScopeFrom(parent); scope != nil {
++		queryCtx = routing.WithDispatchScope(queryCtx, scope)
++	}
+ 	// Normalize the FQDN form query
+ 	domain = strings.TrimSuffix(domain, ".")
+ 	if domain == "" {
+@@ -308,12 +343,12 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
+ 
+ 	// Name servers lookup
+ 	if s.script != nil {
+-		return s.script.query(domain, option)
++		return s.script.queryContext(queryCtx, domain, option)
+ 	}
+ 	if s.enableParallelQuery {
+-		return s.parallelQuery(domain, option)
++		return s.parallelQuery(queryCtx, domain, option)
+ 	} else {
+-		return s.serialQuery(domain, option)
++		return s.serialQuery(queryCtx, domain, option)
+ 	}
+ }
+ 
+@@ -413,7 +448,7 @@ func mergeQueryErrors(domain string, errs []error) error {
+ 	return errors.New("returning nil for domain ", domain).Base(noRNF)
+ }
+ 
+-func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
++func (s *DNS) serialQuery(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+ 	var errs []error
+ 	for _, client := range s.sortClients(domain) {
+ 		if !option.FakeEnable && strings.EqualFold(client.Name(), "FakeDNS") {
+@@ -421,7 +456,7 @@ func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32,
+ 			continue
+ 		}
+ 
+-		ips, ttl, err := client.QueryIP(s.ctx, domain, option)
++		ips, ttl, err := client.QueryIP(ctx, domain, option)
+ 
+ 		if len(ips) > 0 {
+ 			return ips, ttl, nil
+@@ -436,11 +471,11 @@ func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32,
+ 	return nil, 0, mergeQueryErrors(domain, errs)
+ }
+ 
+-func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
++func (s *DNS) parallelQuery(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+ 	var errs []error
+ 	clients := s.sortClients(domain)
+ 
+-	resultsChan := asyncQueryAll(domain, option, clients, s.ctx)
++	resultsChan := asyncQueryAll(domain, option, clients, ctx)
+ 
+ 	groups, groupOf := makeGroups( /*s.ctx,*/ clients)
+ 	results := make([]*queryResult, len(clients))
+@@ -512,7 +547,17 @@ func asyncQueryAll(domain string, option dns.IPOption, clients []*Client, ctx co
+ 			continue
+ 		}
+ 
++		release := func() {}
++		if scope := routing.DispatchScopeFrom(ctx); scope != nil {
++			var ok bool
++			release, ok = scope.Borrow()
++			if !ok {
++				ch <- queryResult{err: dns.ErrEmptyResponse, index: i}
++				continue
++			}
++		}
+ 		go func(i int, c *Client) {
++			defer release()
+ 			qctx := ctx
+ 			if !c.server.IsDisableCache() {
+ 				nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeoutMs*2)
+diff --git a/app/dns/dnscommon.go b/app/dns/dnscommon.go
+index 10597d5..6354b2e 100644
+--- a/app/dns/dnscommon.go
++++ b/app/dns/dnscommon.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/core"
+ 	dns_feature "github.com/xtls/xray-core/features/dns"
++	"github.com/xtls/xray-core/features/routing"
+ 
+ 	"golang.org/x/net/dns/dnsmessage"
+ )
+@@ -259,6 +260,9 @@ L:
+ // toDnsContext create a new background context with parent inbound, session and dns log
+ func toDnsContext(ctx context.Context, addr string) context.Context {
+ 	dnsCtx := core.ToBackgroundDetachedContext(ctx)
++	if scope := routing.DispatchScopeFrom(ctx); scope != nil {
++		dnsCtx = routing.WithDispatchScope(dnsCtx, scope)
++	}
+ 	if inbound := session.InboundFromContext(ctx); inbound != nil {
+ 		dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
+ 	}
+diff --git a/app/dns/lua.go b/app/dns/lua.go
+index 1377f57..e0cdf39 100644
+--- a/app/dns/lua.go
++++ b/app/dns/lua.go
+@@ -120,7 +120,7 @@ func newLuaClientQuery(L *lua.LState, client featureDNS.Client, pushIPs func(*lu
+ 			L.RaiseError("dns.Query requires an active DNS query")
+ 			return 0
+ 		}
+-		ips, ttl, err := client.LookupIP(string(domain), option)
++		ips, ttl, err := featureDNS.LookupIPContext(L.Context(), client, string(domain), option)
+ 		pushIPs(L, ips)
+ 		xlua.PushNumber(L, ttl)
+ 		xlua.PushError(L, err)
+diff --git a/app/dns/nameserver_udp.go b/app/dns/nameserver_udp.go
+index 7761662..7db2e78 100644
+--- a/app/dns/nameserver_udp.go
++++ b/app/dns/nameserver_udp.go
+@@ -26,9 +26,12 @@ type ClassicNameServer struct {
+ 	address         *net.Destination
+ 	requests        map[uint16]*udpDnsRequest
+ 	udpServer       *udp.Dispatcher
++	dispatcher      routing.Dispatcher
+ 	requestsCleanup *task.Periodic
+ 	reqID           uint32
+ 	clientIP        net.IP
++	scoped          bool
++	done            bool
+ }
+ 
+ type udpDnsRequest struct {
+@@ -48,6 +51,7 @@ func NewClassicNameServer(address net.Destination, dispatcher routing.Dispatcher
+ 		address:         &address,
+ 		requests:        make(map[uint16]*udpDnsRequest),
+ 		clientIP:        clientIP,
++		dispatcher:      dispatcher,
+ 	}
+ 	s.requestsCleanup = &task.Periodic{
+ 		Interval: time.Minute,
+@@ -115,6 +119,16 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
+ 		return
+ 	}
+ 
++	// The pending map does not own the view. A callback that wins the
++	// release race borrows it; a late response must not start a new dispatch.
++	if scope := routing.DispatchScopeFrom(req.ctx); scope != nil {
++		release, live := scope.Borrow()
++		if !live {
++			return
++		}
++		defer release()
++	}
++
+ 	// if truncated, retry with EDNS0 option(udp payload size: 1350)
+ 	if ipRec.RawHeader.Truncated {
+ 		// if already has EDNS0 option, no need to retry
+@@ -129,7 +143,9 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
+ 			newMsg.Additionals = append(newMsg.Additionals, *opt)
+ 			newMsg.ID = s.newReqID()
+ 			newReq.msg = &newMsg
+-			s.addPendingRequest(&newReq)
++			if !s.addPendingRequest(&newReq) {
++				return
++			}
+ 			b, _ := dns.PackMessage(newReq.msg)
+ 			s.udpServer.Dispatch(toDnsContext(newReq.ctx, s.address.String()), *s.address, b)
+ 			return
+@@ -143,13 +159,20 @@ func (s *ClassicNameServer) newReqID() uint16 {
+ 	return uint16(atomic.AddUint32(&s.reqID, 1))
+ }
+ 
+-func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) {
++func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) bool {
+ 	s.Lock()
++	if s.done {
++		s.Unlock()
++		return false
++	}
+ 	id := req.msg.ID
+ 	req.expire = time.Now().Add(time.Second * 8)
+ 	s.requests[id] = req
+ 	s.Unlock()
+-	common.Must(s.requestsCleanup.Start())
++	if !s.scoped {
++		common.Must(s.requestsCleanup.Start())
++	}
++	return true
+ }
+ 
+ // getCacheController implements CachedNameserver.
+@@ -180,7 +203,9 @@ func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<
+ 			dnsRequest: *req,
+ 			ctx:        ctx,
+ 		}
+-		s.addPendingRequest(udpReq)
++		if !s.addPendingRequest(udpReq) {
++			return
++		}
+ 		b, err := dns.PackMessage(req.msg)
+ 		if err != nil {
+ 			errors.LogErrorInner(ctx, err, "failed to pack dns query")
+@@ -195,5 +220,17 @@ func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<
+ 
+ // QueryIP implements Server.
+ func (s *ClassicNameServer) QueryIP(ctx context.Context, domain string, option dns_feature.IPOption) ([]net.IP, uint32, error) {
++	if routing.DispatchScopeFrom(ctx) != nil {
++		// Avoid replaying an answer or reusing a ray opened under another epoch.
++		attempt := NewClassicNameServer(*s.address, s.dispatcher, true, false, 0, s.clientIP)
++		attempt.scoped = true
++		defer func() {
++			attempt.Lock()
++			attempt.done, attempt.requests = true, nil
++			attempt.Unlock()
++			attempt.udpServer.RemoveRay()
++		}()
++		return queryIP(ctx, attempt, domain, option)
++	}
+ 	return queryIP(ctx, s, domain, option)
+ }
+diff --git a/app/dns/script.go b/app/dns/script.go
+index f9e94a5..01f431d 100644
+--- a/app/dns/script.go
++++ b/app/dns/script.go
+@@ -1,6 +1,7 @@
+ package dns
+ 
+ import (
++	"context"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -62,7 +63,11 @@ func (e *scriptEngine) close() {
+ }
+ 
+ func (e *scriptEngine) query(domain string, option dns.IPOption) (ips []net.IP, ttl uint32, queryErr error) {
+-	if err := e.pool.WithState(nil, 0, func(L *lua.LState) error {
++	return e.queryContext(nil, domain, option)
++}
++
++func (e *scriptEngine) queryContext(ctx context.Context, domain string, option dns.IPOption) (ips []net.IP, ttl uint32, queryErr error) {
++	if err := e.pool.WithState(ctx, 0, func(L *lua.LState) error {
+ 		if err := callLuaQuery(L, domain, option); err != nil {
+ 			return err
+ 		}
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index cae9735..f93b4c9 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -282,12 +282,24 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 		ctx = session.ContextWithContent(ctx, content)
+ 	}
+ 
++	release := func() {}
++	if scope := routing.DispatchScopeFrom(ctx); scope != nil {
++		var ok bool
++		release, ok = scope.Borrow()
++		if !ok {
++			return nil, errors.New("expired route dispatch scope")
++		}
++	}
+ 	sniffingRequest := content.SniffingRequest
+ 	inbound, outbound := d.getLink(ctx)
+ 	if !sniffingRequest.Enabled {
+-		go d.routedDispatch(ctx, outbound, destination)
++		go func() {
++			defer release()
++			d.routedDispatch(ctx, outbound, destination)
++		}()
+ 	} else {
+ 		go func() {
++			defer release()
+ 			cReader := &cachedReader{
+ 				reader: outbound.Reader.(*pipe.Reader),
+ 			}
+@@ -431,6 +443,15 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
+ 	return contentResult, contentErr
+ }
+ 
++func pickRouteContext(ctx context.Context, router routing.Router, route routing.Context) (routing.Route, error) {
++	if contextual, ok := router.(interface {
++		PickRouteContext(context.Context, routing.Context) (routing.Route, error)
++	}); ok {
++		return contextual.PickRouteContext(ctx, route)
++	}
++	return router.PickRoute(route)
++}
++
+ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	ob := outbounds[len(outbounds)-1]
+@@ -453,7 +474,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 			return
+ 		}
+ 	} else if d.router != nil {
+-		if route, err := d.router.PickRoute(routingLink); err == nil {
++		if route, err := pickRouteContext(ctx, d.router, routingLink); err == nil {
+ 			outTag := route.GetOutboundTag()
+ 			if h := d.ohm.GetHandler(outTag); h != nil {
+ 				isPickRoute = 2
+@@ -462,6 +483,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 				} else {
+ 					errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]")
+ 				}
++
+ 				handler = h
+ 			} else {
+ 				errors.LogWarning(ctx, "non existing outTag: ", outTag)
+diff --git a/features/dns/client.go b/features/dns/client.go
+index 6eb4bd0..47ceb74 100644
+--- a/features/dns/client.go
++++ b/features/dns/client.go
+@@ -1,12 +1,22 @@
+ package dns
+ 
+ import (
++	"context"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/features"
+ )
+ 
++func LookupIPContext(ctx context.Context, client Client, host string, option IPOption) ([]net.IP, uint32, error) {
++	if contextual, ok := client.(interface {
++		LookupIPContext(context.Context, string, IPOption) ([]net.IP, uint32, error)
++	}); ok {
++		return contextual.LookupIPContext(ctx, host, option)
++	}
++	return client.LookupIP(host, option)
++}
++
+ // IPOption is an object for IP query options.
+ type IPOption struct {
+ 	IPv4Enable bool
+diff --git a/features/routing/dns/context.go b/features/routing/dns/context.go
+index 2cf9d26..62fa193 100644
+--- a/features/routing/dns/context.go
++++ b/features/routing/dns/context.go
+@@ -13,6 +13,7 @@ import (
+ type ResolvableContext struct {
+ 	routing.Context
+ 	dnsClient dns.Client
++	lookup    context.Context
+ 	cacheIPs  []net.IP
+ 	hasError  bool
+ }
+@@ -28,7 +29,7 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
+ 	}
+ 
+ 	if domain := ctx.GetTargetDomain(); len(domain) != 0 {
+-		ips, _, err := ctx.dnsClient.LookupIP(domain, dns.IPOption{
++		ips, _, err := dns.LookupIPContext(ctx.lookup, ctx.dnsClient, domain, dns.IPOption{
+ 			IPv4Enable: true,
+ 			IPv6Enable: true,
+ 			FakeEnable: false,
+@@ -52,5 +53,9 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
+ // ContextWithDNSClient creates a new routing context with domain resolving capability.
+ // Resolved domain IPs can be retrieved by GetTargetIPs().
+ func ContextWithDNSClient(ctx routing.Context, client dns.Client) routing.Context {
+-	return &ResolvableContext{Context: ctx, dnsClient: client}
++	return ContextWithLookupContext(context.Background(), ctx, client)
++}
++
++func ContextWithLookupContext(lookup context.Context, ctx routing.Context, client dns.Client) routing.Context {
++	return &ResolvableContext{Context: ctx, dnsClient: client, lookup: lookup}
+ }
+diff --git a/features/routing/dispatch_scope.go b/features/routing/dispatch_scope.go
+new file mode 100644
+index 0000000..43920a5
+--- /dev/null
++++ b/features/routing/dispatch_scope.go
+@@ -0,0 +1,20 @@
++package routing
++
++import "context"
++
++// DispatchScope lets the dispatcher borrow the caller's routing snapshot
++// before scheduling asynchronous work. Context propagation alone owns nothing.
++type DispatchScope interface {
++	Borrow() (release func(), ok bool)
++}
++
++type dispatchScopeKey struct{}
++
++func WithDispatchScope(ctx context.Context, scope DispatchScope) context.Context {
++	return context.WithValue(ctx, dispatchScopeKey{}, scope)
++}
++
++func DispatchScopeFrom(ctx context.Context) DispatchScope {
++	scope, _ := ctx.Value(dispatchScopeKey{}).(DispatchScope)
++	return scope
++}
