@@ -1605,12 +1605,15 @@ fn w5_cleanup_owned(id: &str, account: &str) -> Vec<W5Check> {
     let cleanup_roots_are_plain = [&fixture_root, &exchange_root].iter().all(|root| {
         w5_plain_path_ancestors(root) && (w5_path_absent(root) || w5_plain_directory(root))
     });
+    let key_ids_are_absent = [&vault_root, &exchange_root]
+        .iter()
+        .all(|root| w5_path_absent(&root.join("key-id")));
     let (target, target_verified) = match (manifest_target, derived_target) {
         (Some(manifest), Some(derived)) if manifest == derived => (Some(manifest), true),
         (None, Some(derived)) => (Some(derived), true),
         // Initialization writes key-id before Credential Manager, so no marker means no fixture
         // credential could have been created during the failed attempt.
-        (None, None) if cleanup_roots_are_plain => (None, true),
+        (None, None) if cleanup_roots_are_plain && key_ids_are_absent => (None, true),
         _ => (None, false),
     };
     let credential_result = match target.as_deref() {
