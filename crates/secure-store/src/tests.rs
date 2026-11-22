@@ -1183,7 +1183,7 @@ fn w5_write_own_impl(id: &str, account: &str, sid: &str) -> Result<Vec<W5Check>,
     {
         return Err("fixture-path-unavailable".to_owned());
     }
-    std::fs::create_dir_all(&w5_local_base())
+    std::fs::create_dir_all(w5_local_base())
         .map_err(|error| format!("local-base-create-{}", error.raw_os_error().unwrap_or(0)))?;
     std::fs::create_dir(&fixture_root)
         .map_err(|error| format!("fixture-create-{}", error.raw_os_error().unwrap_or(0)))?;
@@ -1221,6 +1221,7 @@ fn w5_write_own_impl(id: &str, account: &str, sid: &str) -> Result<Vec<W5Check>,
     }
     drop(reopened);
 
+    // This is only a cross-account DPAPI probe; the vault master key stays in Credential Manager.
     let dpapi = crate::windows::w5_dpapi_protect(secret.as_slice())
         .map_err(|error| format!("dpapi-protect-{error}"))?;
     let dpapi_path = vault_root.join("dpapi-protected.bin");
@@ -1601,12 +1602,15 @@ fn w5_cleanup_owned(id: &str, account: &str) -> Vec<W5Check> {
             .then(|| Windows::w5_credential_target_from_root(root).ok())
             .flatten()
     });
+    let cleanup_roots_are_plain = [&fixture_root, &exchange_root].iter().all(|root| {
+        w5_plain_path_ancestors(root) && (w5_path_absent(root) || w5_plain_directory(root))
+    });
     let (target, target_verified) = match (manifest_target, derived_target) {
         (Some(manifest), Some(derived)) if manifest == derived => (Some(manifest), true),
         (None, Some(derived)) => (Some(derived), true),
-        (None, None) if w5_path_absent(&fixture_root) && w5_path_absent(&exchange_root) => {
-            (None, true)
-        }
+        // Initialization writes key-id before Credential Manager, so no marker means no fixture
+        // credential could have been created during the failed attempt.
+        (None, None) if cleanup_roots_are_plain => (None, true),
         _ => (None, false),
     };
     let credential_result = match target.as_deref() {
