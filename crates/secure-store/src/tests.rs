@@ -37,19 +37,19 @@ fn cleanup_test_credential_prefix(prefix: &str) {
     cleanup_test_credential_prefix_locked(prefix);
 }
 
-fn cleanup_test_credential_prefix_locked(prefix: &str) {
+fn test_credential_targets(prefix: &str) -> Vec<Vec<u16>> {
     use windows_sys::Win32::{
         Foundation::{ERROR_NOT_FOUND, GetLastError},
         Security::Credentials::*,
     };
     let mut count = 0u32;
     let mut credentials = std::ptr::null_mut();
-    let targets = unsafe {
+    unsafe {
         let filter: Vec<_> = format!("{prefix}*").encode_utf16().chain([0]).collect();
         if CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut credentials) == 0 {
             let error = GetLastError();
             if error == ERROR_NOT_FOUND {
-                return;
+                return Vec::new();
             }
             panic!("pc03-w4 credential enumeration failed: {error}");
         }
@@ -83,13 +83,60 @@ fn cleanup_test_credential_prefix_locked(prefix: &str) {
             CredFree(credentials.cast());
         }
         targets
-    };
+    }
+}
+
+fn cleanup_test_credential_prefix_locked(prefix: &str) {
+    let targets = test_credential_targets(prefix);
     for target in targets {
         let result = crate::windows::delete_test_credential(&target);
         assert!(
-            result.is_ok() || result == Err(ERROR_NOT_FOUND),
+            result.is_ok() || result == Err(windows_sys::Win32::Foundation::ERROR_NOT_FOUND),
             "test credential cleanup failed: {result:?}"
         );
+    }
+}
+
+fn assert_test_credential_prefix_empty_locked(prefix: &str) {
+    let remaining = test_credential_targets(prefix);
+    assert!(
+        remaining.is_empty(),
+        "test credential prefix has {} residual entries",
+        remaining.len()
+    );
+}
+
+struct TestCredentialPrefixGuard {
+    _lock: std::fs::File,
+    prefix: &'static str,
+}
+
+impl TestCredentialPrefixGuard {
+    fn new(prefix: &'static str) -> Self {
+        let lock = native_fixture_guard(true);
+        cleanup_test_credential_prefix_locked(prefix);
+        assert_test_credential_prefix_empty_locked(prefix);
+        Self {
+            _lock: lock,
+            prefix,
+        }
+    }
+}
+
+impl Drop for TestCredentialPrefixGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cleanup_test_credential_prefix_locked(self.prefix);
+                assert_test_credential_prefix_empty_locked(self.prefix);
+            }));
+            if cleanup.is_err() {
+                eprintln!("pc03-test credential-prefix cleanup incomplete during panic");
+            }
+        } else {
+            cleanup_test_credential_prefix_locked(self.prefix);
+            assert_test_credential_prefix_empty_locked(self.prefix);
+        }
     }
 }
 
@@ -97,23 +144,30 @@ struct Fixture {
     root: PathBuf,
     prefix: String,
     backend: Option<Windows>,
+    _fixture_guard: Option<std::fs::File>,
 }
 impl Fixture {
     fn new() -> Self {
         Self::new_with_prefix(TEST_CREDENTIAL_PREFIX)
     }
     fn new_with_prefix(prefix: &str) -> Self {
+        Self::new_with_guard(prefix, Some(native_fixture_guard(false)))
+    }
+    fn new_during_exclusive_test(prefix: &str) -> Self {
+        Self::new_with_guard(prefix, None)
+    }
+    fn new_with_guard(prefix: &str, fixture_guard: Option<std::fs::File>) -> Self {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).unwrap();
         let root = std::env::current_dir()
             .unwrap()
             .join(format!("pc03-test-{}", VaultVersion(id).name()));
-        let _guard = native_fixture_guard(false);
         let backend = Windows::initialize_test_with_prefix(&root, prefix).unwrap();
         Self {
             root,
             prefix: prefix.to_owned(),
             backend: Some(backend),
+            _fixture_guard: fixture_guard,
         }
     }
     fn vault(&self) -> Vault {
@@ -123,7 +177,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let key_cleanup = if let Some(backend) = self.backend.take() {
-            let _guard = native_fixture_guard(true);
             let result = backend.remove_test_key();
             drop(backend);
             result
@@ -185,8 +238,14 @@ fn native_create_delete_distinct_targets_keep_new_credentials() {
     }
     impl Drop for NativeFixture {
         fn drop(&mut self) {
-            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
-                assert!(self.delete().is_ok());
+            if self.1.load(std::sync::atomic::Ordering::Relaxed)
+                && let Err(error) = self.delete()
+            {
+                if std::thread::panicking() {
+                    eprintln!("pc03-native credential cleanup failed during panic: {error}");
+                } else {
+                    panic!("pc03-native credential cleanup failed: {error}");
+                }
             }
         }
     }
@@ -261,10 +320,7 @@ fn native_create_delete_distinct_targets_keep_new_credentials() {
             handles.into_iter().map(|t| t.join().unwrap()).collect()
         });
         let after_join: Vec<_> = new.iter().map(NativeFixture::read_once).collect();
-        let after_join_delayed = if after_join
-            .iter()
-            .any(|result| *result == Err(ERROR_NOT_FOUND))
-        {
+        let after_join_delayed = if after_join.contains(&Err(ERROR_NOT_FOUND)) {
             std::thread::sleep(std::time::Duration::from_millis(100));
             after_join
                 .iter()
@@ -281,9 +337,7 @@ fn native_create_delete_distinct_targets_keep_new_credentials() {
             after_join.clone()
         };
         let after_join_verified: Vec<_> = new.iter().map(NativeFixture::read).collect();
-        let saw_not_found = after_join
-            .iter()
-            .any(|result| *result == Err(ERROR_NOT_FOUND))
+        let saw_not_found = after_join.contains(&Err(ERROR_NOT_FOUND))
             || results.iter().any(|operation| {
                 matches!(
                     operation,
@@ -373,7 +427,8 @@ fn concurrent_distinct_provisioning_preserves_all_live_keys() {
 fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::Stdio;
-    let fixture = Fixture::new();
+    let _prefix_guard = TestCredentialPrefixGuard::new(TEST_CREDENTIAL_PREFIX);
+    let fixture = Fixture::new_during_exclusive_test(TEST_CREDENTIAL_PREFIX);
     let mut vault = fixture.vault();
     let id = vault.put(&vec![81; 4097]).unwrap();
     let version = vault.commit_staged().unwrap();
@@ -410,7 +465,7 @@ fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
     }
     let work = (|| {
         for _ in 0..8 {
-            let local = Fixture::new();
+            let local = Fixture::new_during_exclusive_test(TEST_CREDENTIAL_PREFIX);
             let mut candidate = local.vault();
             let entry = candidate.put(&vec![81; 4097])?;
             let committed = candidate.commit_staged()?;
@@ -447,7 +502,7 @@ fn concurrent_process_child() {
     std::io::stdin().read_line(&mut signal).unwrap();
     assert_eq!(signal, "go\n");
     for _ in 0..8 {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new_during_exclusive_test(TEST_CREDENTIAL_PREFIX);
         let mut vault = fixture.vault();
         let id = vault.put(&vec![81; 4097]).unwrap();
         let version = vault.commit_staged().unwrap();
@@ -533,10 +588,7 @@ fn missing_master_key_preserves_old_ciphertext_and_does_not_reprovision() {
     let path = fixture.root.join(version.name());
     let old = std::fs::read(&path).unwrap();
     let backend = fixture.backend.take().unwrap();
-    {
-        let _guard = native_fixture_guard(true);
-        backend.remove_test_key().unwrap();
-    }
+    backend.remove_test_key().unwrap();
     drop(backend);
     assert_eq!(
         vault.with_secret(id, |_| ()).err(),
@@ -675,10 +727,7 @@ fn ambiguous_paths_and_unprotected_directories_are_refused() {
     let ancestor = fixture.root.join("other-writable-ancestor");
     std::fs::create_dir(&ancestor).unwrap();
     let child = ancestor.join("protected-child");
-    let nested = {
-        let _guard = native_fixture_guard(false);
-        Windows::initialize(&child).unwrap()
-    };
+    let nested = Windows::initialize(&child).unwrap();
     assert!(Windows::open(&child).is_ok());
     let quoted = ancestor.to_string_lossy().replace('\'', "''");
     let script = format!(
@@ -704,10 +753,7 @@ fn ambiguous_paths_and_unprotected_directories_are_refused() {
         .status()
         .unwrap();
     let opened = Windows::open(&child).err();
-    {
-        let _guard = native_fixture_guard(true);
-        nested.remove_test_key().unwrap();
-    }
+    nested.remove_test_key().unwrap();
     drop(nested);
     assert!(status.success(), "owned ancestor ACL construction failed");
     assert_eq!(opened, Some(StoreError::PermissionDenied));
@@ -778,22 +824,13 @@ fn actual_junction_ancestor_is_refused() {
 fn actual_ancestor_rename_is_blocked_while_guarded() {
     let mut fixture = Fixture::new();
     let original = fixture.backend.take().unwrap();
-    {
-        let _guard = native_fixture_guard(true);
-        original.remove_test_key().unwrap();
-    }
+    original.remove_test_key().unwrap();
     drop(original);
-    let nested = {
-        let _guard = native_fixture_guard(false);
-        Windows::initialize(fixture.root.join("child")).unwrap()
-    };
+    let nested = Windows::initialize(fixture.root.join("child")).unwrap();
     let renamed = fixture.root.with_extension("renamed");
     assert!(!renamed.exists());
     let result = std::fs::rename(&fixture.root, &renamed);
-    {
-        let _guard = native_fixture_guard(true);
-        nested.remove_test_key().unwrap();
-    }
+    nested.remove_test_key().unwrap();
     drop(nested);
     if result.is_ok() {
         std::fs::rename(&renamed, &fixture.root).unwrap();

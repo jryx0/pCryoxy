@@ -166,9 +166,9 @@ fn credential_exists(target: &[u16]) -> Result<bool, StoreError> {
 
 fn write_credential(target: &[u16], bytes: &[u8]) -> Result<(), StoreError> {
     let _guard = credential_manager_guard()?;
-    write_credential_locked(target, bytes).map_err(|error| {
+    write_credential_locked(target, bytes).map_err(|_error| {
         #[cfg(test)]
-        eprintln!("pc03-native write_error={error}");
+        eprintln!("pc03-native write_error={_error}");
         StoreError::CommitUnknown
     })
 }

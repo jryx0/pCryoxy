@@ -3,6 +3,7 @@ package app.pcryoxy.secure
 import android.content.Context
 import android.system.Os
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.security.KeyStore
 import java.util.Collections
@@ -24,6 +25,34 @@ object SecretStoreDeviceChecks {
         val version: ByteArray,
         val ciphertextSha256: String
     )
+
+    fun recoverStalePending(context: Context) {
+        val namespace = "pc03test-" + UUID.randomUUID().toString().replace("-", "")
+        val root = File(context.noBackupFilesDir, namespace)
+        val version = ByteArray(16) { 42 }
+        val proof = Proof(namespace, version, "")
+        val value = ByteArray(257) { 81 }
+        val aad = byteArrayOf(1, 2, 3)
+        try {
+            val store = SecretStore(context, namespace, true)
+            val sealed = store.seal(value, aad)
+            val pending = File(root, versionName(version) + ".pending")
+            FileOutputStream(pending).use { output ->
+                Os.chmod(pending.path, 0x180)
+                output.write(byteArrayOf(0, 1, 2))
+                output.fd.sync()
+            }
+            check(pending.exists())
+            store.persistVersion(version, sealed)
+            check(!pending.exists())
+            val reopened = store.unseal(store.readVersion(version), aad)
+            try { check(reopened.contentEquals(value)) }
+            finally { reopened.fill(0) }
+        } finally {
+            value.fill(0)
+            cleanup(context, proof)
+        }
+    }
 
     fun prepare(context: Context): Proof {
         val namespace = "pc03test-" + UUID.randomUUID().toString().replace("-", "")
@@ -160,6 +189,9 @@ object SecretStoreDeviceChecks {
         try { check(actual.contentEquals(expected)) }
         finally { actual.fill(0) }
     }
+
+    private fun versionName(version: ByteArray): String =
+        version.joinToString("") { "%02x".format(it.toInt() and 255) } + ".vault"
 
     private fun expect(code: Int, body: () -> Any?): Int {
         try { body(); error("expected safe failure") }

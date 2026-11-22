@@ -174,27 +174,63 @@ class SecretStore(context: Context, namespace: String, create: Boolean) {
             checkStorage()
             val final = File(root, name(version))
             val pending = File(root, final.name + ".pending")
+            removePendingIfPresent(pending)
             val fd = Os.open(pending.path, OsConstants.O_WRONLY or OsConstants.O_CREAT or
                 OsConstants.O_EXCL or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0x180)
+            var pendingCreated = true
             try {
-                checkFile(fd)
-                var offset = 0
-                while (offset < value.size) {
-                    val n = Os.write(fd, value, offset, value.size - offset)
-                    if (n <= 0) throw Failure(5)
-                    offset += n
+                FileOutputStream(fd).use { output ->
+                    checkFile(fd)
+                    output.write(value)
+                    output.fd.sync()
                 }
-                Os.fsync(fd)
-            } finally { Os.close(fd) }
-            try {
+                verifyPending(pending, value)
                 ensureFinalAbsent(final)
-            } catch (failure: Failure) {
-                if (failure.code != 6) throw failure
-                Os.remove(pending.path)
-                throw failure
+                Os.rename(pending.path, final.path)
+                pendingCreated = false
+                syncDirectory()
+            } finally {
+                if (pendingCreated) removePendingIfPresent(pending)
             }
-            Os.rename(pending.path, final.path)
-            syncDirectory()
+        }
+    }
+
+    private fun removePendingIfPresent(pending: File) {
+        val fd = try {
+            Os.open(pending.path, OsConstants.O_RDONLY or
+                OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0)
+        } catch (error: ErrnoException) {
+            if (error.errno == OsConstants.ENOENT) return
+            throw error
+        }
+        try { checkFile(fd) }
+        finally { Os.close(fd) }
+        Os.remove(pending.path)
+    }
+
+    private fun verifyPending(pending: File, expected: ByteArray) {
+        val fd = Os.open(pending.path, OsConstants.O_RDONLY or
+            OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0)
+        try {
+            checkFile(fd)
+            val buffer = ByteArray(8192)
+            var offset = 0
+            try {
+                while (true) {
+                    val count = Os.read(fd, buffer, 0, buffer.size)
+                    if (count == 0) break
+                    if (offset + count > expected.size) throw Failure(5)
+                    for (index in 0 until count) {
+                        if (buffer[index] != expected[offset + index]) throw Failure(5)
+                    }
+                    offset += count
+                }
+                if (offset != expected.size) throw Failure(5)
+            } finally {
+                buffer.fill(0)
+            }
+        } finally {
+            Os.close(fd)
         }
     }
 
