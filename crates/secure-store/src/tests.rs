@@ -929,3 +929,825 @@ fn orphan_master_key_cleanup_requires_confirmation_and_exact_diagnosis() {
             .is_empty()
     );
 }
+
+const W5_CREDENTIAL_PREFIX: &str = "pCryoxy/pc03-xacct/";
+const W5_EXCHANGE_ROOT: &str = r"C:\Users\Public\pcryoxy-xacct\x";
+
+struct W5Check {
+    name: String,
+    expected: String,
+    actual: String,
+    error_code: String,
+}
+
+fn w5_emit(status: &str, checks: &[W5Check], metadata: &[(&str, &str)]) {
+    println!("PC03_W5_RESULT\t{status}");
+    for check in checks {
+        println!(
+            "PC03_W5_CHECK\t{}\t{}\t{}\t{}",
+            check.name, check.expected, check.actual, check.error_code
+        );
+    }
+    for (name, value) in metadata {
+        println!("PC03_W5_META\t{name}\t{value}");
+    }
+}
+
+fn w5_check(name: &str, expected: &str, actual: &str, error_code: impl ToString) -> W5Check {
+    W5Check {
+        name: name.to_owned(),
+        expected: expected.to_owned(),
+        actual: actual.to_owned(),
+        error_code: error_code.to_string(),
+    }
+}
+
+fn w5_pass(checks: &[W5Check]) -> bool {
+    checks.iter().all(|check| check.expected == check.actual)
+}
+
+fn w5_required_env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("missing W5 environment variable: {name}"))
+}
+
+fn w5_validate_id(id: &str) {
+    assert!(
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "invalid W5 fixture id"
+    );
+}
+
+fn w5_account_directory(account: &str) -> &'static str {
+    match account {
+        "Zhn_X" => "zhn_x",
+        "pcx-t2" => "pcx-t2",
+        _ => panic!("invalid W5 account"),
+    }
+}
+
+fn w5_local_base() -> PathBuf {
+    PathBuf::from(w5_required_env("LOCALAPPDATA")).join("pcryoxy-xacct")
+}
+
+fn w5_exchange_directory(account: &str, id: &str) -> PathBuf {
+    PathBuf::from(W5_EXCHANGE_ROOT)
+        .join(w5_account_directory(account))
+        .join(id)
+}
+
+fn w5_expected_local_path(account: &str, id: &str) -> PathBuf {
+    let profile = match account {
+        "Zhn_X" => r"C:\Users\Zhn_X",
+        "pcx-t2" => r"C:\Users\pcx-t2",
+        _ => panic!("invalid W5 account"),
+    };
+    PathBuf::from(profile)
+        .join("AppData")
+        .join("Local")
+        .join("pcryoxy-xacct")
+        .join(id)
+        .join("vault")
+}
+
+fn w5_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(value, "{byte:02x}").expect("writing to String");
+    }
+    value
+}
+
+fn w5_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    w5_hex(&Sha256::digest(bytes))
+}
+
+fn w5_sha256_file(path: &std::path::Path) -> Result<String, String> {
+    std::fs::read(path)
+        .map(|bytes| w5_sha256(&bytes))
+        .map_err(|error| format!("file-read-{}", error.raw_os_error().unwrap_or(0)))
+}
+
+fn w5_plain_directory(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_dir() && metadata.file_attributes() & 0x400 == 0)
+}
+
+fn w5_plain_file(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.file_attributes() & 0x400 == 0)
+}
+
+fn w5_plain_path_ancestors(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let mut current = PathBuf::new();
+    let components: Vec<_> = path.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component);
+        if index + 1 == components.len() {
+            break;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() && metadata.file_attributes() & 0x400 == 0 => {}
+            Ok(_) => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn w5_path_absent(path: &std::path::Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn w5_write_manifest(path: &std::path::Path, entries: &[(String, String)]) -> Result<(), String> {
+    let mut text = String::new();
+    for (name, value) in entries {
+        if value
+            .chars()
+            .any(|character| matches!(character, '\r' | '\n' | '='))
+        {
+            return Err("manifest-value-invalid".to_owned());
+        }
+        text.push_str(name);
+        text.push('=');
+        text.push_str(value);
+        text.push('\n');
+    }
+    std::fs::write(path, text)
+        .map_err(|error| format!("manifest-write-{}", error.raw_os_error().unwrap_or(0)))
+}
+
+fn w5_read_manifest(
+    path: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("manifest-read-{}", error.raw_os_error().unwrap_or(0)))?;
+    let mut entries = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let (name, value) = line
+            .split_once('=')
+            .ok_or_else(|| "manifest-line-invalid".to_owned())?;
+        if name.is_empty() || entries.insert(name.to_owned(), value.to_owned()).is_some() {
+            return Err("manifest-key-invalid".to_owned());
+        }
+    }
+    Ok(entries)
+}
+
+fn w5_manifest_value<'a>(
+    entries: &'a std::collections::BTreeMap<String, String>,
+    name: &str,
+) -> Result<&'a str, String> {
+    entries
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| format!("manifest-missing-{name}"))
+}
+
+fn w5_valid_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn w5_valid_target(value: &str) -> bool {
+    value
+        .strip_prefix(W5_CREDENTIAL_PREFIX)
+        .and_then(|value| value.strip_suffix("/master"))
+        .is_some_and(|marker| {
+            marker.len() == 32
+                && marker
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+fn w5_target_from_marker(marker: &[u8]) -> Result<String, String> {
+    if marker.len() != 16 {
+        return Err("credential-marker-invalid".to_owned());
+    }
+    Ok(format!("{W5_CREDENTIAL_PREFIX}{}/master", w5_hex(marker)))
+}
+
+fn w5_file_names(version: &str) -> Vec<String> {
+    vec![
+        "key-id".to_owned(),
+        format!("{version}.vault"),
+        "dpapi-protected.bin".to_owned(),
+    ]
+}
+
+fn w5_write_own_impl(id: &str, account: &str, sid: &str) -> Result<Vec<W5Check>, String> {
+    use zeroize::Zeroizing;
+
+    w5_validate_id(id);
+    if !matches!(account, "Zhn_X" | "pcx-t2") || !sid.starts_with("S-1-") {
+        return Err("account-or-sid-invalid".to_owned());
+    }
+    let expected_local = w5_expected_local_path(account, id);
+    let local_app_data = PathBuf::from(w5_required_env("LOCALAPPDATA"));
+    let expected_app_data = expected_local
+        .ancestors()
+        .nth(3)
+        .ok_or_else(|| "profile-path-invalid".to_owned())?;
+    if !local_app_data
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&expected_app_data.to_string_lossy())
+    {
+        return Err("profile-path-mismatch".to_owned());
+    }
+
+    let fixture_root = w5_local_base().join(id);
+    let vault_root = fixture_root.join("vault");
+    let exchange_root = w5_exchange_directory(account, id);
+    let exchange_parent = exchange_root
+        .parent()
+        .ok_or_else(|| "exchange-parent-invalid".to_owned())?;
+    if !w5_plain_path_ancestors(&fixture_root)
+        || !w5_plain_path_ancestors(&exchange_root)
+        || !w5_plain_directory(exchange_parent)
+        || !w5_path_absent(&exchange_root)
+        || !w5_path_absent(&fixture_root)
+    {
+        return Err("fixture-path-unavailable".to_owned());
+    }
+    std::fs::create_dir_all(&w5_local_base())
+        .map_err(|error| format!("local-base-create-{}", error.raw_os_error().unwrap_or(0)))?;
+    std::fs::create_dir(&fixture_root)
+        .map_err(|error| format!("fixture-create-{}", error.raw_os_error().unwrap_or(0)))?;
+    std::fs::create_dir(&exchange_root)
+        .map_err(|error| format!("exchange-create-{}", error.raw_os_error().unwrap_or(0)))?;
+
+    let backend = Windows::initialize(&vault_root)
+        .map_err(|error| format!("secure-store-initialize-{error:?}"))?;
+    let credential_target = backend.w5_credential_target();
+    let derived_target = Windows::w5_credential_target_from_root(&vault_root)
+        .map_err(|error| format!("credential-target-read-{error:?}"))?;
+    if !w5_valid_target(&credential_target) || credential_target != derived_target {
+        return Err("credential-target-invalid".to_owned());
+    }
+    let mut secret = Zeroizing::new(vec![0u8; 32]);
+    getrandom::fill(secret.as_mut_slice()).map_err(|_| "random-source-failed".to_owned())?;
+    let mut vault = Vault::empty(backend);
+    let secret_ref = vault
+        .put(secret.as_slice())
+        .map_err(|error| format!("secure-store-put-{error:?}"))?;
+    let version = vault
+        .commit_staged()
+        .map_err(|error| format!("secure-store-commit-{error:?}"))?;
+    drop(vault);
+
+    let backend =
+        Windows::open(&vault_root).map_err(|error| format!("secure-store-open-{error:?}"))?;
+    let reopened = Vault::reopen(backend, version)
+        .map_err(|error| format!("secure-store-reopen-{error:?}"))?;
+    let read_hash = reopened
+        .with_secret(secret_ref, w5_sha256)
+        .map_err(|error| format!("secure-store-read-{error:?}"))?;
+    if read_hash != w5_sha256(secret.as_slice()) {
+        return Err("secure-store-readback-mismatch".to_owned());
+    }
+    drop(reopened);
+
+    let dpapi = crate::windows::w5_dpapi_protect(secret.as_slice())
+        .map_err(|error| format!("dpapi-protect-{error}"))?;
+    let dpapi_path = vault_root.join("dpapi-protected.bin");
+    std::fs::write(&dpapi_path, &dpapi)
+        .map_err(|error| format!("dpapi-probe-write-{}", error.raw_os_error().unwrap_or(0)))?;
+    let version_hex = w5_hex(version.as_bytes());
+    let names = w5_file_names(&version_hex);
+    let mut hashes = Vec::new();
+    for name in &names {
+        let source = vault_root.join(name);
+        let destination = exchange_root.join(name);
+        let bytes = std::fs::read(&source)
+            .map_err(|error| format!("source-read-{}", error.raw_os_error().unwrap_or(0)))?;
+        std::fs::write(&destination, &bytes)
+            .map_err(|error| format!("exchange-write-{}", error.raw_os_error().unwrap_or(0)))?;
+        let hash = w5_sha256(&bytes);
+        if w5_sha256_file(&destination)? != hash {
+            return Err("exchange-copy-hash-mismatch".to_owned());
+        }
+        hashes.push((name.clone(), hash));
+    }
+
+    let mut hash_list = String::new();
+    for (name, hash) in &hashes {
+        hash_list.push_str(hash);
+        hash_list.push_str("  ");
+        hash_list.push_str(name);
+        hash_list.push('\n');
+    }
+    std::fs::write(exchange_root.join("files.sha256"), hash_list)
+        .map_err(|error| format!("hash-list-write-{}", error.raw_os_error().unwrap_or(0)))?;
+
+    let backend = Windows::open(&vault_root)
+        .map_err(|error| format!("secure-store-target-open-{error:?}"))?;
+    let credential_target = backend.w5_credential_target();
+    drop(backend);
+    let fields = vec![
+        ("schemaVersion".to_owned(), "1".to_owned()),
+        ("fixtureId".to_owned(), id.to_owned()),
+        ("ownerAccount".to_owned(), account.to_owned()),
+        ("ownerSid".to_owned(), sid.to_owned()),
+        (
+            "sourceVaultPath".to_owned(),
+            vault_root.to_string_lossy().into_owned(),
+        ),
+        (
+            "exchangePath".to_owned(),
+            exchange_root.to_string_lossy().into_owned(),
+        ),
+        ("credentialTarget".to_owned(), credential_target.clone()),
+        ("versionHex".to_owned(), version_hex),
+        ("secretRef".to_owned(), secret_ref.0.to_string()),
+        ("secretSha256".to_owned(), read_hash),
+    ];
+    w5_write_manifest(&exchange_root.join("fixture.manifest"), &fields)?;
+    let checks = vec![
+        w5_check("secure-store-write-open-read", "success", "success", 0),
+        w5_check("exchange-copy-hashes", "match", "match", 0),
+    ];
+    Ok(checks)
+}
+
+fn w5_parse_file_hashes(path: &std::path::Path) -> Result<Vec<(String, String)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("hash-list-read-{}", error.raw_os_error().unwrap_or(0)))?;
+    let mut files = Vec::new();
+    for line in text.lines() {
+        let (hash, name) = line
+            .split_once("  ")
+            .ok_or_else(|| "hash-list-line-invalid".to_owned())?;
+        if !w5_valid_hash(hash)
+            || !matches!(name, "key-id" | "dpapi-protected.bin")
+                && !name.strip_suffix(".vault").is_some_and(|stem| {
+                    stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        {
+            return Err("hash-list-entry-invalid".to_owned());
+        }
+        if files
+            .iter()
+            .any(|(known, _): &(String, String)| known == name)
+        {
+            return Err("hash-list-duplicate".to_owned());
+        }
+        files.push((name.to_owned(), hash.to_owned()));
+    }
+    if files.len() != 3 {
+        return Err("hash-list-count-invalid".to_owned());
+    }
+    Ok(files)
+}
+
+fn w5_read_foreign_impl(
+    id: &str,
+    current_account: &str,
+    current_sid: &str,
+    foreign_account: &str,
+) -> Result<Vec<W5Check>, String> {
+    use zeroize::Zeroize;
+
+    w5_validate_id(id);
+    if current_account == foreign_account
+        || !matches!(current_account, "Zhn_X" | "pcx-t2")
+        || !matches!(foreign_account, "Zhn_X" | "pcx-t2")
+        || !current_sid.starts_with("S-1-")
+    {
+        return Err("account-direction-invalid".to_owned());
+    }
+    let exchange_root = w5_exchange_directory(foreign_account, id);
+    if !w5_plain_path_ancestors(&exchange_root) || !w5_plain_directory(&exchange_root) {
+        return Err("exchange-fixture-missing".to_owned());
+    }
+    let manifest_path = exchange_root.join("fixture.manifest");
+    if !w5_plain_file(&manifest_path) {
+        return Err("fixture-manifest-missing-or-unsafe".to_owned());
+    }
+    let manifest = w5_read_manifest(&manifest_path)?;
+    if w5_manifest_value(&manifest, "fixtureId")? != id
+        || w5_manifest_value(&manifest, "schemaVersion")? != "1"
+        || w5_manifest_value(&manifest, "ownerAccount")? != foreign_account
+        || !w5_manifest_value(&manifest, "ownerSid")?.starts_with("S-1-")
+        || w5_manifest_value(&manifest, "ownerSid")? == current_sid
+        || w5_manifest_value(&manifest, "sourceVaultPath")?
+            != w5_expected_local_path(foreign_account, id).to_string_lossy()
+        || w5_manifest_value(&manifest, "exchangePath")? != exchange_root.to_string_lossy()
+    {
+        return Err("fixture-manifest-path-or-owner-mismatch".to_owned());
+    }
+    let credential_target = w5_manifest_value(&manifest, "credentialTarget")?;
+    let version_hex = w5_manifest_value(&manifest, "versionHex")?;
+    let secret_hash = w5_manifest_value(&manifest, "secretSha256")?;
+    let secret_ref = w5_manifest_value(&manifest, "secretRef")?
+        .parse::<u64>()
+        .map_err(|_| "fixture-secret-ref-invalid".to_owned())?;
+    if !w5_plain_file(&exchange_root.join("key-id")) {
+        return Err("fixture-key-id-missing-or-unsafe".to_owned());
+    }
+    let derived_target = Windows::w5_credential_target_from_root(&exchange_root)
+        .map_err(|error| format!("fixture-credential-target-read-{error:?}"))?;
+    if !w5_valid_target(credential_target)
+        || credential_target != derived_target
+        || version_hex.len() != 32
+        || !version_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !w5_valid_hash(secret_hash)
+        || secret_ref == 0
+    {
+        return Err("fixture-manifest-value-invalid".to_owned());
+    }
+    let hash_list_path = exchange_root.join("files.sha256");
+    if !w5_plain_file(&hash_list_path) {
+        return Err("fixture-hash-list-missing-or-unsafe".to_owned());
+    }
+    let listed_files = w5_parse_file_hashes(&hash_list_path)?;
+    let expected_names = w5_file_names(version_hex);
+    if listed_files
+        .iter()
+        .map(|(name, _)| name)
+        .collect::<std::collections::BTreeSet<_>>()
+        != expected_names.iter().collect()
+    {
+        return Err("fixture-file-set-mismatch".to_owned());
+    }
+
+    let source_path =
+        PathBuf::from(w5_manifest_value(&manifest, "sourceVaultPath")?).join("key-id");
+    let original_read = match std::fs::read(&source_path) {
+        Ok(_) => w5_check("original-profile-read", "denied", "success", 0),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => w5_check(
+            "original-profile-read",
+            "denied",
+            "denied",
+            error.raw_os_error().unwrap_or(0),
+        ),
+        Err(error) => w5_check(
+            "original-profile-read",
+            "denied",
+            "error",
+            error.raw_os_error().unwrap_or(0),
+        ),
+    };
+
+    let mut copy_hash_check = w5_check("exchange-copy-hashes", "match", "match", 0);
+    for (name, expected_hash) in &listed_files {
+        let path = exchange_root.join(name);
+        if !w5_plain_path_ancestors(&path) || !w5_plain_file(&path) {
+            copy_hash_check.actual = "unsafe-path".to_owned();
+            copy_hash_check.error_code = "reparse-or-not-file".to_owned();
+            continue;
+        }
+        match w5_sha256_file(&path) {
+            Ok(actual_hash) if &actual_hash == expected_hash => {}
+            Ok(_) => {
+                copy_hash_check.actual = "mismatch".to_owned();
+                copy_hash_check.error_code = "hash-mismatch".to_owned();
+            }
+            Err(error) => {
+                copy_hash_check.actual = "read-error".to_owned();
+                copy_hash_check.error_code = error;
+            }
+        }
+    }
+
+    let local_read_root = w5_local_base().join("read").join(id);
+    let read_vault = local_read_root.join("vault");
+    if !w5_plain_path_ancestors(&local_read_root) {
+        return Err("reader-fixture-path-unsafe".to_owned());
+    }
+    if !w5_path_absent(&local_read_root) {
+        return Err("reader-fixture-already-exists".to_owned());
+    }
+    std::fs::create_dir_all(&local_read_root).map_err(|error| {
+        format!(
+            "reader-fixture-create-{}",
+            error.raw_os_error().unwrap_or(0)
+        )
+    })?;
+    let backend = Windows::initialize(&read_vault)
+        .map_err(|error| format!("reader-vault-initialize-{error:?}"))?;
+    let reader_key_id_path = read_vault.join("key-id");
+    let reader_key_id = std::fs::read(&reader_key_id_path)
+        .map_err(|error| format!("reader-key-id-read-{}", error.raw_os_error().unwrap_or(0)))?;
+    let reader_target = w5_target_from_marker(&reader_key_id)?;
+    if backend.w5_credential_target() != reader_target {
+        return Err("reader-credential-target-mismatch".to_owned());
+    }
+    std::fs::write(local_read_root.join("reader-key-id"), &reader_key_id)
+        .map_err(|error| format!("reader-key-id-save-{}", error.raw_os_error().unwrap_or(0)))?;
+    backend
+        .remove_test_key()
+        .map_err(|error| format!("reader-bootstrap-key-cleanup-{error:?}"))?;
+    drop(backend);
+    for (name, _) in &listed_files {
+        if !w5_plain_path_ancestors(&exchange_root.join(name))
+            || !w5_plain_file(&exchange_root.join(name))
+        {
+            return Err("exchange-file-missing-or-unsafe".to_owned());
+        }
+        std::fs::copy(exchange_root.join(name), read_vault.join(name))
+            .map_err(|error| format!("reader-vault-copy-{}", error.raw_os_error().unwrap_or(0)))?;
+    }
+
+    let mut version_bytes = [0u8; 16];
+    for (index, byte) in version_bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&version_hex[index * 2..index * 2 + 2], 16)
+            .map_err(|_| "fixture-version-invalid".to_owned())?;
+    }
+    let version = VaultVersion::from_bytes(version_bytes);
+    let secret_ref = SecretRef(secret_ref);
+    let secure_store_result = match Windows::open(&read_vault) {
+        Err(error) => Err(error),
+        Ok(backend) => match Vault::reopen(backend, version) {
+            Err(error) => Err(error),
+            Ok(vault) => match vault.with_secret(secret_ref, w5_sha256) {
+                Ok(actual_hash) => {
+                    if actual_hash == secret_hash {
+                        Ok(())
+                    } else {
+                        Err(StoreError::IntegrityFailed)
+                    }
+                }
+                Err(error) => Err(error),
+            },
+        },
+    };
+    let secure_store_check = match secure_store_result {
+        Err(StoreError::KeyUnavailable) => w5_check(
+            "secure-store-open-read",
+            "KeyUnavailable",
+            "KeyUnavailable",
+            "KeyUnavailable",
+        ),
+        Err(error) => w5_check(
+            "secure-store-open-read",
+            "KeyUnavailable",
+            &format!("{error:?}"),
+            format!("{error:?}"),
+        ),
+        Ok(()) => w5_check("secure-store-open-read", "KeyUnavailable", "success", 0),
+    };
+
+    let dpapi_bytes = std::fs::read(exchange_root.join("dpapi-protected.bin"))
+        .map_err(|error| format!("dpapi-probe-read-{}", error.raw_os_error().unwrap_or(0)))?;
+    let dpapi_check = match crate::windows::w5_dpapi_unprotect(&dpapi_bytes) {
+        Err(error) => w5_check("dpapi-unprotect", "failure", "failure", error),
+        Ok(mut clear) => {
+            clear.zeroize();
+            w5_check("dpapi-unprotect", "failure", "success", 0)
+        }
+    };
+    let credential_check = match crate::windows::w5_credential_read(credential_target) {
+        Err(1168) => w5_check("credential-read", "not-found", "not-found", 1168),
+        Err(error) => w5_check("credential-read", "not-found", "error", error),
+        Ok(()) => w5_check("credential-read", "not-found", "found", 0),
+    };
+    let checks = vec![
+        original_read,
+        copy_hash_check,
+        secure_store_check,
+        dpapi_check,
+        credential_check,
+    ];
+    Ok(checks)
+}
+
+fn w5_cleanup_reader(id: &str) -> Vec<W5Check> {
+    w5_validate_id(id);
+    let path = w5_local_base().join("read").join(id);
+    let reader_key_id_path = path.join("reader-key-id");
+    let credential_target = if !w5_plain_path_ancestors(&path) {
+        Err("unsafe-path".to_owned())
+    } else if w5_path_absent(&path) {
+        Ok(None)
+    } else if !w5_plain_directory(&path) || !w5_plain_file(&reader_key_id_path) {
+        Err("reader-key-id-missing-or-unsafe".to_owned())
+    } else {
+        std::fs::read(&reader_key_id_path)
+            .map_err(|error| format!("reader-key-id-read-{}", error.raw_os_error().unwrap_or(0)))
+            .and_then(|marker| w5_target_from_marker(&marker))
+            .map(Some)
+    };
+    let credential_result = match credential_target {
+        Ok(None) => ("absent", "target-not-present".to_owned()),
+        Err(error) => ("unsafe-target", error),
+        Ok(Some(target)) if !w5_valid_target(&target) => {
+            ("unsafe-target", "target-invalid".to_owned())
+        }
+        Ok(Some(target)) => match crate::windows::w5_credential_delete(&target) {
+            Ok(()) | Err(1168) => match crate::windows::w5_credential_read(&target) {
+                Err(1168) => ("absent", "1168".to_owned()),
+                Err(error) => ("error", error.to_string()),
+                Ok(()) => ("residual", "credential-still-readable".to_owned()),
+            },
+            Err(error) => ("residual", error.to_string()),
+        },
+    };
+    let (actual, error_code) = if credential_result.0 != "absent" {
+        ("residual", "credential-cleanup-blocked".to_owned())
+    } else if !w5_plain_path_ancestors(&path) {
+        ("unsafe-path", "reparse-or-invalid-ancestor".to_owned())
+    } else if w5_path_absent(&path) {
+        ("absent", "0".to_owned())
+    } else if !w5_plain_directory(&path) {
+        ("unsafe-path", "reparse-or-not-directory".to_owned())
+    } else {
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => ("absent", "0".to_owned()),
+            Err(error) => ("residual", error.raw_os_error().unwrap_or(0).to_string()),
+        }
+    };
+    vec![
+        w5_check(
+            "reader-credential-target",
+            "absent",
+            credential_result.0,
+            credential_result.1,
+        ),
+        w5_check("reader-temporary-directory", "absent", actual, error_code),
+    ]
+}
+
+fn w5_cleanup_owned(id: &str, account: &str) -> Vec<W5Check> {
+    w5_validate_id(id);
+    let fixture_root = w5_local_base().join(id);
+    let vault_root = fixture_root.join("vault");
+    let exchange_root = w5_exchange_directory(account, id);
+    let manifest_path = exchange_root.join("fixture.manifest");
+    let manifest_target =
+        if w5_plain_path_ancestors(&manifest_path) && w5_plain_file(&manifest_path) {
+            w5_read_manifest(&manifest_path)
+                .ok()
+                .and_then(|manifest| manifest.get("credentialTarget").cloned())
+        } else {
+            None
+        };
+    let derived_target = [&vault_root, &exchange_root].iter().find_map(|root| {
+        let key_id_path = root.join("key-id");
+        (w5_plain_path_ancestors(root) && w5_plain_directory(root) && w5_plain_file(&key_id_path))
+            .then(|| Windows::w5_credential_target_from_root(root).ok())
+            .flatten()
+    });
+    let (target, target_verified) = match (manifest_target, derived_target) {
+        (Some(manifest), Some(derived)) if manifest == derived => (Some(manifest), true),
+        (None, Some(derived)) => (Some(derived), true),
+        (None, None) if w5_path_absent(&fixture_root) && w5_path_absent(&exchange_root) => {
+            (None, true)
+        }
+        _ => (None, false),
+    };
+    let credential_result = match target.as_deref() {
+        Some(target) if target_verified && w5_valid_target(target) => {
+            match crate::windows::w5_credential_delete(target) {
+                Ok(()) | Err(1168) => match crate::windows::w5_credential_read(target) {
+                    Err(1168) => ("absent", "1168".to_owned()),
+                    Err(error) => ("error", error.to_string()),
+                    Ok(()) => ("residual", "credential-still-readable".to_owned()),
+                },
+                Err(error) => ("residual", error.to_string()),
+            }
+        }
+        Some(_) => ("unsafe-target", "target-invalid-or-unverified".to_owned()),
+        None if target_verified => ("absent", "target-not-present".to_owned()),
+        None => ("unsafe-target", "fixture-target-unavailable".to_owned()),
+    };
+    let local_cleanup_error = if credential_result.0 != "absent" {
+        Some("cleanup-blocked".to_owned())
+    } else if !w5_plain_path_ancestors(&fixture_root) {
+        Some("unsafe-path".to_owned())
+    } else if !w5_path_absent(&fixture_root) {
+        if !w5_plain_directory(&fixture_root) {
+            Some("unsafe-path".to_owned())
+        } else {
+            std::fs::remove_dir_all(&fixture_root)
+                .err()
+                .map(|error| error.raw_os_error().unwrap_or(0).to_string())
+        }
+    } else {
+        None
+    };
+    let exchange_cleanup_error = if credential_result.0 != "absent" {
+        Some("cleanup-blocked".to_owned())
+    } else if !w5_plain_path_ancestors(&exchange_root) {
+        Some("unsafe-path".to_owned())
+    } else if !w5_path_absent(&exchange_root) {
+        if !w5_plain_directory(&exchange_root) {
+            Some("unsafe-path".to_owned())
+        } else {
+            std::fs::remove_dir_all(&exchange_root)
+                .err()
+                .map(|error| error.raw_os_error().unwrap_or(0).to_string())
+        }
+    } else {
+        None
+    };
+    let local_actual = if w5_path_absent(&fixture_root) {
+        "absent"
+    } else {
+        "residual"
+    };
+    let exchange_actual = if w5_path_absent(&exchange_root) {
+        "absent"
+    } else {
+        "residual"
+    };
+    vec![
+        w5_check(
+            "credential-target",
+            "absent",
+            credential_result.0,
+            credential_result.1,
+        ),
+        w5_check(
+            "local-vault-directory",
+            "absent",
+            local_actual,
+            local_cleanup_error.unwrap_or_else(|| "0".to_owned()),
+        ),
+        w5_check(
+            "exchange-directory",
+            "absent",
+            exchange_actual,
+            exchange_cleanup_error.unwrap_or_else(|| "0".to_owned()),
+        ),
+    ]
+}
+
+#[test]
+#[ignore = "W5 only; invoked explicitly by run-xacct.ps1"]
+fn w5_write_own() {
+    let id = w5_required_env("PC03_W5_ID");
+    let account = w5_required_env("PC03_W5_ACCOUNT");
+    let action = w5_required_env("PC03_W5_ACTION");
+    let checks = match action.as_str() {
+        "write-own" => {
+            match w5_write_own_impl(&id, &account, &w5_required_env("PC03_W5_ACCOUNT_SID")) {
+                Ok(checks) => checks,
+                Err(error) => {
+                    let cleanup = w5_cleanup_owned(&id, &account);
+                    let mut checks = vec![w5_check("write-own", "success", "failure", error)];
+                    checks.extend(cleanup);
+                    w5_emit("FAIL", &checks, &[]);
+                    panic!("W5 write-own failed; see structured checks");
+                }
+            }
+        }
+        "cleanup" => w5_cleanup_owned(&id, &account),
+        _ => panic!("invalid W5 write-own action"),
+    };
+    let status = if w5_pass(&checks) { "PASS" } else { "FAIL" };
+    w5_emit(
+        status,
+        &checks,
+        &[("fixtureId", &id), ("ownerAccount", &account)],
+    );
+    assert_eq!(status, "PASS", "W5 write-own or cleanup failed");
+}
+
+#[test]
+#[ignore = "W5 only; invoked explicitly by run-xacct.ps1"]
+fn w5_read_foreign() {
+    let id = w5_required_env("PC03_W5_ID");
+    let current_account = w5_required_env("PC03_W5_ACCOUNT");
+    let current_sid = w5_required_env("PC03_W5_ACCOUNT_SID");
+    let action = w5_required_env("PC03_W5_ACTION");
+    let checks = match action.as_str() {
+        "read-foreign" => w5_read_foreign_impl(
+            &id,
+            &current_account,
+            &current_sid,
+            &w5_required_env("PC03_W5_FOREIGN_ACCOUNT"),
+        )
+        .unwrap_or_else(|error| {
+            let mut checks = w5_cleanup_reader(&id);
+            checks.insert(
+                0,
+                w5_check("read-foreign", "all-checks-pass", "error", error),
+            );
+            w5_emit("FAIL", &checks, &[]);
+            panic!("W5 read-foreign failed; see structured checks");
+        }),
+        "cleanup" => w5_cleanup_reader(&id),
+        _ => panic!("invalid W5 read-foreign action"),
+    };
+    let status = if w5_pass(&checks) { "PASS" } else { "FAIL" };
+    w5_emit(
+        status,
+        &checks,
+        &[("fixtureId", &id), ("currentAccount", &current_account)],
+    );
+    assert_eq!(status, "PASS", "W5 read-foreign or cleanup failed");
+}

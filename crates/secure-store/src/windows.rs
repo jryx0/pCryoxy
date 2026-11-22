@@ -50,11 +50,19 @@ const CREDENTIAL_READ_DELAY: Duration = Duration::from_millis(25);
 const PRODUCT_TARGET_PREFIX: &str = "pCryoxy/v1/";
 #[cfg(test)]
 const TEST_TARGET_PREFIX: &str = "pCryoxy/pc03-test/";
+#[cfg(test)]
+const W5_TARGET_PREFIX: &str = "pCryoxy/pc03-xacct/";
 
 fn default_target_prefix() -> &'static str {
     #[cfg(test)]
     {
-        TEST_TARGET_PREFIX
+        static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PREFIX
+            .get_or_init(|| match std::env::var("PC03_W5_CREDENTIAL_PREFIX") {
+                Ok(prefix) if prefix == W5_TARGET_PREFIX => prefix,
+                _ => TEST_TARGET_PREFIX.to_owned(),
+            })
+            .as_str()
     }
     #[cfg(not(test))]
     {
@@ -816,6 +824,168 @@ impl Windows {
             Err(_) => Err(StoreError::Io),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn w5_credential_target(&self) -> String {
+        String::from_utf16_lossy(&self.target[..self.target.len() - 1])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn w5_credential_target_from_root(
+        path: impl AsRef<Path>,
+    ) -> Result<String, StoreError> {
+        let marker = std::fs::read(path.as_ref().join("key-id")).map_err(io_error)?;
+        let marker: [u8; 16] = marker.try_into().map_err(|_| StoreError::IntegrityFailed)?;
+        Ok(String::from_utf16_lossy(
+            &target_with_prefix(&marker, W5_TARGET_PREFIX)
+                [..W5_TARGET_PREFIX.encode_utf16().count() + 32 + 7],
+        ))
+    }
+}
+
+#[cfg(test)]
+#[repr(C)]
+struct W5DataBlob {
+    size: u32,
+    data: *mut u8,
+}
+
+#[cfg(test)]
+#[link(name = "crypt32")]
+unsafe extern "system" {
+    fn CryptProtectData(
+        input: *const W5DataBlob,
+        description: *const u16,
+        entropy: *const W5DataBlob,
+        reserved: *mut c_void,
+        prompt: *mut c_void,
+        flags: u32,
+        output: *mut W5DataBlob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        input: *const W5DataBlob,
+        description: *mut *mut u16,
+        entropy: *const W5DataBlob,
+        reserved: *mut c_void,
+        prompt: *mut c_void,
+        flags: u32,
+        output: *mut W5DataBlob,
+    ) -> i32;
+}
+
+#[cfg(test)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+}
+
+#[cfg(test)]
+fn w5_dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, u32> {
+    let input = W5DataBlob {
+        size: u32::try_from(input.len()).map_err(|_| ERROR_INVALID_PARAMETER)?,
+        data: input.as_ptr().cast_mut(),
+    };
+    let mut output = W5DataBlob {
+        size: 0,
+        data: null_mut(),
+    };
+    let result = unsafe {
+        if protect {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null_mut(),
+                null_mut(),
+                0x1,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null_mut(),
+                null_mut(),
+                0x1,
+                &mut output,
+            )
+        }
+    };
+    if result == 0 {
+        let error = unsafe { GetLastError() };
+        if !output.data.is_null() {
+            if !protect && output.size > 0 {
+                unsafe { std::ptr::write_bytes(output.data, 0, output.size as usize) };
+            }
+            unsafe { LocalFree(output.data.cast()) };
+        }
+        return Err(error);
+    }
+    if output.size > 0 && output.data.is_null() {
+        return Err(ERROR_INVALID_DATA);
+    }
+    let bytes = if output.size == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec()
+    };
+    if !protect && output.size > 0 {
+        unsafe { std::ptr::write_bytes(output.data, 0, output.size as usize) };
+    }
+    if !output.data.is_null() {
+        unsafe { LocalFree(output.data.cast()) };
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn w5_dpapi_protect(input: &[u8]) -> Result<Vec<u8>, u32> {
+    w5_dpapi(input, true)
+}
+
+#[cfg(test)]
+pub(crate) fn w5_dpapi_unprotect(input: &[u8]) -> Result<Vec<u8>, u32> {
+    w5_dpapi(input, false)
+}
+
+#[cfg(test)]
+pub(crate) fn w5_credential_read(target: &str) -> Result<(), u32> {
+    let target: Vec<_> = target.encode_utf16().chain([0]).collect();
+    let mut credential = null_mut();
+    unsafe {
+        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) == 0 {
+            return Err(GetLastError());
+        }
+        clear_credential_blob(&*credential);
+        CredFree(credential.cast());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn w5_credential_delete(target: &str) -> Result<(), u32> {
+    let Some(marker) = target
+        .strip_prefix(W5_TARGET_PREFIX)
+        .and_then(|value| value.strip_suffix("/master"))
+    else {
+        return Err(ERROR_INVALID_PARAMETER);
+    };
+    if marker.len() != 32
+        || !marker
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let target: Vec<_> = target.encode_utf16().chain([0]).collect();
+    let _guard = credential_manager_guard().map_err(|_| ERROR_INVALID_DATA)?;
+    unsafe {
+        if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) == 0 {
+            return Err(GetLastError());
+        }
+    }
+    Ok(())
 }
 fn target_with_prefix(marker: &[u8; 16], prefix: &str) -> Vec<u16> {
     let mut s = String::from(prefix);
