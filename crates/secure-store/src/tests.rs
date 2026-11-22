@@ -440,6 +440,35 @@ fn authenticated_tamper_and_version_substitution_are_rejected() {
 }
 
 #[test]
+fn token_rotation_publishes_new_token_without_overwriting_previous_version() {
+    let fixture = Fixture::new();
+    let mut initial = fixture.vault();
+    let old_token = initial.put(b"synthetic-old-control-token").unwrap();
+    let old_version = initial.commit_staged().unwrap();
+    let mut rotated = Vault::empty(Windows::open(&fixture.root).unwrap());
+    let new_token = rotated.put(b"synthetic-new-control-token").unwrap();
+    let new_version = rotated.commit_staged().unwrap();
+    drop(initial);
+    drop(rotated);
+    let current = Vault::reopen(Windows::open(&fixture.root).unwrap(), new_version).unwrap();
+    assert!(
+        current
+            .with_secret(new_token, |value| value == b"synthetic-new-control-token")
+            .unwrap()
+    );
+    assert_eq!(
+        current.with_secret(old_token, |_| ()).err(),
+        Some(StoreError::NotFound)
+    );
+    let previous = Vault::reopen(Windows::open(&fixture.root).unwrap(), old_version).unwrap();
+    assert!(
+        previous
+            .with_secret(old_token, |value| value == b"synthetic-old-control-token")
+            .unwrap()
+    );
+}
+
+#[test]
 fn independent_candidates_do_not_overwrite_old_versions() {
     let fixture = Fixture::new();
     let mut initial = fixture.vault();
@@ -496,6 +525,46 @@ fn ambiguous_paths_and_unprotected_directories_are_refused() {
         Some(StoreError::PermissionDenied)
     );
     std::fs::remove_dir(other).unwrap();
+
+    let ancestor = fixture.root.join("other-writable-ancestor");
+    std::fs::create_dir(&ancestor).unwrap();
+    let child = ancestor.join("protected-child");
+    let nested = {
+        let _guard = native_fixture_guard(false);
+        Windows::initialize(&child).unwrap()
+    };
+    assert!(Windows::open(&child).is_ok());
+    let quoted = ancestor.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $path = '{quoted}'; \
+         $sid = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0'); \
+         $acl = [System.IO.Directory]::GetAccessControl($path); \
+         $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(\
+         $sid, [System.Security.AccessControl.FileSystemRights]::Modify, \
+         [System.Security.AccessControl.InheritanceFlags]::None, \
+         [System.Security.AccessControl.PropagationFlags]::None, \
+         [System.Security.AccessControl.AccessControlType]::Allow); \
+         $acl.AddAccessRule($rule); [System.IO.Directory]::SetAccessControl($path, $acl); \
+         $rules = @([System.IO.Directory]::GetAccessControl($path).Access | Where-Object {{ \
+         $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-1-0' \
+         -and $_.AccessControlType -eq 'Allow' \
+         -and ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::WriteData) -ne 0 \
+         -and $_.InheritanceFlags -eq 'None' }}); \
+         if ($rules.Count -eq 0) {{ throw 'owned ancestor write ACE missing' }}"
+    );
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .unwrap();
+    let opened = Windows::open(&child).err();
+    {
+        let _guard = native_fixture_guard(true);
+        nested.remove_test_key().unwrap();
+    }
+    drop(nested);
+    assert!(status.success(), "owned ancestor ACL construction failed");
+    assert_eq!(opened, Some(StoreError::PermissionDenied));
 }
 
 #[test]
