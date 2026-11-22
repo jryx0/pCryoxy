@@ -6,6 +6,7 @@ use crate::{
     Backend, CredentialId, MAX_VAULT, StoreError, VaultVersion, decrypt, encrypt, io_error,
     keyed_id,
 };
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -16,6 +17,8 @@ use std::os::windows::{
 };
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Credentials::*, *},
@@ -28,6 +31,186 @@ pub struct Windows {
     guards: Vec<File>,
     sid: Vec<u32>,
     target: Vec<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrphanedMasterKey {
+    marker: [u8; 16],
+}
+
+impl OrphanedMasterKey {
+    pub fn identifier(&self) -> String {
+        marker_hex(&self.marker)
+    }
+}
+
+static CREDENTIAL_MANAGER_LOCK: Mutex<()> = Mutex::new(());
+const CREDENTIAL_READ_ATTEMPTS: usize = 5;
+const CREDENTIAL_READ_DELAY: Duration = Duration::from_millis(25);
+const PRODUCT_TARGET_PREFIX: &str = "pCryoxy/v1/";
+#[cfg(test)]
+const TEST_TARGET_PREFIX: &str = "pCryoxy/pc03-test/";
+
+fn default_target_prefix() -> &'static str {
+    #[cfg(test)]
+    {
+        TEST_TARGET_PREFIX
+    }
+    #[cfg(not(test))]
+    {
+        PRODUCT_TARGET_PREFIX
+    }
+}
+
+fn credential_manager_guard() -> Result<MutexGuard<'static, ()>, StoreError> {
+    CREDENTIAL_MANAGER_LOCK.lock().map_err(|_| StoreError::Io)
+}
+
+fn read_credential_once(target: &[u16]) -> Result<Zeroizing<[u8; 64]>, u32> {
+    unsafe {
+        let mut credential = null_mut();
+        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) == 0 {
+            return Err(GetLastError());
+        }
+        let credential_ref = &*credential;
+        let valid = credential_ref.Type == CRED_TYPE_GENERIC
+            && credential_ref.Persist == CRED_PERSIST_LOCAL_MACHINE
+            && credential_ref.CredentialBlobSize == 64
+            && !credential_ref.CredentialBlob.is_null();
+        if !valid {
+            CredFree(credential.cast());
+            return Err(ERROR_INVALID_DATA);
+        }
+        let mut result = Zeroizing::new([0u8; 64]);
+        let bytes = std::slice::from_raw_parts_mut(credential_ref.CredentialBlob, 64);
+        result.copy_from_slice(bytes);
+        bytes.zeroize();
+        CredFree(credential.cast());
+        Ok(result)
+    }
+}
+
+fn read_credential_locked(target: &[u16]) -> Result<Zeroizing<[u8; 64]>, u32> {
+    for attempt in 0..CREDENTIAL_READ_ATTEMPTS {
+        match read_credential_once(target) {
+            Err(error) if error == ERROR_NOT_FOUND && attempt + 1 < CREDENTIAL_READ_ATTEMPTS => {
+                std::thread::sleep(CREDENTIAL_READ_DELAY);
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+fn write_credential_locked(target: &[u16], bytes: &[u8]) -> Result<(), u32> {
+    if bytes.len() != 64 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    unsafe {
+        let credential = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_ptr().cast_mut(),
+            CredentialBlobSize: 64,
+            CredentialBlob: bytes.as_ptr().cast_mut(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..zeroed()
+        };
+        if CredWriteW(&credential, 0) == 0 {
+            return Err(GetLastError());
+        }
+    }
+    let stored = read_credential_locked(target)?;
+    if stored.as_ref() != bytes {
+        return Err(ERROR_INVALID_DATA);
+    }
+    Ok(())
+}
+
+fn delete_credential_locked(target: &[u16]) -> Result<(), u32> {
+    unsafe {
+        if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 {
+            Ok(())
+        } else {
+            Err(GetLastError())
+        }
+    }
+}
+
+pub(crate) unsafe fn clear_credential_blob(credential: &CREDENTIALW) {
+    if !credential.CredentialBlob.is_null() && credential.CredentialBlobSize > 0 {
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(
+                credential.CredentialBlob,
+                credential.CredentialBlobSize as usize,
+            );
+            bytes.zeroize();
+        }
+    }
+}
+
+fn credential_exists(target: &[u16]) -> Result<bool, StoreError> {
+    let _guard = credential_manager_guard()?;
+    unsafe {
+        let mut credential = null_mut();
+        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) != 0 {
+            clear_credential_blob(&*credential);
+            CredFree(credential.cast());
+            Ok(true)
+        } else if GetLastError() == ERROR_NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(StoreError::KeyUnavailable)
+        }
+    }
+}
+
+fn write_credential(target: &[u16], bytes: &[u8]) -> Result<(), StoreError> {
+    let _guard = credential_manager_guard()?;
+    write_credential_locked(target, bytes).map_err(|error| {
+        #[cfg(test)]
+        eprintln!("pc03-native write_error={error}");
+        StoreError::CommitUnknown
+    })
+}
+
+fn delete_credential(target: &[u16]) -> Result<(), StoreError> {
+    let _guard = credential_manager_guard()?;
+    match delete_credential_locked(target) {
+        Ok(()) | Err(ERROR_NOT_FOUND) => Ok(()),
+        Err(_) => Err(StoreError::CommitUnknown),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_credential(target: &[u16], bytes: &[u8]) -> Result<(), u32> {
+    let _guard = CREDENTIAL_MANAGER_LOCK
+        .lock()
+        .expect("credential lock poisoned");
+    write_credential_locked(target, bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn read_test_credential(target: &[u16]) -> Result<(), u32> {
+    let _guard = CREDENTIAL_MANAGER_LOCK
+        .lock()
+        .expect("credential lock poisoned");
+    read_credential_locked(target).map(|_| ())
+}
+
+#[cfg(test)]
+pub(crate) fn read_test_credential_once(target: &[u16]) -> Result<(), u32> {
+    let _guard = CREDENTIAL_MANAGER_LOCK
+        .lock()
+        .expect("credential lock poisoned");
+    read_credential_once(target).map(|_| ())
+}
+
+#[cfg(test)]
+pub(crate) fn delete_test_credential(target: &[u16]) -> Result<(), u32> {
+    let _guard = CREDENTIAL_MANAGER_LOCK
+        .lock()
+        .expect("credential lock poisoned");
+    delete_credential_locked(target)
 }
 
 fn wide(path: &Path) -> Result<Vec<u16>, StoreError> {
@@ -447,56 +630,58 @@ fn guard_path(path: &Path, sid: &[u32], initialize: bool) -> Result<Vec<File>, S
 
 impl Windows {
     pub fn initialize(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::initialize_with_target_prefix(path, default_target_prefix())
+    }
+
+    fn initialize_with_target_prefix(
+        path: impl AsRef<Path>,
+        target_prefix: &str,
+    ) -> Result<Self, StoreError> {
         let path = path.as_ref();
         let sid = identity()?;
         let guards = guard_path(path, &sid, true)?;
         let mut marker = [0u8; 16];
         getrandom::fill(&mut marker).map_err(|_| StoreError::KeyUnavailable)?;
-        let target = target(&marker);
+        let target = target_with_prefix(&marker, target_prefix);
         let backend = Self {
             root: path.to_owned(),
             guards,
             sid,
             target,
         };
-        // Directory creation owns initialization; no competing opener can provision a key.
-        unsafe {
-            let mut old = null_mut();
-            if CredReadW(backend.target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut old) != 0 {
-                CredFree(old.cast());
-                return Err(StoreError::AlreadyExists);
-            }
-            if GetLastError() != ERROR_NOT_FOUND {
-                return Err(StoreError::KeyUnavailable);
-            }
+        if credential_exists(&backend.target)? {
+            return Err(StoreError::AlreadyExists);
         }
-        // Publish the recovery identity before provisioning. Never roll back
-        // with CredDeleteW: concurrent deletion of a different target was
-        // observed to lose a newly written target on the acceptance host.
-        // A failed initialization stays unusable and is never reprovisioned.
         backend.write_new("key-id", &marker)?;
         let mut key = Zeroizing::new([0u8; 64]);
-        getrandom::fill(key.as_mut()).map_err(|_| StoreError::KeyUnavailable)?;
-        unsafe {
-            let credential = CREDENTIALW {
-                Type: CRED_TYPE_GENERIC,
-                TargetName: backend.target.as_ptr().cast_mut(),
-                CredentialBlobSize: 64,
-                CredentialBlob: key.as_mut_ptr(),
-                Persist: CRED_PERSIST_LOCAL_MACHINE,
-                ..zeroed()
-            };
-            if CredWriteW(&credential, 0) == 0 {
-                #[cfg(test)]
-                eprintln!("pc03-native write_error={}", GetLastError());
-                return Err(StoreError::CommitUnknown);
-            }
+        if getrandom::fill(key.as_mut()).is_err() {
+            return Err(backend.fail_initialization(false, StoreError::KeyUnavailable));
         }
-        let _ = backend.key().map_err(|_| StoreError::CommitUnknown)?;
+        if write_credential(&backend.target, key.as_ref()).is_err() {
+            return Err(backend.fail_initialization(true, StoreError::CommitUnknown));
+        }
+        if backend.key().is_err() {
+            return Err(backend.fail_initialization(true, StoreError::CommitUnknown));
+        }
         Ok(backend)
     }
 
+    #[cfg(test)]
+    pub(crate) fn initialize_test_with_prefix(
+        path: impl AsRef<Path>,
+        target_prefix: &str,
+    ) -> Result<Self, StoreError> {
+        Self::initialize_with_target_prefix(path, target_prefix)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_target_prefix(path, default_target_prefix())
+    }
+
+    fn open_with_target_prefix(
+        path: impl AsRef<Path>,
+        target_prefix: &str,
+    ) -> Result<Self, StoreError> {
         let sid = identity()?;
         let root = path.as_ref().to_owned();
         let guards = guard_path(&root, &sid, false)?;
@@ -508,9 +693,40 @@ impl Windows {
         };
         let marker = backend.read_file("key-id", 16)?;
         let marker: [u8; 16] = marker.try_into().map_err(|_| StoreError::IntegrityFailed)?;
-        backend.target = target(&marker);
+        backend.target = target_with_prefix(&marker, target_prefix);
         let _ = backend.key()?;
         Ok(backend)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_test_with_prefix(
+        path: impl AsRef<Path>,
+        target_prefix: &str,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_target_prefix(path, target_prefix)
+    }
+
+    /// Lists product master-key targets with no matching marker in the supplied active vault roots.
+    /// Every active root must be supplied; inaccessible or invalid roots fail the diagnosis.
+    pub fn diagnose_orphan_master_keys(
+        known_roots: &[PathBuf],
+    ) -> Result<Vec<OrphanedMasterKey>, StoreError> {
+        diagnose_orphan_master_keys_with_prefix(known_roots, PRODUCT_TARGET_PREFIX)
+    }
+
+    /// Deletes one currently diagnosed target only after explicit user confirmation.
+    /// The process-local lock does not coordinate other processes; keep same-user clients quiescent.
+    pub fn cleanup_orphan_master_key(
+        candidate: &OrphanedMasterKey,
+        known_roots: &[PathBuf],
+        confirmed_by_user: bool,
+    ) -> Result<(), StoreError> {
+        cleanup_orphan_master_key_with_prefix(
+            candidate,
+            known_roots,
+            confirmed_by_user,
+            PRODUCT_TARGET_PREFIX,
+        )
     }
     fn check(&self) -> Result<(), StoreError> {
         let sid = identity()?;
@@ -535,31 +751,8 @@ impl Windows {
     }
     fn key(&self) -> Result<Zeroizing<[u8; 64]>, StoreError> {
         self.check()?;
-        unsafe {
-            let mut p = null_mut();
-            if CredReadW(self.target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) == 0 {
-                #[cfg(test)]
-                eprintln!("pc03-native read_error={}", GetLastError());
-                return Err(StoreError::KeyUnavailable);
-            }
-            let credential = &*p;
-            let mut result = Zeroizing::new([0u8; 64]);
-            let valid = credential.Type == CRED_TYPE_GENERIC
-                && credential.Persist == CRED_PERSIST_LOCAL_MACHINE
-                && credential.CredentialBlobSize == 64
-                && !credential.CredentialBlob.is_null();
-            if valid {
-                let bytes = std::slice::from_raw_parts_mut(credential.CredentialBlob, 64);
-                result.copy_from_slice(bytes);
-                bytes.zeroize();
-            }
-            CredFree(p.cast());
-            if valid {
-                Ok(result)
-            } else {
-                Err(StoreError::KeyUnavailable)
-            }
-        }
+        let _guard = credential_manager_guard()?;
+        read_credential_locked(&self.target).map_err(|_| StoreError::KeyUnavailable)
     }
     fn read_file(&self, name: &str, limit: usize) -> Result<Vec<u8>, StoreError> {
         self.check()?;
@@ -576,28 +769,56 @@ impl Windows {
     }
     fn write_new(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.check()?;
-        let mut file = open_handle(&self.root.join(name), false, Some(&self.sid), true)?;
-        check_acl(&file, &self.sid)?;
-        file.write_all(bytes).map_err(io_error)?;
-        file.sync_all().map_err(io_error)
+        let path = self.root.join(name);
+        let mut file = open_handle(&path, false, Some(&self.sid), true)?;
+        let result = check_acl(&file, &self.sid)
+            .and_then(|_| file.write_all(bytes).map_err(io_error))
+            .and_then(|_| file.sync_all().map_err(io_error));
+        if let Err(error) = result {
+            drop(file);
+            if std::fs::remove_file(path).is_err() {
+                return Err(StoreError::CommitUnknown);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn rollback_initialization(&self, credential_may_exist: bool) -> Result<(), StoreError> {
+        let credential_cleanup = if credential_may_exist {
+            delete_credential(&self.target)
+        } else {
+            Ok(())
+        };
+        let marker_cleanup = match std::fs::remove_file(self.root.join("key-id")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(StoreError::CommitUnknown),
+        };
+        credential_cleanup.and(marker_cleanup)
+    }
+    fn fail_initialization(&self, credential_may_exist: bool, error: StoreError) -> StoreError {
+        if self.rollback_initialization(credential_may_exist).is_ok() {
+            error
+        } else {
+            StoreError::CommitUnknown
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn fail_test_initialization_after_provisioning(&self) -> StoreError {
+        self.fail_initialization(true, StoreError::CommitUnknown)
     }
     #[cfg(test)]
     pub(crate) fn remove_test_key(&self) -> Result<(), StoreError> {
-        unsafe {
-            let deleted = CredDeleteW(self.target.as_ptr(), CRED_TYPE_GENERIC, 0);
-            let error = GetLastError();
-            if deleted != 0 {
-                Ok(())
-            } else if error == ERROR_NOT_FOUND {
-                Err(StoreError::KeyUnavailable)
-            } else {
-                Err(StoreError::Io)
-            }
+        let _guard = credential_manager_guard()?;
+        match delete_credential_locked(&self.target) {
+            Ok(()) => Ok(()),
+            Err(ERROR_NOT_FOUND) => Err(StoreError::KeyUnavailable),
+            Err(_) => Err(StoreError::Io),
         }
     }
 }
-fn target(marker: &[u8; 16]) -> Vec<u16> {
-    let mut s = String::from("pCryoxy/v1/");
+fn target_with_prefix(marker: &[u8; 16], prefix: &str) -> Vec<u16> {
+    let mut s = String::from(prefix);
     for byte in marker {
         use std::fmt::Write;
         write!(s, "{byte:02x}").unwrap();
@@ -605,6 +826,138 @@ fn target(marker: &[u8; 16]) -> Vec<u16> {
     s.push_str("/master");
     s.encode_utf16().chain([0]).collect()
 }
+
+fn marker_hex(marker: &[u8; 16]) -> String {
+    let mut value = String::with_capacity(32);
+    for byte in marker {
+        use std::fmt::Write;
+        write!(value, "{byte:02x}").expect("writing to String");
+    }
+    value
+}
+
+fn parse_master_target(name: &str, prefix: &str) -> Option<[u8; 16]> {
+    let marker = name.strip_prefix(prefix)?.strip_suffix("/master")?;
+    if marker.len() != 32
+        || !marker
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&marker[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn known_master_markers(roots: &[PathBuf], sid: &[u32]) -> Result<HashSet<[u8; 16]>, StoreError> {
+    if roots.is_empty() {
+        return Err(StoreError::PermissionDenied);
+    }
+    let mut markers = HashSet::new();
+    for root in roots {
+        let guards = guard_path(root, sid, false)?;
+        let backend = Windows {
+            root: root.clone(),
+            guards,
+            sid: sid.to_vec(),
+            target: Vec::new(),
+        };
+        let bytes = backend.read_file("key-id", 16)?;
+        let marker = bytes.try_into().map_err(|_| StoreError::IntegrityFailed)?;
+        markers.insert(marker);
+    }
+    Ok(markers)
+}
+
+fn enumerate_master_markers(prefix: &str) -> Result<Vec<[u8; 16]>, StoreError> {
+    unsafe {
+        let mut count = 0u32;
+        let mut credentials = null_mut();
+        let filter: Vec<_> = format!("{prefix}*").encode_utf16().chain([0]).collect();
+        if CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut credentials) == 0 {
+            let error = GetLastError();
+            return if error == ERROR_NOT_FOUND {
+                Ok(Vec::new())
+            } else if error == ERROR_ACCESS_DENIED {
+                Err(StoreError::PermissionDenied)
+            } else {
+                Err(StoreError::Io)
+            };
+        }
+        let entries = std::slice::from_raw_parts(credentials, count as usize);
+        let mut markers = Vec::new();
+        for entry in entries {
+            if entry.is_null() {
+                continue;
+            }
+            let credential = &**entry;
+            if !credential.TargetName.is_null() {
+                let target = credential.TargetName;
+                let mut length = 0;
+                while *target.add(length) != 0 {
+                    length += 1;
+                }
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(target, length));
+                if let Some(marker) = parse_master_target(&name, prefix) {
+                    markers.push(marker);
+                }
+            }
+            clear_credential_blob(credential);
+        }
+        CredFree(credentials.cast());
+        markers.sort_unstable();
+        markers.dedup();
+        Ok(markers)
+    }
+}
+
+fn diagnose_orphan_master_keys_locked(
+    roots: &[PathBuf],
+    prefix: &str,
+    sid: &[u32],
+) -> Result<Vec<OrphanedMasterKey>, StoreError> {
+    let active = known_master_markers(roots, sid)?;
+    Ok(enumerate_master_markers(prefix)?
+        .into_iter()
+        .filter(|marker| !active.contains(marker))
+        .map(|marker| OrphanedMasterKey { marker })
+        .collect())
+}
+
+pub(crate) fn diagnose_orphan_master_keys_with_prefix(
+    roots: &[PathBuf],
+    prefix: &str,
+) -> Result<Vec<OrphanedMasterKey>, StoreError> {
+    let _guard = credential_manager_guard()?;
+    let sid = identity()?;
+    diagnose_orphan_master_keys_locked(roots, prefix, &sid)
+}
+
+pub(crate) fn cleanup_orphan_master_key_with_prefix(
+    candidate: &OrphanedMasterKey,
+    roots: &[PathBuf],
+    confirmed_by_user: bool,
+    prefix: &str,
+) -> Result<(), StoreError> {
+    if !confirmed_by_user {
+        return Err(StoreError::PermissionDenied);
+    }
+    let _guard = credential_manager_guard()?;
+    let sid = identity()?;
+    if !diagnose_orphan_master_keys_locked(roots, prefix, &sid)?.contains(candidate) {
+        return Err(StoreError::PermissionDenied);
+    }
+    let target = target_with_prefix(&candidate.marker, prefix);
+    match delete_credential_locked(&target) {
+        Ok(()) => Ok(()),
+        Err(ERROR_NOT_FOUND) => Err(StoreError::KeyUnavailable),
+        Err(_) => Err(StoreError::CommitUnknown),
+    }
+}
+
 impl Backend for Windows {
     fn seal(&self, value: &[u8], aad: &[u8]) -> Result<Vec<u8>, StoreError> {
         let key = self.key()?;

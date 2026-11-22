@@ -1,8 +1,12 @@
 package app.pcryoxy.secure
 
 import android.content.Context
+import android.system.Os
 import java.io.File
+import java.security.MessageDigest
 import java.security.KeyStore
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.UUID
 
 /**
@@ -13,7 +17,13 @@ import java.util.UUID
  * There is no host stub/emulator substitute for the Keystore device run.
  */
 object SecretStoreDeviceChecks {
-    class Proof internal constructor(val namespace: String, val version: ByteArray)
+    class ProbeResult internal constructor(val ciphertextSha256: String, val failureCode: Int)
+
+    class Proof internal constructor(
+        val namespace: String,
+        val version: ByteArray,
+        val ciphertextSha256: String
+    )
 
     fun prepare(context: Context): Proof {
         val namespace = "pc03test-" + UUID.randomUUID().toString().replace("-", "")
@@ -21,7 +31,7 @@ object SecretStoreDeviceChecks {
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         check(!root.exists() && !keys.containsAlias("pCryoxy.secure.v1.$namespace.aes") &&
             !keys.containsAlias("pCryoxy.secure.v1.$namespace.hmac"))
-        val proof = Proof(namespace, ByteArray(16) { it.toByte() })
+        val proof = Proof(namespace, ByteArray(16) { it.toByte() }, "")
         val value = ByteArray(4097) { 81 }
         var prepared = false
         try {
@@ -30,7 +40,36 @@ object SecretStoreDeviceChecks {
             val version = proof.version
             val sealed = store.seal(value, aad)
             store.persistVersion(version, sealed)
+            expect(6) { store.persistVersion(version, sealed) }
             equalAndWipe(store.unseal(store.readVersion(version), aad), value)
+            val raceVersion = ByteArray(16) { 42 }
+            val raceA = store.seal(byteArrayOf(11), aad)
+            val raceB = store.seal(byteArrayOf(12), aad)
+            val start = CountDownLatch(1)
+            val outcomes = Collections.synchronizedList(mutableListOf<Int>())
+            val writers = listOf(raceA, raceB).map { ciphertext ->
+                Thread {
+                    start.await()
+                    try {
+                        store.persistVersion(raceVersion, ciphertext)
+                        outcomes.add(0)
+                    } catch (failure: SecretStore.Failure) {
+                        outcomes.add(failure.code)
+                    }
+                }
+            }
+            writers.forEach { it.start() }
+            start.countDown()
+            writers.forEach { it.join() }
+            check(outcomes.size == 2 && outcomes.count { it == 0 } == 1 &&
+                outcomes.count { it == 6 } == 1)
+            val raced = store.readVersion(raceVersion)
+            check(raced.contentEquals(raceA) || raced.contentEquals(raceB))
+            val racedPlaintext = store.unseal(raced, aad)
+            try {
+                check(racedPlaintext.contentEquals(byteArrayOf(11)) ||
+                    racedPlaintext.contentEquals(byteArrayOf(12)))
+            } finally { racedPlaintext.fill(0) }
             val reopened = SecretStore(context, namespace, false)
             check(store.credentialId(value).contentEquals(reopened.credentialId(value)))
             expect(6) { SecretStore(context, namespace, true) }
@@ -44,17 +83,19 @@ object SecretStoreDeviceChecks {
             val corrupt = sealed.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
             expect(3) { reopened.unseal(corrupt, aad) }
             prepared = true
-            return proof
+            return Proof(namespace, version, sha256(sealed))
         } finally {
             value.fill(0)
             if (!prepared) cleanup(context, proof)
         }
     }
 
-    fun verify(context: Context, proof: Proof) {
+    fun verify(context: Context, proof: Proof): String {
         check(proof.namespace.matches(Regex("pc03test-[a-f0-9]{32}")))
         val store = SecretStore(context, proof.namespace, false)
         val old = store.readVersion(proof.version)
+        val hash = sha256(old)
+        check(proof.ciphertextSha256.isEmpty() || hash == proof.ciphertextSha256)
         val plaintext = store.unseal(old, byteArrayOf(1, 2, 3))
         try { check(plaintext.contentEquals(ByteArray(4097) { 81 })) }
         finally { plaintext.fill(0) }
@@ -64,6 +105,39 @@ object SecretStoreDeviceChecks {
         expect(2) { store.seal(byteArrayOf(81), byteArrayOf(1, 2, 3)) }
         expect(2) { store.persistVersion(ByteArray(16) { 42 }, old) }
         check(store.readVersion(proof.version).contentEquals(old))
+        return hash
+    }
+
+    fun exportCiphertext(context: Context, proof: Proof): ByteArray {
+        check(proof.namespace.matches(Regex("pc03test-[a-f0-9]{32}")))
+        val bytes = SecretStore(context, proof.namespace, false).readVersion(proof.version)
+        check(proof.ciphertextSha256.isEmpty() || sha256(bytes) == proof.ciphertextSha256)
+        return bytes
+    }
+
+    fun probeOldCiphertext(
+        context: Context,
+        namespace: String,
+        ciphertext: ByteArray,
+        expectedSha256: String
+    ): ProbeResult {
+        check(namespace.matches(Regex("pc03test-[a-f0-9]{32}")))
+        val hash = sha256(ciphertext)
+        check(hash == expectedSha256)
+        val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        check(!keys.containsAlias("pCryoxy.secure.v1.$namespace.aes"))
+        check(!keys.containsAlias("pCryoxy.secure.v1.$namespace.hmac"))
+        val root = File(context.noBackupFilesDir, namespace)
+        check(!root.exists() && root.mkdir())
+        val failureCode = try {
+            Os.chmod(root.path, 0x1c0)
+            expect(2) {
+                SecretStore(context, namespace, false).unseal(ciphertext, byteArrayOf(1, 2, 3))
+            }
+        } finally { check(root.delete()) }
+        check(!keys.containsAlias("pCryoxy.secure.v1.$namespace.aes"))
+        check(!keys.containsAlias("pCryoxy.secure.v1.$namespace.hmac"))
+        return ProbeResult(hash, failureCode)
     }
 
     fun cleanup(context: Context, proof: Proof) {
@@ -75,7 +149,8 @@ object SecretStoreDeviceChecks {
         val root = File(context.noBackupFilesDir, proof.namespace)
         if (!root.exists()) return
         for (file in root.listFiles() ?: emptyArray()) {
-            check(file.isFile && file.name.matches(Regex("[a-f0-9]{32}\\.vault(\\.pending)?")))
+            check(file.isFile && (file.name == SecretStore.PERSIST_LOCK_FILE ||
+                file.name.matches(Regex("[a-f0-9]{32}\\.vault(\\.pending)?"))))
             check(file.delete())
         }
         check(root.delete())
@@ -86,8 +161,15 @@ object SecretStoreDeviceChecks {
         finally { actual.fill(0) }
     }
 
-    private fun expect(code: Int, body: () -> Any?) {
+    private fun expect(code: Int, body: () -> Any?): Int {
         try { body(); error("expected safe failure") }
-        catch (failure: SecretStore.Failure) { check(failure.code == code) }
+        catch (failure: SecretStore.Failure) {
+            check(failure.code == code)
+            return failure.code
+        }
     }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
 }

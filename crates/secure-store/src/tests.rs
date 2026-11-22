@@ -3,18 +3,17 @@ use crate::windows::Windows;
 use std::path::PathBuf;
 use std::process::Command;
 
-// On this host the unguarded native-only create/delete probe failed at round 18:
-// cargo test -p secure-store --locked --offline --quiet
-//   native_create_delete_distinct_targets_keep_new_credentials -- --nocapture
-// CredWriteW succeeded, then CredReadW returned 1168 for a never-deleted target.
-// The original parallel suite also failed with KeyUnavailable/CommitUnknown.
-// Later, a serial native-only capacity probe failed on its eighth live target
-// with ERROR_NOT_ENOUGH_MEMORY (8); neither a solely-test root cause nor platform
-// concurrency certification is established. Recheck on an isolated test account.
-// Isolate destructive test administration, not product reads or concurrent
-// provisioning: shared creators / exclusive deleters, including child processes.
-// Production has no CredDeleteW path. This does not fix arbitrary external
-// credential-manager mutation or certify that platform behavior.
+const TEST_CREDENTIAL_PREFIX: &str = "pCryoxy/pc03-test/";
+
+// W4 reproduced transient and persistent 1168 results during concurrent
+// create/delete operations. Product calls serialize CredRead/Write/Delete in
+// process and retry read-back up to five times at 25 ms intervals. The fixture
+// lock excludes other test processes for the whole case; NativeFixture operations
+// do not take it, so their create/delete calls still contend on the product lock.
+// Cross-process mutation is not serialized by this mutex: root creation is
+// exclusive per vault, normal opens are read-only, and confirmed orphan cleanup
+// requires quiescent same-user clients. The cross-process fixture test exercises
+// independent roots, not an unsynchronized write/delete race.
 fn native_fixture_guard(deleting: bool) -> std::fs::File {
     let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
     std::fs::create_dir_all(&target).unwrap();
@@ -33,26 +32,92 @@ fn native_fixture_guard(deleting: bool) -> std::fs::File {
     file
 }
 
+fn cleanup_test_credential_prefix(prefix: &str) {
+    let _guard = native_fixture_guard(true);
+    cleanup_test_credential_prefix_locked(prefix);
+}
+
+fn cleanup_test_credential_prefix_locked(prefix: &str) {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NOT_FOUND, GetLastError},
+        Security::Credentials::*,
+    };
+    let mut count = 0u32;
+    let mut credentials = std::ptr::null_mut();
+    let targets = unsafe {
+        let filter: Vec<_> = format!("{prefix}*").encode_utf16().chain([0]).collect();
+        if CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut credentials) == 0 {
+            let error = GetLastError();
+            if error == ERROR_NOT_FOUND {
+                return;
+            }
+            panic!("pc03-w4 credential enumeration failed: {error}");
+        }
+        let entries = if count == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(credentials, count as usize)
+        };
+        let targets = entries
+            .iter()
+            .filter_map(|entry| {
+                if entry.is_null() {
+                    return None;
+                }
+                let target = (*(*entry)).TargetName;
+                if target.is_null() {
+                    crate::windows::clear_credential_blob(&*(*entry));
+                    return None;
+                }
+                let mut length = 0;
+                while *target.add(length) != 0 {
+                    length += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(target, length));
+                crate::windows::clear_credential_blob(&*(*entry));
+                text.starts_with(prefix)
+                    .then(|| text.encode_utf16().chain([0]).collect())
+            })
+            .collect::<Vec<Vec<u16>>>();
+        if !credentials.is_null() {
+            CredFree(credentials.cast());
+        }
+        targets
+    };
+    for target in targets {
+        let result = crate::windows::delete_test_credential(&target);
+        assert!(
+            result.is_ok() || result == Err(ERROR_NOT_FOUND),
+            "test credential cleanup failed: {result:?}"
+        );
+    }
+}
+
 struct Fixture {
     root: PathBuf,
+    prefix: String,
     backend: Option<Windows>,
 }
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_prefix(TEST_CREDENTIAL_PREFIX)
+    }
+    fn new_with_prefix(prefix: &str) -> Self {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).unwrap();
         let root = std::env::current_dir()
             .unwrap()
             .join(format!("pc03-test-{}", VaultVersion(id).name()));
         let _guard = native_fixture_guard(false);
-        let backend = Windows::initialize(&root).unwrap();
+        let backend = Windows::initialize_test_with_prefix(&root, prefix).unwrap();
         Self {
             root,
+            prefix: prefix.to_owned(),
             backend: Some(backend),
         }
     }
     fn vault(&self) -> Vault {
-        Vault::empty(Windows::open(&self.root).unwrap())
+        Vault::empty(Windows::open_test_with_prefix(&self.root, &self.prefix).unwrap())
     }
 }
 impl Drop for Fixture {
@@ -85,60 +150,36 @@ impl Drop for Fixture {
 
 #[test]
 fn native_create_delete_distinct_targets_keep_new_credentials() {
-    use windows_sys::Win32::{
-        Foundation::{ERROR_NOT_FOUND, GetLastError},
-        Security::Credentials::*,
-    };
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+    let _test_guard = native_fixture_guard(true);
+    cleanup_test_credential_prefix_locked("pCryoxy/pc03-w4-native/");
     struct NativeFixture(Vec<u16>, std::sync::atomic::AtomicBool);
     impl NativeFixture {
         fn new() -> Self {
             let mut random = [0u8; 16];
             getrandom::fill(&mut random).unwrap();
-            let text = format!("pCryoxy/pc03-test-native/{}", VaultVersion(random).name());
+            let text = format!("pCryoxy/pc03-w4-native/{}", VaultVersion(random).name());
             Self(
                 text.encode_utf16().chain([0]).collect(),
                 std::sync::atomic::AtomicBool::new(false),
             )
         }
         fn create(&self) -> Result<(), u32> {
-            let _guard = native_fixture_guard(false);
-            assert_eq!(self.read(), Err(ERROR_NOT_FOUND));
+            assert_eq!(self.read_once(), Err(ERROR_NOT_FOUND));
             self.1.store(true, std::sync::atomic::Ordering::Relaxed);
-            let mut key = zeroize::Zeroizing::new([81u8; 64]);
-            let credential = CREDENTIALW {
-                Type: CRED_TYPE_GENERIC,
-                TargetName: self.0.as_ptr().cast_mut(),
-                CredentialBlobSize: 64,
-                CredentialBlob: key.as_mut_ptr(),
-                Persist: CRED_PERSIST_LOCAL_MACHINE,
-                ..unsafe { std::mem::zeroed() }
-            };
-            if unsafe { CredWriteW(&credential, 0) } == 0 {
-                Err(unsafe { GetLastError() })
-            } else {
-                Ok(())
-            }
+            let key = zeroize::Zeroizing::new([81u8; 64]);
+            crate::windows::write_test_credential(&self.0, key.as_ref())
         }
         fn read(&self) -> Result<(), u32> {
-            let mut value = std::ptr::null_mut();
-            if unsafe { CredReadW(self.0.as_ptr(), CRED_TYPE_GENERIC, 0, &mut value) } == 0 {
-                Err(unsafe { GetLastError() })
-            } else {
-                unsafe { CredFree(value.cast()) };
-                Ok(())
-            }
+            crate::windows::read_test_credential(&self.0)
+        }
+        fn read_once(&self) -> Result<(), u32> {
+            crate::windows::read_test_credential_once(&self.0)
         }
         fn delete(&self) -> Result<(), u32> {
-            let _guard = native_fixture_guard(true);
-            if unsafe { CredDeleteW(self.0.as_ptr(), CRED_TYPE_GENERIC, 0) } != 0 {
-                Ok(())
-            } else {
-                let error = unsafe { GetLastError() };
-                if error == ERROR_NOT_FOUND {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
+            match crate::windows::delete_test_credential(&self.0) {
+                Err(ERROR_NOT_FOUND) => Ok(()),
+                result => result,
             }
         }
     }
@@ -152,10 +193,13 @@ fn native_create_delete_distinct_targets_keep_new_credentials() {
     let mut sequential = Vec::new();
     for i in 0..16 {
         let item = NativeFixture::new();
-        let result = item.create();
-        if let Err(code) = result {
+        if let Err(code) = item.create() {
             eprintln!("pc03-native sequential-create index={i} error={code}");
-            break;
+            if i == 0 && code == 8 {
+                eprintln!("ENV_BLOCKED: credential quota");
+                return;
+            }
+            panic!("pc03-native sequential create failed: index={i} error={code}");
         }
         sequential.push(item);
     }
@@ -176,28 +220,130 @@ fn native_create_delete_distinct_targets_keep_new_credentials() {
             assert_eq!(item.read(), Err(ERROR_NOT_FOUND));
         }
         let gate = std::sync::Barrier::new(8);
+        #[derive(Debug)]
+        enum Operation {
+            Delete(Result<(), u32>),
+            CreateRead {
+                write: Result<(), u32>,
+                immediate: Option<Result<(), u32>>,
+                delayed: Option<Result<(), u32>>,
+                verified: Option<Result<(), u32>>,
+            },
+        }
         let results: Vec<_> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for item in &old {
                 handles.push(scope.spawn(|| {
                     gate.wait();
-                    item.delete()
+                    Operation::Delete(item.delete())
                 }));
             }
             for item in &new {
                 handles.push(scope.spawn(|| {
                     gate.wait();
-                    item.create()?;
-                    item.read()
+                    let write = item.create();
+                    let immediate = write.as_ref().ok().map(|_| item.read_once());
+                    let delayed = if immediate == Some(Err(ERROR_NOT_FOUND)) {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        Some(item.read_once())
+                    } else {
+                        None
+                    };
+                    let verified = write.as_ref().ok().map(|_| item.read());
+                    Operation::CreateRead {
+                        write,
+                        immediate,
+                        delayed,
+                        verified,
+                    }
                 }));
             }
             handles.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        for (i, result) in results.into_iter().enumerate() {
-            assert_eq!(result, Ok(()), "native round={round} operation={i}");
+        let after_join: Vec<_> = new.iter().map(NativeFixture::read_once).collect();
+        let after_join_delayed = if after_join
+            .iter()
+            .any(|result| *result == Err(ERROR_NOT_FOUND))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            after_join
+                .iter()
+                .zip(&new)
+                .map(|(result, item)| {
+                    if *result == Err(ERROR_NOT_FOUND) {
+                        item.read()
+                    } else {
+                        *result
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            after_join.clone()
+        };
+        let after_join_verified: Vec<_> = new.iter().map(NativeFixture::read).collect();
+        let saw_not_found = after_join
+            .iter()
+            .any(|result| *result == Err(ERROR_NOT_FOUND))
+            || results.iter().any(|operation| {
+                matches!(
+                    operation,
+                    Operation::CreateRead {
+                        immediate: Some(Err(ERROR_NOT_FOUND)),
+                        ..
+                    }
+                )
+            });
+        if saw_not_found {
+            let recovered = after_join
+                .iter()
+                .zip(&after_join_delayed)
+                .any(|(before, after)| *before == Err(ERROR_NOT_FOUND) && after.is_ok())
+                || results.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        Operation::CreateRead {
+                            delayed: Some(Ok(())),
+                            ..
+                        }
+                    )
+                })
+                || after_join_verified.iter().all(Result::is_ok);
+            eprintln!(
+                "pc03-w4 diagnosis round={round} classification={} operations={results:?} after_join={after_join:?} after_join_delayed={after_join_delayed:?} after_join_verified={after_join_verified:?}",
+                if recovered {
+                    "temporary-read-absence"
+                } else {
+                    "write-not-retained"
+                }
+            );
         }
-        for (i, item) in new.iter().enumerate() {
-            assert_eq!(item.read(), Ok(()), "native round={round} retained={i}");
+        for (i, operation) in results.iter().enumerate() {
+            match operation {
+                Operation::Delete(result) => {
+                    assert_eq!(*result, Ok(()), "native round={round} operation={i}");
+                }
+                Operation::CreateRead {
+                    write,
+                    immediate,
+                    verified,
+                    ..
+                } => {
+                    assert_eq!(*write, Ok(()), "native round={round} operation={i} write");
+                    assert_eq!(
+                        *immediate,
+                        Some(Ok(())),
+                        "native round={round} operation={i} immediate read"
+                    );
+                    assert_eq!(
+                        *verified,
+                        Some(Ok(())),
+                        "native round={round} operation={i} verified read"
+                    );
+                }
+            }
+        }
+        for (i, result) in after_join_verified.iter().enumerate() {
+            assert_eq!(*result, Ok(()), "native round={round} retained={i}");
         }
     }
 }
@@ -678,5 +824,71 @@ fn real_immutable_destination_collision_is_unknown_without_overwrite() {
             .root
             .join(format!("{}.pending", version.name()))
             .exists()
+    );
+}
+
+#[test]
+fn failed_initialization_rolls_back_written_master_and_marker() {
+    let mut fixture = Fixture::new();
+    let backend = fixture.backend.take().unwrap();
+    assert!(fixture.root.join("key-id").exists());
+    assert_eq!(
+        backend.fail_test_initialization_after_provisioning(),
+        StoreError::CommitUnknown
+    );
+    assert!(!fixture.root.join("key-id").exists());
+    assert_eq!(
+        backend.remove_test_key().err(),
+        Some(StoreError::KeyUnavailable)
+    );
+    assert_eq!(
+        Windows::open(&fixture.root).err(),
+        Some(StoreError::NotFound)
+    );
+}
+
+#[test]
+fn orphan_master_key_cleanup_requires_confirmation_and_exact_diagnosis() {
+    const PREFIX: &str = "pCryoxy/pc03-test-orphan/";
+    cleanup_test_credential_prefix(PREFIX);
+    let active = Fixture::new_with_prefix(PREFIX);
+    let mut orphan = Fixture::new_with_prefix(PREFIX);
+    let both_roots = [active.root.clone(), orphan.root.clone()];
+    assert!(crate::windows::diagnose_orphan_master_keys_with_prefix(&[], PREFIX).is_err());
+    assert!(
+        crate::windows::diagnose_orphan_master_keys_with_prefix(&both_roots, PREFIX)
+            .unwrap()
+            .is_empty()
+    );
+    let active_roots = [active.root.clone()];
+    let mut diagnosed =
+        crate::windows::diagnose_orphan_master_keys_with_prefix(&active_roots, PREFIX).unwrap();
+    assert_eq!(diagnosed.len(), 1);
+    let candidate = diagnosed.pop().unwrap();
+    assert_eq!(
+        crate::windows::cleanup_orphan_master_key_with_prefix(
+            &candidate,
+            &active_roots,
+            false,
+            PREFIX
+        ),
+        Err(StoreError::PermissionDenied)
+    );
+    assert!(Windows::open_test_with_prefix(&orphan.root, PREFIX).is_ok());
+    crate::windows::cleanup_orphan_master_key_with_prefix(&candidate, &active_roots, true, PREFIX)
+        .unwrap();
+    assert_eq!(
+        Windows::open_test_with_prefix(&orphan.root, PREFIX).err(),
+        Some(StoreError::KeyUnavailable)
+    );
+    let orphan_backend = orphan.backend.take().unwrap();
+    assert_eq!(
+        orphan_backend.remove_test_key().err(),
+        Some(StoreError::KeyUnavailable)
+    );
+    assert!(
+        crate::windows::diagnose_orphan_master_keys_with_prefix(&active_roots, PREFIX)
+            .unwrap()
+            .is_empty()
     );
 }

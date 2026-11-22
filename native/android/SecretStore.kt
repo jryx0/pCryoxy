@@ -6,8 +6,10 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.system.Os
 import android.system.OsConstants
+import android.system.ErrnoException
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -15,6 +17,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Trusted :proxy backend only. This class is not a Binder/Tauri secret getter.
@@ -39,14 +43,14 @@ class SecretStore(context: Context, namespace: String, create: Boolean) {
         aesAlias = "pCryoxy.secure.v1.$namespace.aes"
         hmacAlias = "pCryoxy.secure.v1.$namespace.hmac"
         guarded {
-            checkDirectory(parent)
+            checkParentDirectory(parent)
             if (create) {
                 if (root.exists() || store.containsAlias(aesAlias) || store.containsAlias(hmacAlias)) {
                     throw Failure(6)
                 }
                 if (!root.mkdir()) throw Failure(1)
                 Os.chmod(root.path, 0x1c0) // 0700
-                checkDirectory(root)
+                checkNamespaceDirectory(root)
                 KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
                     init(KeyGenParameterSpec.Builder(aesAlias,
                         KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -59,7 +63,7 @@ class SecretStore(context: Context, namespace: String, create: Boolean) {
                         .setKeySize(256).setUserAuthenticationRequired(false).build())
                 }.generateKey()
             }
-            checkDirectory(root)
+            checkNamespaceDirectory(root)
             key(aesAlias)
             key(hmacAlias)
         }
@@ -87,15 +91,22 @@ class SecretStore(context: Context, namespace: String, create: Boolean) {
     private fun key(alias: String): SecretKey =
         (store.getKey(alias, null) as? SecretKey) ?: throw Failure(2)
 
-    private fun checkDirectory(file: File) {
+    private fun checkParentDirectory(file: File) {
+        val stat = Os.lstat(file.path)
+        // API 29 exposes noBackupFilesDir as 0771; group write is framework-owned.
+        if (!OsConstants.S_ISDIR(stat.st_mode) || stat.st_uid != Process.myUid() ||
+            stat.st_mode and 0x2 != 0) throw Failure(1)
+    }
+
+    private fun checkNamespaceDirectory(file: File) {
         val stat = Os.lstat(file.path)
         if (!OsConstants.S_ISDIR(stat.st_mode) || stat.st_uid != Process.myUid() ||
             stat.st_mode and 0x3f != 0) throw Failure(1)
     }
 
     private fun checkStorage() {
-        checkDirectory(parent)
-        checkDirectory(root)
+        checkParentDirectory(parent)
+        checkNamespaceDirectory(root)
     }
 
     fun seal(value: ByteArray, aad: ByteArray): ByteArray = guarded {
@@ -159,29 +170,55 @@ class SecretStore(context: Context, namespace: String, create: Boolean) {
         checkStorage()
         key(aesAlias)
         key(hmacAlias)
-        val final = File(root, name(version))
-        val pending = File(root, final.name + ".pending")
-        val fd = Os.open(pending.path, OsConstants.O_WRONLY or OsConstants.O_CREAT or
-            OsConstants.O_EXCL or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0x180)
-        try {
-            checkFile(fd)
-            var offset = 0
-            while (offset < value.size) {
-                val n = Os.write(fd, value, offset, value.size - offset)
-                if (n <= 0) throw Failure(5)
-                offset += n
+        withPersistenceLock {
+            checkStorage()
+            val final = File(root, name(version))
+            val pending = File(root, final.name + ".pending")
+            val fd = Os.open(pending.path, OsConstants.O_WRONLY or OsConstants.O_CREAT or
+                OsConstants.O_EXCL or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0x180)
+            try {
+                checkFile(fd)
+                var offset = 0
+                while (offset < value.size) {
+                    val n = Os.write(fd, value, offset, value.size - offset)
+                    if (n <= 0) throw Failure(5)
+                    offset += n
+                }
+                Os.fsync(fd)
+            } finally { Os.close(fd) }
+            try {
+                ensureFinalAbsent(final)
+            } catch (failure: Failure) {
+                if (failure.code != 6) throw failure
+                Os.remove(pending.path)
+                throw failure
             }
-            Os.fsync(fd)
-        } finally { Os.close(fd) }
+            Os.rename(pending.path, final.path)
+            syncDirectory()
+        }
+    }
+
+    private fun withPersistenceLock(body: () -> Unit) {
+        PROCESS_PERSIST_LOCK.withLock {
+            val fd = Os.open(File(root, PERSIST_LOCK_FILE).path,
+                OsConstants.O_RDWR or OsConstants.O_CREAT or
+                    OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0x180)
+            FileOutputStream(fd).use { output ->
+                checkFile(fd)
+                val lock = output.channel.lock()
+                try { body() }
+                finally { lock.release() }
+            }
+        }
+    }
+
+    private fun ensureFinalAbsent(final: File) {
         try {
-            // No replace: a caller cannot overwrite an immutable version.
-            // A crash between link/unlink leaves a deliberately unusable
-            // two-link candidate, not a committed IR/vault pair.
-            Os.link(pending.path, final.path)
-            syncDirectory()
-            Os.remove(pending.path)
-            syncDirectory()
-        } catch (_: Exception) { throw Failure(5) }
+            Os.lstat(final.path)
+            throw Failure(6)
+        } catch (error: ErrnoException) {
+            if (error.errno != OsConstants.ENOENT) throw error
+        }
     }
 
     private fun syncDirectory() {
@@ -194,5 +231,10 @@ class SecretStore(context: Context, namespace: String, create: Boolean) {
                 stat.st_mode and 0x3f != 0) throw Failure(1)
             Os.fsync(fd)
         } finally { Os.close(fd) }
+    }
+
+    companion object {
+        internal const val PERSIST_LOCK_FILE = ".persist.lock"
+        private val PROCESS_PERSIST_LOCK = ReentrantLock()
     }
 }
