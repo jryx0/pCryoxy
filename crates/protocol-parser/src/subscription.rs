@@ -27,6 +27,12 @@ impl Default for SubscriptionFetchLimits {
     }
 }
 
+/// Fetches subscription bytes using host-owned networking.
+///
+/// The host is responsible for enforcing `limits.timeout`; the parser only
+/// passes the timeout through. The host must truncate the response while
+/// streaming at `limits.max_bytes`. Error types must not carry URLs into the
+/// UI or logs.
 pub trait SubscriptionFetcher {
     type Error;
 

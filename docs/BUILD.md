@@ -61,6 +61,8 @@ Android 构建优先使用 Tauri CLI。若 Windows 未启用 Developer Mode，�
 
 PC-06 的订阅网络下载由宿主负责；parser 只接收已下载并有大小上限的字节。因此 `protocol-parser` 不加入 `reqwest` TLS feature，也不选入 `rustls` provider、`aws-lc-sys`、`ring`、`quinn` 或 HTTP/3。若后续宿主重新引入 `aws-lc-sys`，必须另行依赖申请并为 Android 提供 NDK clang/CMake 环境、为 Linux 提供可编译 C 的编译器；Zig 方案必须把 Rust/cc-rs 的 `--target=x86_64-unknown-linux-gnu` 显式映射为 Zig 三元组 `x86_64-linux-gnu.<glibc>`，不能直接把 Rust target 传给 Zig。
 
+P0 对常见 `wireguard://` 分享链接（含 `publickey`、`address`、`mtu`）显式拒绝；完整 WireGuard 分享链接支持留待 P1。
+
 以下命令必须在锁文件不变时离线通过：
 
 ```powershell
