@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"io/fs"
+	stdnet "net"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -11,11 +12,66 @@ import (
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
+	proxydns "github.com/xtls/xray-core/proxy/dns"
+	"github.com/xtls/xray-core/proxy/freedom"
+	httpproxy "github.com/xtls/xray-core/proxy/http"
+	"github.com/xtls/xray-core/proxy/socks"
+	tunproxy "github.com/xtls/xray-core/proxy/tun"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
+	mkcpaes "github.com/xtls/xray-core/transport/internet/finalmask/mkcp/aes128gcm"
+	mkcpheader "github.com/xtls/xray-core/transport/internet/finalmask/mkcp/header"
+	mkcporiginal "github.com/xtls/xray-core/transport/internet/finalmask/mkcp/original"
+	"github.com/xtls/xray-core/transport/internet/finalmask/noise"
+	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
+	"github.com/xtls/xray-core/transport/internet/finalmask/sudoku"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xmc"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	_ "github.com/xtls/xray-core/transport/internet/udp"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
+
+const (
+	profileInboundSocks = "xray.proxy.socks.ServerConfig"
+	profileInboundHTTP  = "xray.proxy.http.ServerConfig"
+	profileInboundTUN   = "xray.proxy.tun.Config"
+	profileOutboundFree = "xray.proxy.freedom.Config"
+	profileOutboundDNS  = "xray.proxy.dns.Config"
+
+	finalMaskTCPFragment = "xray.transport.internet.finalmask.fragment.Config"
+	finalMaskTCPSudoku   = "xray.transport.internet.finalmask.sudoku.Config"
+	finalMaskTCPXMC      = "xray.transport.internet.finalmask.xmc.Config"
+
+	finalMaskUDPMKCPAES128GCM = "xray.transport.internet.finalmask.mkcp.aes128gcm.Config"
+	finalMaskUDPMKCPHeader    = "xray.transport.internet.finalmask.mkcp.header.Config"
+	finalMaskUDPMKCPOriginal  = "xray.transport.internet.finalmask.mkcp.original.Config"
+	finalMaskUDPNoise         = "xray.transport.internet.finalmask.noise.Config"
+	finalMaskUDPSalamander    = "xray.transport.internet.finalmask.salamander.Config"
+	finalMaskUDPSalamanderG   = "xray.transport.internet.finalmask.salamander.GeckoConfig"
+	finalMaskUDPSudoku        = "xray.transport.internet.finalmask.sudoku.Config"
+)
+
+var profileTCPFinalMasks = map[string]func() proto.Message{
+	finalMaskTCPFragment: func() proto.Message { return new(fragment.Config) },
+	finalMaskTCPSudoku:   func() proto.Message { return new(sudoku.Config) },
+	finalMaskTCPXMC:      func() proto.Message { return new(xmc.Config) },
+}
+
+var profileUDPFinalMasks = map[string]func() proto.Message{
+	finalMaskUDPMKCPAES128GCM: func() proto.Message { return new(mkcpaes.Config) },
+	finalMaskUDPMKCPHeader:    func() proto.Message { return new(mkcpheader.Config) },
+	finalMaskUDPMKCPOriginal:  func() proto.Message { return new(mkcporiginal.Config) },
+	finalMaskUDPNoise:         func() proto.Message { return new(noise.Config) },
+	finalMaskUDPSalamander:    func() proto.Message { return new(salamander.Config) },
+	finalMaskUDPSalamanderG:   func() proto.Message { return new(salamander.GeckoConfig) },
+	finalMaskUDPSudoku:        func() proto.Message { return new(sudoku.Config) },
+}
 
 // ValidateRestrictedProfile checks the bridge's supported profile without
 // reading assets, creating a core, or retaining any resources. Callers must
@@ -24,8 +80,8 @@ func ValidateRestrictedProfile(config *core.Config, initial GeoRoot) error {
 	if config == nil {
 		return status.Error(codes.InvalidArgument, "core config required")
 	}
-	if len(config.Inbound) != 0 || len(config.Outbound) != 0 || len(config.Extension) != 0 || len(config.ProtoReflect().GetUnknown()) != 0 {
-		return status.Error(codes.FailedPrecondition, "isolated Geo profile cannot attest configured inbounds, outbounds or extensions")
+	if len(config.Extension) != 0 || len(config.ProtoReflect().GetUnknown()) != 0 {
+		return status.Error(codes.FailedPrecondition, "isolated Geo profile cannot attest configured extensions")
 	}
 	types := make(map[string]bool, 4)
 	for _, raw := range config.App {
@@ -66,6 +122,12 @@ func ValidateRestrictedProfile(config *core.Config, initial GeoRoot) error {
 		return status.Error(codes.FailedPrecondition, "isolated Geo profile requires router, DNS, dispatcher and outbound manager")
 	}
 	if err := validateGeoMetadata(initial); err != nil {
+		return err
+	}
+	if err := validateProfileInbounds(config.Inbound); err != nil {
+		return err
+	}
+	if err := validateProfileOutbounds(config.Outbound); err != nil {
 		return err
 	}
 	return nil
@@ -136,6 +198,238 @@ func validateIsolatedDNS(cfg *appdns.Config) error {
 		if !strings.EqualFold(ep.GetAddress().GetDomain(), "localhost") || ep.GetPort() != 0 || ep.GetNetwork() != 0 {
 			return status.Error(codes.FailedPrecondition, "profile supports only the built-in localhost DNS backend")
 		}
+	}
+	return nil
+}
+
+func validateProfileInbounds(configs []*core.InboundHandlerConfig) error {
+	tags := make(map[string]bool, len(configs))
+	for _, cfg := range configs {
+		if cfg == nil || cfg.GetTag() == "" || tags[cfg.GetTag()] {
+			return status.Error(codes.InvalidArgument, "inbound requires a unique non-empty tag")
+		}
+		tags[cfg.GetTag()] = true
+		if len(cfg.ProtoReflect().GetUnknown()) != 0 || cfg.GetReceiverSettings() == nil || cfg.GetProxySettings() == nil {
+			return status.Error(codes.InvalidArgument, "valid inbound receiver and proxy settings required")
+		}
+		if len(cfg.GetProxySettings().ProtoReflect().GetUnknown()) != 0 {
+			return status.Error(codes.FailedPrecondition, "unknown inbound proxy settings")
+		}
+		proxyType := cfg.GetProxySettings().GetType()
+		switch proxyType {
+		case profileInboundSocks, profileInboundHTTP, profileInboundTUN:
+		default:
+			return status.Error(codes.FailedPrecondition, "unsupported inbound proxy type")
+		}
+		proxySettings, err := cfg.GetProxySettings().GetInstance()
+		if err != nil {
+			return status.Error(codes.InvalidArgument, "invalid inbound proxy settings")
+		}
+		if !knownGeoFields(proxySettings.ProtoReflect()) {
+			return status.Error(codes.FailedPrecondition, "unknown inbound proxy field")
+		}
+		switch proxyType {
+		case profileInboundSocks:
+			if _, ok := proxySettings.(*socks.ServerConfig); !ok {
+				return status.Error(codes.InvalidArgument, "invalid SOCKS inbound settings")
+			}
+		case profileInboundHTTP:
+			if _, ok := proxySettings.(*httpproxy.ServerConfig); !ok {
+				return status.Error(codes.InvalidArgument, "invalid HTTP inbound settings")
+			}
+		case profileInboundTUN:
+			if _, ok := proxySettings.(*tunproxy.Config); !ok {
+				return status.Error(codes.InvalidArgument, "invalid TUN inbound settings")
+			}
+		}
+
+		receiverSettings, err := cfg.GetReceiverSettings().GetInstance()
+		if err != nil {
+			return status.Error(codes.InvalidArgument, "invalid inbound receiver settings")
+		}
+		receiver, ok := receiverSettings.(*proxyman.ReceiverConfig)
+		if !ok || !knownGeoFields(receiver.ProtoReflect()) {
+			return status.Error(codes.InvalidArgument, "invalid inbound receiver settings")
+		}
+		sniffing := receiver.GetSniffingSettings()
+		if sniffing != nil {
+			for _, protocol := range sniffing.GetDestinationOverride() {
+				if protocol != "http" && protocol != "tls" {
+					return status.Error(codes.FailedPrecondition, "profile supports only HTTP and TLS sniffing")
+				}
+			}
+			if len(sniffing.GetDomainsExcluded()) != 0 || len(sniffing.GetIpsExcluded()) != 0 {
+				return status.Error(codes.FailedPrecondition, "sniffing exclusions are not supported in this profile")
+			}
+			if sniffing.GetEnabled() {
+				if !sniffing.GetRouteOnly() {
+					return status.Error(codes.FailedPrecondition, "enabled sniffing must be route-only")
+				}
+				if len(sniffing.GetDestinationOverride()) == 0 {
+					return status.Error(codes.FailedPrecondition, "enabled sniffing requires HTTP or TLS destination override")
+				}
+				if _, err := proxyman.BuildSniffingRequest(sniffing); err != nil {
+					return status.Error(codes.InvalidArgument, "invalid sniffing settings")
+				}
+			}
+		}
+		if proxyType == profileInboundTUN && (sniffing == nil || !sniffing.GetEnabled()) {
+			return status.Error(codes.FailedPrecondition, "TUN inbound requires sniffing to route by domain")
+		}
+		if stream := receiver.GetStreamSettings(); stream != nil &&
+			(len(stream.GetTcpmasks()) != 0 || len(stream.GetUdpmasks()) != 0) {
+			return status.Error(codes.FailedPrecondition, "FinalMask is supported only on outbound stream settings")
+		}
+
+		switch proxyType {
+		case profileInboundSocks, profileInboundHTTP:
+			if !isLoopbackListenAddress(receiver.GetListen()) {
+				return status.Error(codes.FailedPrecondition, "SOCKS and HTTP inbounds must listen on 127.0.0.1 or ::1")
+			}
+		case profileInboundTUN:
+			if receiver.GetListen() != nil || receiver.GetPortList() != nil && len(receiver.GetPortList().GetRange()) != 0 {
+				return status.Error(codes.FailedPrecondition, "TUN inbound cannot configure a listener address or port")
+			}
+		}
+	}
+	return nil
+}
+
+func isLoopbackListenAddress(address interface {
+	GetIp() []byte
+	GetDomain() string
+}) bool {
+	if address == nil || address.GetDomain() != "" {
+		return false
+	}
+	ip := stdnet.IP(address.GetIp())
+	return ip.Equal(stdnet.IPv4(127, 0, 0, 1)) || ip.Equal(stdnet.ParseIP("::1"))
+}
+
+func validateProfileOutbounds(configs []*core.OutboundHandlerConfig) error {
+	tags := make(map[string]bool, len(configs))
+	for _, cfg := range configs {
+		if cfg == nil || cfg.GetTag() == "" || tags[cfg.GetTag()] {
+			return status.Error(codes.InvalidArgument, "outbound requires a unique non-empty tag")
+		}
+		tags[cfg.GetTag()] = true
+		if len(cfg.ProtoReflect().GetUnknown()) != 0 || cfg.GetProxySettings() == nil {
+			return status.Error(codes.InvalidArgument, "valid outbound proxy settings required")
+		}
+		if cfg.GetExpire() != 0 || len(cfg.GetProxySettings().ProtoReflect().GetUnknown()) != 0 {
+			return status.Error(codes.FailedPrecondition, "unsupported outbound handler settings")
+		}
+		proxyType := cfg.GetProxySettings().GetType()
+		switch proxyType {
+		case profileOutboundFree, profileOutboundDNS:
+		default:
+			return status.Error(codes.FailedPrecondition, "unsupported outbound proxy type")
+		}
+		proxySettings, err := cfg.GetProxySettings().GetInstance()
+		if err != nil {
+			return status.Error(codes.InvalidArgument, "invalid outbound proxy settings")
+		}
+		if !knownGeoFields(proxySettings.ProtoReflect()) {
+			return status.Error(codes.FailedPrecondition, "unknown outbound proxy field")
+		}
+		switch settings := proxySettings.(type) {
+		case *freedom.Config:
+			if proxyType != profileOutboundFree || settings.DomainStrategy != internet.DomainStrategy_AS_IS ||
+				settings.DestinationOverride != nil || settings.Fragment != nil || settings.ProxyProtocol != 0 ||
+				len(settings.Noises) != 0 || len(settings.FinalRules) != 0 {
+				return status.Error(codes.FailedPrecondition, "freedom outbound supports direct routing only")
+			}
+		case *proxydns.Config:
+			if proxyType != profileOutboundDNS {
+				return status.Error(codes.InvalidArgument, "outbound proxy type mismatch")
+			}
+			if err := validateProxyDNS(settings); err != nil {
+				return err
+			}
+		default:
+			return status.Error(codes.InvalidArgument, "invalid outbound proxy settings")
+		}
+		if err := validateSenderSettings(cfg.GetSenderSettings()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateProxyDNS(config *proxydns.Config) error {
+	if endpoint := config.GetRewriteServer(); endpoint != nil {
+		address := endpoint.GetAddress()
+		if address == nil || !strings.EqualFold(address.GetDomain(), "localhost") ||
+			endpoint.GetPort() != 0 || endpoint.GetNetwork() != 0 {
+			return status.Error(codes.FailedPrecondition, "remote DNS backends are unsupported in P0")
+		}
+	}
+	for _, rule := range config.GetRule() {
+		if rule == nil || rule.GetAction() == proxydns.RuleAction_Direct ||
+			rule.GetAction() < proxydns.RuleAction_Direct || rule.GetAction() > proxydns.RuleAction_Hijack {
+			return status.Error(codes.FailedPrecondition, "proxy/dns direct forwarding is unsupported in P0")
+		}
+	}
+	return nil
+}
+
+func validateSenderSettings(raw *serial.TypedMessage) error {
+	if raw == nil {
+		return nil
+	}
+	if raw.GetType() != "xray.app.proxyman.SenderConfig" || len(raw.ProtoReflect().GetUnknown()) != 0 {
+		return status.Error(codes.FailedPrecondition, "unsupported outbound sender settings")
+	}
+	instance, err := raw.GetInstance()
+	if err != nil {
+		return status.Error(codes.InvalidArgument, "invalid outbound sender settings")
+	}
+	sender, ok := instance.(*proxyman.SenderConfig)
+	if !ok || !knownGeoFields(sender.ProtoReflect()) {
+		return status.Error(codes.FailedPrecondition, "unknown outbound sender field")
+	}
+	stream := sender.GetStreamSettings()
+	if stream == nil {
+		return nil
+	}
+	for _, mask := range stream.GetTcpmasks() {
+		if err := validateFinalMask(mask, true); err != nil {
+			return err
+		}
+	}
+	for _, mask := range stream.GetUdpmasks() {
+		if err := validateFinalMask(mask, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateFinalMask(raw *serial.TypedMessage, tcp bool) error {
+	if raw == nil || len(raw.ProtoReflect().GetUnknown()) != 0 {
+		return status.Error(codes.InvalidArgument, "valid FinalMask typed message required")
+	}
+	allowed := profileUDPFinalMasks
+	if tcp {
+		allowed = profileTCPFinalMasks
+	}
+	newConfig, ok := allowed[raw.GetType()]
+	if !ok {
+		return status.Error(codes.FailedPrecondition, "unsupported FinalMask type")
+	}
+	config := newConfig()
+	if err := proto.Unmarshal(raw.GetValue(), config); err != nil {
+		return status.Error(codes.InvalidArgument, "invalid FinalMask payload")
+	}
+	if !knownGeoFields(config.ProtoReflect()) {
+		return status.Error(codes.FailedPrecondition, "unknown FinalMask field")
+	}
+	if tcp {
+		if _, ok := config.(finalmask.TCPMask); !ok {
+			return status.Error(codes.FailedPrecondition, "FinalMask type does not implement TCP masking")
+		}
+	} else if _, ok := config.(finalmask.UDPMask); !ok {
+		return status.Error(codes.FailedPrecondition, "FinalMask type does not implement UDP masking")
 	}
 	return nil
 }
