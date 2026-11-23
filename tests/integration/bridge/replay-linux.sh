@@ -48,7 +48,7 @@ for f in entry_normalization hot_config route_view lua_geo_view dns_geo_candidat
 	cp "$P/${f}_test.go" "$dest/pc04_${f}_test.go"
 done
 for race in '' -race; do
-	"$G" test $race -mod=readonly -count=1 -v -run '^(TestPC04|TestRouterScriptDNSDispatcherReentry)' ./app/router ./app/dns ./common/geodata
+	"$G" test $race -mod=readonly -count=1 -v -run '^(TestPC04|TestRouterScriptDNSDispatcherReentry)' ./app/router ./app/dns ./app/dispatcher ./proxy/dns ./common/geodata
 done
 cd "$B"
 cp "$W/native/xray-bridge/"*.go "$W/native/xray-bridge/"go.{mod,sum} "$P/control_ipc_test.go" .

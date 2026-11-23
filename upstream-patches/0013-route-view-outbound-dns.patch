@@ -1,0 +1,813 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index f93b4c9..809b44e 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -263,11 +263,23 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
+ 	return false
+ }
+ 
++func applySniffedTarget(ob *session.Outbound, routeTarget net.Destination, routeOnly bool, protocol string, isFakeIP bool) {
++	if routeOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
++		ob.RouteTarget = routeTarget
++	} else {
++		ob.Target = routeTarget
++	}
++}
++
+ // Dispatch implements routing.Dispatcher.
+ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+ 	if !destination.IsValid() {
+ 		panic("Dispatcher: Invalid destination.")
+ 	}
++	ctx, release, err := pinDispatchContext(ctx, d.router)
++	if err != nil {
++		return nil, err
++	}
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	if len(outbounds) == 0 {
+ 		outbounds = []*session.Outbound{{}}
+@@ -282,14 +294,6 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 		ctx = session.ContextWithContent(ctx, content)
+ 	}
+ 
+-	release := func() {}
+-	if scope := routing.DispatchScopeFrom(ctx); scope != nil {
+-		var ok bool
+-		release, ok = scope.Borrow()
+-		if !ok {
+-			return nil, errors.New("expired route dispatch scope")
+-		}
+-	}
+ 	sniffingRequest := content.SniffingRequest
+ 	inbound, outbound := d.getLink(ctx)
+ 	if !sniffingRequest.Enabled {
+@@ -320,11 +324,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 				if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
+ 					isFakeIP = true
+ 				}
+-				if sniffingRequest.RouteOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
+-					ob.RouteTarget = destination
+-				} else {
+-					ob.Target = destination
+-				}
++				applySniffedTarget(ob, destination, sniffingRequest.RouteOnly, protocol, isFakeIP)
+ 			}
+ 			d.routedDispatch(ctx, outbound, destination)
+ 		}()
+@@ -337,6 +337,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 	if !destination.IsValid() {
+ 		return errors.New("Dispatcher: Invalid destination.")
+ 	}
++	ctx, release, err := pinDispatchContext(ctx, d.router)
++	if err != nil {
++		return err
++	}
++	defer release()
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	if len(outbounds) == 0 {
+ 		outbounds = []*session.Outbound{{}}
+@@ -375,11 +380,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 			if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
+ 				isFakeIP = true
+ 			}
+-			if sniffingRequest.RouteOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
+-				ob.RouteTarget = destination
+-			} else {
+-				ob.Target = destination
+-			}
++			applySniffedTarget(ob, destination, sniffingRequest.RouteOnly, protocol, isFakeIP)
+ 		}
+ 		d.routedDispatch(ctx, outbound, destination)
+ 	}
+@@ -452,6 +453,45 @@ func pickRouteContext(ctx context.Context, router routing.Router, route routing.
+ 	return router.PickRoute(route)
+ }
+ 
++func pinDispatchContext(ctx context.Context, router routing.Router) (context.Context, func(), error) {
++	if pinner, ok := router.(interface {
++		PinDispatchContext(context.Context) (context.Context, func(), error)
++	}); ok {
++		return pinner.PinDispatchContext(ctx)
++	}
++	release := func() {}
++	if scope := routing.DispatchScopeFrom(ctx); scope != nil {
++		var ok bool
++		release, ok = scope.Borrow()
++		if !ok {
++			return nil, nil, errors.New("expired route dispatch scope")
++		}
++	}
++	return ctx, release, nil
++}
++
++func outboundForDispatch(ctx context.Context, manager outbound.Manager, tag string) outbound.Handler {
++	if scope := routing.DispatchScopeFrom(ctx); scope != nil {
++		if snapshot, ok := scope.(interface {
++			OutboundHandler(string) outbound.Handler
++		}); ok {
++			return snapshot.OutboundHandler(tag)
++		}
++	}
++	return manager.GetHandler(tag)
++}
++
++func defaultOutboundForDispatch(ctx context.Context, manager outbound.Manager) outbound.Handler {
++	if scope := routing.DispatchScopeFrom(ctx); scope != nil {
++		if snapshot, ok := scope.(interface {
++			DefaultOutboundHandler() outbound.Handler
++		}); ok {
++			return snapshot.DefaultOutboundHandler()
++		}
++	}
++	return manager.GetDefaultHandler()
++}
++
+ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	ob := outbounds[len(outbounds)-1]
+@@ -463,7 +503,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 	isPickRoute := 0
+ 	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
+ 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
+-		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
++		if h := outboundForDispatch(ctx, d.ohm, forcedOutboundTag); h != nil {
+ 			isPickRoute = 1
+ 			errors.LogInfo(ctx, "taking platform initialized detour [", forcedOutboundTag, "] for [", destination, "]")
+ 			handler = h
+@@ -476,7 +516,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 	} else if d.router != nil {
+ 		if route, err := pickRouteContext(ctx, d.router, routingLink); err == nil {
+ 			outTag := route.GetOutboundTag()
+-			if h := d.ohm.GetHandler(outTag); h != nil {
++			if h := outboundForDispatch(ctx, d.ohm, outTag); h != nil {
+ 				isPickRoute = 2
+ 				if route.GetRuleTag() == "" {
+ 					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
+@@ -500,7 +540,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 	}
+ 
+ 	if handler == nil {
+-		handler = d.ohm.GetDefaultHandler()
++		handler = defaultOutboundForDispatch(ctx, d.ohm)
+ 	}
+ 
+ 	if handler == nil {
+diff --git a/app/dispatcher/default_route_view_test.go b/app/dispatcher/default_route_view_test.go
+new file mode 100644
+index 0000000..17ced09
+--- /dev/null
++++ b/app/dispatcher/default_route_view_test.go
+@@ -0,0 +1,78 @@
++package dispatcher
++
++import (
++	"context"
++	"testing"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport"
++)
++
++type dispatchViewTestHandler struct {
++	tag string
++}
++
++func (*dispatchViewTestHandler) Start() error                              { return nil }
++func (*dispatchViewTestHandler) Close() error                              { return nil }
++func (h *dispatchViewTestHandler) Tag() string                             { return h.tag }
++func (*dispatchViewTestHandler) Dispatch(context.Context, *transport.Link) {}
++func (*dispatchViewTestHandler) SenderSettings() *serial.TypedMessage      { return nil }
++func (*dispatchViewTestHandler) ProxySettings() *serial.TypedMessage       { return nil }
++
++type dispatchViewTestManager struct {
++	outbound.Manager
++	current outbound.Handler
++}
++
++func (m *dispatchViewTestManager) GetHandler(string) outbound.Handler {
++	return m.current
++}
++
++func (m *dispatchViewTestManager) GetDefaultHandler() outbound.Handler {
++	return m.current
++}
++
++type dispatchViewTestScope struct {
++	handler outbound.Handler
++}
++
++func (dispatchViewTestScope) Borrow() (func(), bool) { return func() {}, true }
++func (s dispatchViewTestScope) OutboundHandler(string) outbound.Handler {
++	return s.handler
++}
++func (s dispatchViewTestScope) DefaultOutboundHandler() outbound.Handler {
++	return s.handler
++}
++
++func TestPC04DispatcherUsesPinnedOutboundHandlers(t *testing.T) {
++	pinned := &dispatchViewTestHandler{tag: "direct"}
++	current := &dispatchViewTestHandler{tag: "replacement"}
++	manager := &dispatchViewTestManager{current: current}
++	ctx := routing.WithDispatchScope(context.Background(), dispatchViewTestScope{handler: pinned})
++
++	if got := outboundForDispatch(ctx, manager, "direct"); got != pinned {
++		t.Fatal("dispatcher resolved the live outbound instead of the pinned RouteView handler")
++	}
++	if got := defaultOutboundForDispatch(ctx, manager); got != pinned {
++		t.Fatal("dispatcher resolved the live default outbound instead of the pinned RouteView handler")
++	}
++}
++
++func TestPC04RouteOnlyKeepsLiteralIPAsConnectionTarget(t *testing.T) {
++	literalTarget := xnet.TCPDestination(xnet.ParseAddress("192.0.2.10"), 443)
++	sniffedRouteTarget := xnet.TCPDestination(xnet.ParseAddress("service.example"), 443)
++	outbound := &session.Outbound{OriginalTarget: literalTarget, Target: literalTarget}
++
++	applySniffedTarget(outbound, sniffedRouteTarget, true, "tls", false)
++
++	if outbound.Target.String() != literalTarget.String() {
++		t.Fatalf("route-only sniffing rewrote the connection target: got %s, want %s", outbound.Target, literalTarget)
++	}
++	if outbound.RouteTarget.String() != sniffedRouteTarget.String() {
++		t.Fatalf("route-only sniffing did not set the domain route target: got %s, want %s", outbound.RouteTarget, sniffedRouteTarget)
++	}
++}
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+index 97f209f..1de2046 100644
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -7,6 +7,7 @@ import (
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
+ 	"github.com/xtls/xray-core/features/dns"
++	"github.com/xtls/xray-core/features/outbound"
+ )
+ 
+ // RetainedRoutes owns one reference to a published snapshot.
+@@ -110,20 +111,22 @@ func (r *viewResource) release() {
+ }
+ 
+ type routeView struct {
+-	config     *Config
+-	geoRoot    string
+-	geoVersion string
+-	geo        *geodata.VersionMatchers
+-	refs       atomic.Int64
+-	epoch      uint64
+-	revision   uint64
+-	rules      []*Rule
+-	balancers  map[string]*Balancer
+-	hooks      map[*WebhookNotifier]*viewResource
+-	script     *viewResource
+-	engine     *scriptEngine
+-	dns        dns.Client
+-	dnsLife    *viewResource
++	config          *Config
++	geoRoot         string
++	geoVersion      string
++	geo             *geodata.VersionMatchers
++	refs            atomic.Int64
++	epoch           uint64
++	revision        uint64
++	rules           []*Rule
++	balancers       map[string]*Balancer
++	hooks           map[*WebhookNotifier]*viewResource
++	script          *viewResource
++	engine          *scriptEngine
++	dns             dns.Client
++	dnsLife         *viewResource
++	outbounds       map[string]outbound.Handler
++	defaultOutbound outbound.Handler
+ }
+ 
+ type dispatchScope struct {
+@@ -140,6 +143,25 @@ func (s dispatchScope) Borrow() (func(), bool) {
+ 	return nil, false
+ }
+ 
++func (s dispatchScope) Epoch() uint64 {
++	return s.view.epoch
++}
++
++func (s dispatchScope) BuildDomainMatcher(rules []*geodata.DomainRule) (geodata.DomainMatcher, error) {
++	if s.view.geo == nil {
++		return nil, errors.New("dispatch route view has no Geo matcher snapshot")
++	}
++	return s.view.geo.BuildDomainMatcher(rules)
++}
++
++func (s dispatchScope) OutboundHandler(tag string) outbound.Handler {
++	return s.view.outbounds[tag]
++}
++
++func (s dispatchScope) DefaultOutboundHandler() outbound.Handler {
++	return s.view.defaultOutbound
++}
++
+ // The caller keeps base alive until the candidate has its own resource references.
+ func newRouteView(base *routeView, rules []*Rule, balancers map[string]*Balancer) *routeView {
+ 	v := &routeView{rules: rules, balancers: balancers, hooks: make(map[*WebhookNotifier]*viewResource)}
+@@ -152,6 +174,7 @@ func newRouteView(base *routeView, rules []*Rule, balancers map[string]*Balancer
+ 			v.geo = base.geo.Retain()
+ 		}
+ 		v.dns, v.dnsLife = base.dns, base.dnsLife
++		v.outbounds, v.defaultOutbound = base.outbounds, base.defaultOutbound
+ 		if v.dnsLife != nil {
+ 			v.dnsLife.refs.Add(1)
+ 		}
+diff --git a/app/router/route_view_binding_test.go b/app/router/route_view_binding_test.go
+new file mode 100644
+index 0000000..a342b55
+--- /dev/null
++++ b/app/router/route_view_binding_test.go
+@@ -0,0 +1,76 @@
++package router
++
++import (
++	"context"
++	"testing"
++
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport"
++)
++
++type routeViewTestHandler struct {
++	tag string
++}
++
++func (*routeViewTestHandler) Start() error                              { return nil }
++func (*routeViewTestHandler) Close() error                              { return nil }
++func (h *routeViewTestHandler) Tag() string                             { return h.tag }
++func (*routeViewTestHandler) Dispatch(context.Context, *transport.Link) {}
++func (*routeViewTestHandler) SenderSettings() *serial.TypedMessage      { return nil }
++func (*routeViewTestHandler) ProxySettings() *serial.TypedMessage       { return nil }
++
++type routeViewTestManager struct {
++	outbound.Manager
++	handler outbound.Handler
++}
++
++func (m *routeViewTestManager) ListHandlers(context.Context) []outbound.Handler {
++	return []outbound.Handler{m.handler}
++}
++
++func (m *routeViewTestManager) GetDefaultHandler() outbound.Handler {
++	return m.handler
++}
++
++func TestPC04RouteViewRetainsOutboundHandlersAcrossRouteUpdate(t *testing.T) {
++	handler := &routeViewTestHandler{tag: "direct"}
++	manager := &routeViewTestManager{handler: handler}
++	r := new(Router)
++	if err := r.Init(context.Background(), &Config{}, nil, manager, nil); err != nil {
++		t.Fatal(err)
++	}
++	defer r.Close()
++	if err := r.BindOutboundHandlers(); err != nil {
++		t.Fatal(err)
++	}
++
++	epoch, live := r.RouteEpoch()
++	if !live {
++		t.Fatal("router did not publish its initial RouteView")
++	}
++	ctx, release, err := r.PinDispatchContext(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	first := routing.DispatchScopeFrom(ctx).(dispatchScope)
++	if first.Epoch() != epoch || first.OutboundHandler("direct") != handler || first.DefaultOutboundHandler() != handler {
++		release()
++		t.Fatal("initial RouteView did not bind the configured outbound handler")
++	}
++	release()
++
++	if err := r.ReplaceRoutes(epoch, &Config{}, nil); err != nil {
++		t.Fatal(err)
++	}
++	ctx, release, err = r.PinDispatchContext(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer release()
++	next := routing.DispatchScopeFrom(ctx).(dispatchScope)
++	if next.Epoch() != epoch+1 || next.OutboundHandler("direct") != handler || next.DefaultOutboundHandler() != handler {
++		t.Fatal("hot route update changed the outbound handler binding")
++	}
++}
+diff --git a/app/router/router.go b/app/router/router.go
+index 69ac4a3..53cb1c5 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -80,6 +80,69 @@ func (r *Router) initWithGeoRoot(ctx context.Context, config *Config, d dns.Clie
+ 	return nil
+ }
+ 
++// BindOutboundHandlers snapshots the instance's outbound handlers before traffic starts.
++func (r *Router) BindOutboundHandlers() error {
++	if r.ohm == nil {
++		return errors.New("outbound manager required")
++	}
++	handlers := make(map[string]outbound.Handler)
++	for _, handler := range r.ohm.ListHandlers(r.ctx) {
++		if handler == nil || handler.Tag() == "" {
++			return errors.New("invalid outbound handler")
++		}
++		if _, exists := handlers[handler.Tag()]; exists {
++			return errors.New("duplicate outbound handler tag")
++		}
++		handlers[handler.Tag()] = handler
++	}
++	defaultHandler := r.ohm.GetDefaultHandler()
++	if defaultHandler != nil {
++		if _, exists := handlers[defaultHandler.Tag()]; !exists {
++			return errors.New("default outbound is missing from handler snapshot")
++		}
++	}
++
++	base := r.acquire()
++	if base == nil {
++		return errors.New("router closed")
++	}
++	defer base.release()
++	if base.outbounds != nil {
++		return errors.New("outbound handlers already bound")
++	}
++	next := newRouteView(base, base.rules, base.balancers)
++	next.outbounds = handlers
++	next.defaultOutbound = defaultHandler
++
++	r.mu.Lock()
++	if r.closed || r.active != base {
++		r.mu.Unlock()
++		next.release()
++		return ErrRouteConflict
++	}
++	next.epoch, next.revision = base.epoch, base.revision
++	r.active = next
++	r.mu.Unlock()
++	base.release()
++	return nil
++}
++
++// PinDispatchContext retains one RouteView for the full dispatch lifetime.
++func (r *Router) PinDispatchContext(parent context.Context) (context.Context, func(), error) {
++	if scope, ok := routing.DispatchScopeFrom(parent).(dispatchScope); ok && scope.owner == r {
++		release, live := scope.Borrow()
++		if !live {
++			return nil, nil, errors.New("expired route dispatch scope")
++		}
++		return parent, release, nil
++	}
++	view := r.acquire()
++	if view == nil {
++		return nil, nil, errors.New("router closed")
++	}
++	return routing.WithDispatchScope(parent, dispatchScope{owner: r, view: view}), view.release, nil
++}
++
+ // PickRoute implements routing.Router.
+ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
+ 	return r.PickRouteContext(r.ctx, ctx)
+diff --git a/core/xray.go b/core/xray.go
+index 794ce8f..8348ef9 100644
+--- a/core/xray.go
++++ b/core/xray.go
+@@ -251,6 +251,13 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
+ 	if err := addOutboundHandlers(server, config.Outbound); err != nil {
+ 		return true, err
+ 	}
++	if binder, ok := server.GetFeature(routing.RouterType()).(interface {
++		BindOutboundHandlers() error
++	}); ok {
++		if err := binder.BindOutboundHandlers(); err != nil {
++			return true, errors.New("failed to bind outbound handlers to route view").Base(err)
++		}
++	}
+ 	return false, nil
+ }
+ 
+diff --git a/proxy/dns/dns.go b/proxy/dns/dns.go
+index 712197b..de2d9e4 100644
+--- a/proxy/dns/dns.go
++++ b/proxy/dns/dns.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/policy"
++	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/transport"
+ 	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+@@ -42,10 +43,15 @@ func init() {
+ }
+ 
+ type DNSRule struct {
+-	action  RuleAction
+-	qTypes  []uint16
+-	domains geodata.DomainMatcher
+-	rCode   dnsmessage.RCode
++	action        RuleAction
++	qTypes        []uint16
++	domainRules   []*geodata.DomainRule
++	domains       geodata.DomainMatcher
++	matcherMu     sync.Mutex
++	matcherEpoch  uint64
++	matcherReady  bool
++	scopedDomains geodata.DomainMatcher
++	rCode         dnsmessage.RCode
+ }
+ 
+ func (r *DNSRule) matchQType(qType uint16) bool {
+@@ -61,10 +67,43 @@ func (r *DNSRule) matchQType(qType uint16) bool {
+ }
+ 
+ func (r *DNSRule) Apply(qType uint16, domain string) bool {
++	matched, err := r.ApplyContext(context.Background(), qType, domain)
++	return err == nil && matched
++}
++
++func (r *DNSRule) ApplyContext(ctx context.Context, qType uint16, domain string) (bool, error) {
+ 	if !r.matchQType(qType) {
+-		return false
++		return false, nil
++	}
++	if len(r.domainRules) == 0 {
++		return true, nil
++	}
++	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
++	if scope := routing.DispatchScopeFrom(ctx); scope != nil {
++		view, ok := scope.(interface {
++			Epoch() uint64
++			BuildDomainMatcher([]*geodata.DomainRule) (geodata.DomainMatcher, error)
++		})
++		if !ok {
++			return false, errors.New("DNS rule has an unsupported dispatch scope")
++		}
++		epoch := view.Epoch()
++		r.matcherMu.Lock()
++		if !r.matcherReady || r.matcherEpoch != epoch {
++			matcher, err := view.BuildDomainMatcher(r.domainRules)
++			if err != nil {
++				r.matcherMu.Unlock()
++				return false, err
++			}
++			r.scopedDomains = matcher
++			r.matcherEpoch = epoch
++			r.matcherReady = true
++		}
++		matcher := r.scopedDomains
++		r.matcherMu.Unlock()
++		return matcher != nil && matcher.MatchAny(domain), nil
+ 	}
+-	return r.domains == nil || r.domains.MatchAny(strings.TrimSuffix(strings.ToLower(domain), "."))
++	return r.domains == nil || r.domains.MatchAny(domain), nil
+ }
+ 
+ type ownLinkVerifier interface {
+@@ -95,9 +134,10 @@ func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager polic
+ 	h.rules = make([]*DNSRule, 0, len(config.Rule))
+ 	for _, r := range config.Rule {
+ 		rule := &DNSRule{
+-			action: r.Action,
+-			qTypes: make([]uint16, 0, len(r.QType)),
+-			rCode:  dnsmessage.RCode(r.RCode),
++			action:      r.Action,
++			qTypes:      make([]uint16, 0, len(r.QType)),
++			domainRules: r.Domain,
++			rCode:       dnsmessage.RCode(r.RCode),
+ 		}
+ 		for _, t := range r.QType {
+ 			rule.qTypes = append(rule.qTypes, uint16(t))
+@@ -138,17 +178,21 @@ func parseQuery(b []byte) (id uint16, qType dnsmessage.Type, domain string, ok b
+ 	return
+ }
+ 
+-func (h *Handler) applyRules(qType dnsmessage.Type, domain string) (RuleAction, dnsmessage.RCode) {
++func (h *Handler) applyRules(ctx context.Context, qType dnsmessage.Type, domain string) (RuleAction, dnsmessage.RCode, error) {
+ 	qCode := uint16(qType)
+ 	for _, r := range h.rules {
+-		if r.Apply(qCode, domain) {
+-			return r.action, r.rCode
++		matched, err := r.ApplyContext(ctx, qCode, domain)
++		if err != nil {
++			return RuleAction_Return, dnsmessage.RCodeServerFailure, err
++		}
++		if matched {
++			return r.action, r.rCode, nil
+ 		}
+ 	}
+ 	if qType == dnsmessage.TypeA || qType == dnsmessage.TypeAAAA {
+-		return RuleAction_Hijack, dnsmessage.RCodeSuccess
++		return RuleAction_Hijack, dnsmessage.RCodeSuccess, nil
+ 	}
+-	return RuleAction_Return, dnsmessage.RCodeSuccess
++	return RuleAction_Return, dnsmessage.RCodeSuccess, nil
+ }
+ 
+ // Process implements proxy.Outbound.
+@@ -215,7 +259,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
+ 	}
+ 
+ 	if session.TimeoutOnlyFromContext(ctx) {
++		scope := routing.DispatchScopeFrom(ctx)
+ 		ctx = context.Background()
++		if scope != nil {
++			ctx = routing.WithDispatchScope(ctx, scope)
++		}
+ 	}
+ 
+ 	ctx, cancel := context.WithCancel(ctx)
+@@ -252,7 +300,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
+ 				continue
+ 			}
+ 
+-			action, rCode := h.applyRules(qType, domain)
++			action, rCode, err := h.applyRules(ctx, qType, domain)
++			if err != nil {
++				b.Release()
++				return errors.New("failed to match DNS rule in route view").Base(err)
++			}
+ 			switch action {
+ 			case RuleAction_Drop:
+ 				b.Release()
+@@ -271,7 +323,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
+ 						return err
+ 					}
+ 				} else {
+-					go h.handleIPQuery(id, qType, domain, writer, timer)
++					releaseScope := func() {}
++					if scope := routing.DispatchScopeFrom(ctx); scope != nil {
++						var live bool
++						releaseScope, live = scope.Borrow()
++						if !live {
++							return errors.New("expired DNS dispatch scope")
++						}
++					}
++					go func() {
++						defer releaseScope()
++						h.handleIPQuery(ctx, id, qType, domain, writer, timer)
++					}()
+ 				}
+ 			case RuleAction_Direct:
+ 				if err := connWriter.WriteMessage(b); err != nil {
+@@ -303,27 +366,37 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
+ 		}
+ 	}
+ 
+-	if err := task.Run(ctx, request, response); err != nil {
++	err := task.Run(ctx, request, response)
++	if err != nil {
+ 		return errors.New("connection ends").Base(err)
+ 	}
+ 
+ 	return nil
+ }
+ 
+-func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
++func (h *Handler) lookupIP(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
++	if contextual, ok := h.client.(interface {
++		LookupIPContext(context.Context, string, dns.IPOption) ([]net.IP, uint32, error)
++	}); ok {
++		return contextual.LookupIPContext(ctx, domain, option)
++	}
++	return h.client.LookupIP(domain, option)
++}
++
++func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
+ 	var ips []net.IP
+ 	var ttl uint32
+ 	var err error
+ 
+ 	switch qType {
+ 	case dnsmessage.TypeA:
+-		ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
++		ips, ttl, err = h.lookupIP(ctx, domain, dns.IPOption{
+ 			IPv4Enable: true,
+ 			IPv6Enable: false,
+ 			FakeEnable: true,
+ 		})
+ 	case dnsmessage.TypeAAAA:
+-		ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
++		ips, ttl, err = h.lookupIP(ctx, domain, dns.IPOption{
+ 			IPv4Enable: false,
+ 			IPv6Enable: true,
+ 			FakeEnable: true,
+diff --git a/proxy/dns/route_view_test.go b/proxy/dns/route_view_test.go
+new file mode 100644
+index 0000000..cc37f65
+--- /dev/null
++++ b/proxy/dns/route_view_test.go
+@@ -0,0 +1,106 @@
++package dns
++
++import (
++	"context"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/geodata"
++	xnet "github.com/xtls/xray-core/common/net"
++	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
++	featuresdns "github.com/xtls/xray-core/features/dns"
++	"github.com/xtls/xray-core/features/routing"
++	"golang.org/x/net/dns/dnsmessage"
++)
++
++type routeViewDNSScope struct {
++	epoch uint64
++}
++
++func (routeViewDNSScope) Borrow() (func(), bool) { return func() {}, true }
++func (s routeViewDNSScope) Epoch() uint64        { return s.epoch }
++func (s routeViewDNSScope) BuildDomainMatcher([]*geodata.DomainRule) (geodata.DomainMatcher, error) {
++	return routeViewDomainMatcher(s.epoch == 1), nil
++}
++
++type routeViewDomainMatcher bool
++
++func (m routeViewDomainMatcher) Match(string) []uint32 {
++	if m {
++		return []uint32{0}
++	}
++	return nil
++}
++
++func (m routeViewDomainMatcher) MatchAny(string) bool { return bool(m) }
++
++type routeViewDNSClient struct {
++	unscopedCalls int
++	lookupEpochs  []uint64
++}
++
++func (*routeViewDNSClient) Type() interface{} { return featuresdns.ClientType() }
++func (*routeViewDNSClient) Start() error      { return nil }
++func (*routeViewDNSClient) Close() error      { return nil }
++func (c *routeViewDNSClient) LookupIP(string, featuresdns.IPOption) ([]xnet.IP, uint32, error) {
++	c.unscopedCalls++
++	return nil, 0, nil
++}
++func (c *routeViewDNSClient) LookupIPContext(ctx context.Context, _ string, _ featuresdns.IPOption) ([]xnet.IP, uint32, error) {
++	scope := routing.DispatchScopeFrom(ctx).(interface{ Epoch() uint64 })
++	epoch := scope.Epoch()
++	c.lookupEpochs = append(c.lookupEpochs, epoch)
++	return []xnet.IP{{10, 0, byte(epoch), 1}}, 60, nil
++}
++
++type routeViewMessageWriter struct {
++	message []byte
++}
++
++func (w *routeViewMessageWriter) WriteMessage(message *buf.Buffer) error {
++	w.message = append([]byte(nil), message.Bytes()...)
++	message.Release()
++	return nil
++}
++
++func TestPC04DNSRuleAndLookupUsePinnedRouteView(t *testing.T) {
++	rule := &DNSRule{domainRules: []*geodata.DomainRule{{
++		Value: &geodata.DomainRule_Custom{Custom: &geodata.Domain{
++			Type: geodata.Domain_Full, Value: "example.com",
++		}},
++	}}}
++
++	oldContext := routing.WithDispatchScope(context.Background(), routeViewDNSScope{epoch: 1})
++	newContext := routing.WithDispatchScope(context.Background(), routeViewDNSScope{epoch: 2})
++	if matched, err := rule.ApplyContext(oldContext, uint16(dnsmessage.TypeA), "example.com."); err != nil || !matched {
++		t.Fatalf("old RouteView matcher was not used: matched=%t err=%v", matched, err)
++	}
++	if matched, err := rule.ApplyContext(newContext, uint16(dnsmessage.TypeA), "example.com."); err != nil || matched {
++		t.Fatalf("new RouteView matcher was not used: matched=%t err=%v", matched, err)
++	}
++
++	client := new(routeViewDNSClient)
++	handler := &Handler{client: client}
++	writer := new(routeViewMessageWriter)
++	handler.handleIPQuery(newContext, 7, dnsmessage.TypeA, "example.com.", writer, nil)
++	if client.unscopedCalls != 0 || len(client.lookupEpochs) != 1 || client.lookupEpochs[0] != 2 {
++		t.Fatalf("DNS query did not retain the dispatch scope: epochs=%v unscoped=%d", client.lookupEpochs, client.unscopedCalls)
++	}
++
++	var response dnsmessage.Message
++	if err := response.Unpack(writer.message); err != nil {
++		t.Fatal(err)
++	}
++	if len(response.Answers) != 1 {
++		t.Fatalf("expected one scoped DNS answer, got %d", len(response.Answers))
++	}
++	answer, ok := response.Answers[0].Body.(*dnsmessage.AResource)
++	if !ok {
++		t.Fatalf("unexpected DNS answer type %T", response.Answers[0].Body)
++	}
++	if answer.A != [4]byte{10, 0, 2, 1} {
++		t.Fatalf("DNS answer came from a different route epoch: %v", answer.A)
++	}
++}
++
++var _ dns_proto.MessageWriter = (*routeViewMessageWriter)(nil)
