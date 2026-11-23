@@ -3,8 +3,8 @@ use base64::engine::general_purpose::STANDARD;
 use core_ir::{CredentialId, SecretRef, Snapshot};
 use plugin_sdk::SecretStore;
 use protocol_parser::{
-    BatchPolicy, ParseError, StagingSecretStore, cancel_import, prepare_import,
-    prepare_subscription,
+    BatchPolicy, ParseError, StagingSecretStore, SubscriptionFetchLimits, SubscriptionFetcher,
+    cancel_import, prepare_import, prepare_subscription, prepare_subscription_with_limits,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -13,6 +13,45 @@ use std::num::NonZeroU64;
 struct TestStore {
     next_id: u64,
     staged: HashMap<u64, Vec<u8>>,
+}
+
+struct FetchError {
+    _url: &'static str,
+}
+
+struct FakeFetcher {
+    result: Result<Vec<u8>, FetchError>,
+    limits: Option<SubscriptionFetchLimits>,
+}
+
+impl FakeFetcher {
+    fn success(body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            result: Ok(body.into()),
+            limits: None,
+        }
+    }
+
+    fn failure(url_in_error: &'static str) -> Self {
+        Self {
+            result: Err(FetchError { _url: url_in_error }),
+            limits: None,
+        }
+    }
+}
+
+impl SubscriptionFetcher for FakeFetcher {
+    type Error = FetchError;
+
+    fn fetch(&mut self, limits: SubscriptionFetchLimits) -> Result<Vec<u8>, Self::Error> {
+        self.limits = Some(limits);
+        std::mem::replace(
+            &mut self.result,
+            Err(FetchError {
+                _url: "already-consumed",
+            }),
+        )
+    }
 }
 
 impl TestStore {
@@ -423,8 +462,9 @@ fn nested_groups_are_rejected_at_file_and_subscription_boundaries() {
     assert!(matches!(file_error, ParseError::BatchRejected(_)));
 
     let mut subscription_store = TestStore::new();
+    let mut fetcher = FakeFetcher::success(nested.to_vec());
     let subscription_error =
-        prepare_subscription(&empty_snapshot(), nested, &mut subscription_store)
+        prepare_subscription(&empty_snapshot(), &mut fetcher, &mut subscription_store)
             .err()
             .unwrap();
     assert!(matches!(subscription_error, ParseError::BatchRejected(_)));
@@ -471,13 +511,61 @@ fn subscription_host_failure_preserves_snapshot_and_success_only_merges() {
     .unwrap();
     let current = existing.change().snapshot().as_snapshot().clone();
     let body = b"vless://subscription-secret@subscription.example:443?security=tls&sni=sub.example";
-    let prepared = prepare_subscription(&current, body, &mut store).unwrap();
+    let mut success_fetcher = FakeFetcher::success(body.to_vec());
+    let prepared = prepare_subscription(&current, &mut success_fetcher, &mut store).unwrap();
+    assert_eq!(
+        success_fetcher.limits,
+        Some(SubscriptionFetchLimits::default())
+    );
     assert_eq!(prepared.change().snapshot().as_snapshot().nodes.len(), 2);
     cancel_import(prepared, &mut store).unwrap();
     assert_eq!(store.staged.len(), 1);
 
-    let host_failure: Result<&[u8], &'static str> = Err("fetch failed");
-    assert!(host_failure.is_err());
+    let mut failing_fetcher =
+        FakeFetcher::failure("https://secret.example/subscription?token=must-not-leak");
+    let error = prepare_subscription(&current, &mut failing_fetcher, &mut store)
+        .err()
+        .unwrap();
+    assert_eq!(error, ParseError::SubscriptionFetch);
+    assert!(!format!("{error:?}").contains("must-not-leak"));
     assert_eq!(current.nodes.len(), 1);
     assert_eq!(store.staged.len(), 1);
+}
+
+#[test]
+fn subscription_fetch_oversize_and_bad_body_do_not_commit_staging() {
+    let mut store = TestStore::new();
+    let current = empty_snapshot();
+    let mut oversize_fetcher =
+        FakeFetcher::success(vec![b'x'; SubscriptionFetchLimits::default().max_bytes + 1]);
+    let error = prepare_subscription(&current, &mut oversize_fetcher, &mut store)
+        .err()
+        .unwrap();
+    assert_eq!(error, ParseError::InputTooLarge);
+    assert!(store.staged.is_empty());
+
+    let mut invalid_body_fetcher =
+        FakeFetcher::success(b"vless://valid@valid.example:443\nunsupported://bad".to_vec());
+    let error = prepare_subscription(&current, &mut invalid_body_fetcher, &mut store)
+        .err()
+        .unwrap();
+    assert!(matches!(error, ParseError::BatchRejected(_)));
+    assert!(store.staged.is_empty());
+
+    let mut invalid_limits_fetcher =
+        FakeFetcher::success(b"vless://valid@valid.example:443".to_vec());
+    let error = prepare_subscription_with_limits(
+        &current,
+        &mut invalid_limits_fetcher,
+        &mut store,
+        SubscriptionFetchLimits {
+            max_bytes: 0,
+            ..SubscriptionFetchLimits::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error, ParseError::SubscriptionFetchLimits);
+    assert!(invalid_limits_fetcher.limits.is_none());
+    assert!(store.staged.is_empty());
 }

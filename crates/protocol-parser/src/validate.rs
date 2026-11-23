@@ -1017,6 +1017,7 @@ fn error_code(error: &ParseError) -> &'static str {
         ParseError::MissingField(_) => "missing_field",
         ParseError::InvalidField(_) => "invalid_field",
         ParseError::UnsupportedCapability(_) => "unsupported_capability",
+        ParseError::SubscriptionFetch => "subscription_fetch",
         ParseError::Validation => "validation",
         _ => "parse_error",
     }

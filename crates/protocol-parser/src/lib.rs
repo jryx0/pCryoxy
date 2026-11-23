@@ -10,7 +10,10 @@ use secure_store::Vault;
 
 use validate::{ParsedBatch, parse_batch};
 
-pub use subscription::prepare_subscription;
+pub use subscription::{
+    SubscriptionFetchLimits, SubscriptionFetcher, prepare_subscription,
+    prepare_subscription_with_limits,
+};
 
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_BATCH_ENTRIES: usize = 1024;
@@ -33,6 +36,8 @@ pub enum ParseError {
     InvalidField(&'static str),
     UnsupportedCapability(&'static str),
     BatchRejected(Vec<LineError>),
+    SubscriptionFetch,
+    SubscriptionFetchLimits,
     RevisionOverflow,
     Storage,
     StagingCleanup,
