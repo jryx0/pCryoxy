@@ -115,7 +115,7 @@ func TestValidateRestrictedProfileRejectsAmbiguousGeoMetadata(t *testing.T) {
 	}}
 	initial := GeoRoot{
 		ID:        "geo",
-		Directory: filepath.Join(string(filepath.Separator), "tmp", "geo"),
+		Directory: filepath.Join(t.TempDir(), "geo"),
 		SHA256: map[string][32]byte{
 			geodata.DefaultGeoIPDat:   {},
 			geodata.DefaultGeoSiteDat: {},
@@ -493,7 +493,7 @@ func testGeoRoot(t *testing.T) GeoRoot {
 	t.Helper()
 	return GeoRoot{
 		ID:        "profile-test",
-		Directory: filepath.Join(string(filepath.Separator), "tmp", "profile-test"),
+		Directory: filepath.Join(t.TempDir(), "profile-test"),
 		SHA256: map[string][32]byte{
 			geodata.DefaultGeoIPDat:   {},
 			geodata.DefaultGeoSiteDat: {},
