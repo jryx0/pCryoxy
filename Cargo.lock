@@ -2614,6 +2614,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "protocol-parser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "core-ir",
+ "percent-encoding",
+ "plugin-sdk",
+ "secure-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
