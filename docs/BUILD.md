@@ -56,3 +56,24 @@ Android 构建优先使用 Tauri CLI。若 Windows 未启用 Developer Mode，�
 上述结果来自提交 `95e0efca6770f51b5f1d4e62599ccc042ac4e2f8`；本次使用的 Zig wrapper、工具链和缓存均不进入仓库或发布物。`Cargo.lock` 构建前后 SHA-256 均为 `3e698bce0b5a664426302483b12ffa09ec911bb52287d1b575dbb5ceba52c119`。两个输出都是 `ar` 格式的 Rust 库，而不是运行时 ELF。构建过程中另有 11 个仅用于构建的 ELF；逐个用 `readelf` 和 `ldd` 检查，动态依赖未发现 Tauri、GTK 或 WebKitGTK。该环境未安装系统 `cc`，因此本次通过临时 wrapper 提供 `cc`，而非变更全局或项目默认 linker；缺少 host `cc` 时构建入口返回 10。Linux 依赖树也未发现这些 GUI 依赖。项目的 `pcryoxy` 可执行目标依赖 Tauri，不纳入此无桌面构建。
 
 构建只证明工具链、空壳与打包可复现；不代表代理互通、真机权限、TUN、DNS、升级或系统代理验收通过。
+
+## PC-06 protocol-parser 跨平台离线构建
+
+PC-06 的订阅网络下载由宿主负责；parser 只接收已下载并有大小上限的字节。因此 `protocol-parser` 不加入 `reqwest` TLS feature，也不选入 `rustls` provider、`aws-lc-sys`、`ring`、`quinn` 或 HTTP/3。若后续宿主重新引入 `aws-lc-sys`，必须另行依赖申请并为 Android 提供 NDK clang/CMake 环境、为 Linux 提供可编译 C 的编译器；Zig 方案必须把 Rust/cc-rs 的 `--target=x86_64-unknown-linux-gnu` 显式映射为 Zig 三元组 `x86_64-linux-gnu.<glibc>`，不能直接把 Rust target 传给 Zig。
+
+以下命令必须在锁文件不变时离线通过：
+
+```powershell
+cargo check -p protocol-parser --target x86_64-pc-windows-msvc --locked --offline
+$env:CC_aarch64_linux_android = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android24-clang.cmd"
+$env:AR_aarch64_linux_android = "$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-ar.exe"
+cargo check -p protocol-parser --target aarch64-linux-android --locked --offline
+```
+
+Linux 使用隔离 Rust 1.100.0；若系统无 `cc`，只允许临时 `cc`/`ar` wrapper 指向已登记的 Zig 0.16.0：
+
+```sh
+cargo check -p protocol-parser --target x86_64-unknown-linux-gnu --locked --offline
+```
+
+`Cargo.lock` 当前仅新增 `protocol-parser` 工作区成员引用，外部包均来自既有锁或随既有 Tauri/secure-store 依赖已锁定；三平台检查不得通过联网隐式补齐缓存来代替 `--locked --offline` 结果。

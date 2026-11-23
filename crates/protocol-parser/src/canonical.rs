@@ -42,7 +42,10 @@ pub(crate) fn build_snapshot<S: StagingSecretStore>(
                 staged.pop();
                 continue;
             }
-            return Err(ParseError::Validation);
+            return Err(ParseError::BatchRejected(vec![crate::LineError {
+                line: candidate.line,
+                code: "fingerprint_conflict",
+            }]));
         }
 
         let id = next_node_id(&nodes, fingerprint.as_bytes())?;

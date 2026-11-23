@@ -8,8 +8,9 @@ use core_ir::{Snapshot, ValidatedChange};
 use plugin_sdk::SecretStore;
 use secure_store::Vault;
 
-pub use subscription::SubscriptionRefresh;
 use validate::{ParsedBatch, parse_batch};
+
+pub use subscription::prepare_subscription;
 
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_BATCH_ENTRIES: usize = 1024;
@@ -36,9 +37,6 @@ pub enum ParseError {
     Storage,
     StagingCleanup,
     Validation,
-    UrlPolicy,
-    HttpStatus(u16),
-    Http,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

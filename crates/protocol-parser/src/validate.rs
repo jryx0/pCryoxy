@@ -29,6 +29,7 @@ const COMMON_LINK_KEYS: &[&str] = &[
 ];
 
 pub(crate) struct Candidate {
+    pub line: usize,
     pub address: String,
     pub port: u16,
     pub credential: Zeroizing<Vec<u8>>,
@@ -83,7 +84,10 @@ pub(crate) fn parse_batch(input: &[u8], policy: BatchPolicy) -> Result<ParsedBat
     let mut errors = Vec::new();
     for (line, raw) in lines {
         match parse_link(raw) {
-            Ok(candidate) => candidates.push(candidate),
+            Ok(mut candidate) => {
+                candidate.line = line;
+                candidates.push(candidate);
+            }
             Err(error) => errors.push(LineError {
                 line,
                 code: error_code(&error),
@@ -144,7 +148,7 @@ fn parse_vless(raw: &str) -> Result<Candidate, ParseError> {
             "multiMode",
         ],
     )?;
-    let credential = decoded_user(parsed.username())?;
+    let credential = normalize_uuid(&decoded_user(parsed.username())?)?;
     if credential.is_empty() {
         return Err(ParseError::MissingField("uuid"));
     }
@@ -223,6 +227,7 @@ fn parse_hysteria2(raw: &str) -> Result<Candidate, ParseError> {
             "hop_interval",
         ],
     )?;
+    reject_parameter_aliases(&parsed, "hopInterval", "hop_interval")?;
     let credential = if let Some(password) = parsed.password() {
         decoded_user(password)?
     } else if !parsed.username().is_empty() {
@@ -448,7 +453,29 @@ fn parse_vmess(raw: &str) -> Result<Candidate, ParseError> {
         "zero" => VmessCipher::Zero,
         _ => return Err(ParseError::UnsupportedCapability("vmess-cipher")),
     };
-    let transport = transport_from_values(&value.transport, &value.transport_type, "", "", "", "")?;
+    let transport = transport_from_values(
+        &value.transport,
+        &value.transport_type,
+        "",
+        "",
+        if value.transport == "grpc" && value.transport_type == "multi" {
+            "true"
+        } else {
+            ""
+        },
+        "",
+    )?;
+    if !value.transport_type.is_empty() && value.transport_type != "none" {
+        let representable = value.transport == "grpc" && value.transport_type == "multi";
+        let tcp_header =
+            matches!(value.transport.as_str(), "tcp" | "raw") && value.transport_type == "http";
+        if !representable && !tcp_header {
+            return Err(ParseError::UnsupportedCapability("transport-type"));
+        }
+        if tcp_header {
+            return Err(ParseError::UnsupportedCapability("tcp-header"));
+        }
+    }
     let security = if value.tls.is_empty() || value.tls == "none" {
         SecurityOptions::None
     } else if value.tls == "tls" {
@@ -460,6 +487,14 @@ fn parse_vmess(raw: &str) -> Result<Candidate, ParseError> {
     } else {
         return Err(ParseError::UnsupportedCapability("vmess-security"));
     };
+    if value.transport == "ws"
+        && !value.host.is_empty()
+        && (security.security() == Security::None
+            || value.sni.is_empty()
+            || !value.host.eq_ignore_ascii_case(&value.sni))
+    {
+        return Err(ParseError::UnsupportedCapability("websocket-host"));
+    }
     if !value.host.is_empty()
         && !value.sni.is_empty()
         && !value.host.eq_ignore_ascii_case(&value.sni)
@@ -487,9 +522,10 @@ fn parse_vmess(raw: &str) -> Result<Candidate, ParseError> {
         final_mask: None,
     };
     Ok(Candidate {
+        line: 0,
         address: value.address,
         port: value.port.get()?,
-        credential: Zeroizing::new(value.credential.into_bytes()),
+        credential: Zeroizing::new(normalize_uuid(&value.credential)?.into_bytes()),
         protocol: Protocol::Vmess,
         protocol_options: ProtocolOptions::Vmess(VmessOptions {
             alter_id: value.alter_id.get()?,
@@ -562,16 +598,23 @@ fn candidate_from_url(
     let transport = transport_from_url(&url, &protocol)?;
     let security_options = security_from_url(&url, protocol)?;
     let security = security_options.security();
+    reject_parameter_aliases(&url, "maxEarlyData", "ed")?;
+    reject_parameter_aliases(&url, "allowInsecure", "allow_insecure")?;
+    reject_inapplicable_transport_parameters(&url, transport.0)?;
+    reject_inapplicable_security_parameters(&url, security)?;
     let explicit_sni = query_value(&url, "sni");
     let host_header = query_value(&url, "host");
-    if let (Some(sni), Some(host)) = (explicit_sni.as_deref(), host_header.as_deref())
-        && !sni.eq_ignore_ascii_case(host)
-    {
-        return Err(ParseError::UnsupportedCapability("separate-http-host"));
+    if host_header.as_deref().is_some_and(|host| {
+        transport.0 != Transport::WebSocket
+            || security == Security::None
+            || explicit_sni
+                .as_deref()
+                .is_none_or(|sni| !sni.eq_ignore_ascii_case(host))
+    }) {
+        return Err(ParseError::UnsupportedCapability("websocket-host"));
     }
     let sni = normalize_sni(
         explicit_sni
-            .or(host_header)
             .or_else(|| url.host_str().map(str::to_owned))
             .filter(|_| security != Security::None),
     )?;
@@ -602,15 +645,18 @@ fn endpoint_candidate(
     protocol_options: ProtocolOptions,
     link: LinkOptions,
 ) -> Result<Candidate, ParseError> {
-    let address = url
-        .host_str()
-        .ok_or(ParseError::MissingField("address"))?
+    let host = url.host_str().ok_or(ParseError::MissingField("address"))?;
+    let address = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host)
         .to_owned();
     let port = url.port().ok_or(ParseError::MissingField("port"))?;
     if credential.is_empty() {
         return Err(ParseError::MissingField("credential"));
     }
     Ok(Candidate {
+        line: 0,
         address,
         port,
         credential,
@@ -631,7 +677,9 @@ fn transport_from_url(
     transport_from_values(
         &value,
         &query_value(url, "mode").unwrap_or_default(),
-        &query_value(url, "maxEarlyData").unwrap_or_default(),
+        &query_value(url, "maxEarlyData")
+            .or_else(|| query_value(url, "ed"))
+            .unwrap_or_default(),
         &query_value(url, "earlyDataHeaderName").unwrap_or_default(),
         &query_value(url, "multiMode").unwrap_or_default(),
         &query_value(url, "path").unwrap_or_default(),
@@ -787,6 +835,67 @@ fn reject_query_keys(url: &Url, allowed: &[&str]) -> Result<(), ParseError> {
     Ok(())
 }
 
+fn reject_parameter_aliases(url: &Url, first: &str, second: &str) -> Result<(), ParseError> {
+    if query_value(url, first).is_some() && query_value(url, second).is_some() {
+        return Err(ParseError::InvalidField("conflicting-parameter-aliases"));
+    }
+    Ok(())
+}
+
+fn reject_inapplicable_transport_parameters(
+    url: &Url,
+    transport: Transport,
+) -> Result<(), ParseError> {
+    let only = [
+        ("mode", matches!(transport, Transport::XHttp)),
+        ("maxEarlyData", matches!(transport, Transport::WebSocket)),
+        ("ed", matches!(transport, Transport::WebSocket)),
+        (
+            "earlyDataHeaderName",
+            matches!(transport, Transport::WebSocket),
+        ),
+        ("multiMode", matches!(transport, Transport::Grpc)),
+        ("serviceName", matches!(transport, Transport::Grpc)),
+    ];
+    for (name, allowed) in only {
+        if !allowed && query_value(url, name).is_some() {
+            return Err(ParseError::UnsupportedCapability("transport-parameter"));
+        }
+    }
+    if matches!(transport, Transport::Grpc) && query_value(url, "path").is_some() {
+        return Err(ParseError::UnsupportedCapability("grpc-path"));
+    }
+    if !matches!(
+        transport,
+        Transport::XHttp | Transport::WebSocket | Transport::HttpUpgrade
+    ) && query_value(url, "path").is_some()
+    {
+        return Err(ParseError::UnsupportedCapability("path-parameter"));
+    }
+    Ok(())
+}
+
+fn reject_inapplicable_security_parameters(
+    url: &Url,
+    security: Security,
+) -> Result<(), ParseError> {
+    if security != Security::Reality
+        && ["pbk", "sid", "spx"]
+            .iter()
+            .any(|name| query_value(url, name).is_some())
+    {
+        return Err(ParseError::UnsupportedCapability("reality-parameter"));
+    }
+    if security != Security::Tls
+        && ["fp", "alpn", "allowInsecure", "allow_insecure"]
+            .iter()
+            .any(|name| query_value(url, name).is_some())
+    {
+        return Err(ParseError::UnsupportedCapability("tls-parameter"));
+    }
+    Ok(())
+}
+
 fn decoded_user(value: &str) -> Result<String, ParseError> {
     percent_decode_str(value)
         .decode_utf8()
@@ -870,28 +979,25 @@ fn normalize_sni(value: Option<String>) -> Result<Option<String>, ParseError> {
 fn normalize_path_name(value: Option<String>) -> Result<Option<String>, ParseError> {
     value
         .map(|value| {
-            if value.is_empty() {
-                return Ok("/".to_owned());
-            }
             if value.chars().any(char::is_control) {
                 return Err(ParseError::InvalidField("path"));
             }
-            if !value.starts_with('/') {
-                return Ok(value);
-            }
-            let mut parts = Vec::new();
-            for part in value.split('/') {
-                match part {
-                    "" | "." => {}
-                    ".." => {
-                        parts.pop();
-                    }
-                    value => parts.push(value),
-                }
-            }
-            Ok(format!("/{}", parts.join("/")))
+            Ok(value)
         })
         .transpose()
+}
+
+fn normalize_uuid(value: &str) -> Result<String, ParseError> {
+    if value.len() != 36 {
+        return Ok(value.to_owned());
+    }
+    if !value.bytes().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    }) {
+        return Err(ParseError::InvalidField("uuid"));
+    }
+    Ok(value.to_ascii_lowercase())
 }
 
 fn parse_bool(value: &str, default: bool) -> Result<bool, ParseError> {

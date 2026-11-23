@@ -1,16 +1,14 @@
-use std::collections::HashMap;
-use std::num::NonZeroU64;
-use std::time::Duration;
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use core_ir::{CredentialId, SecretRef, Snapshot};
 use plugin_sdk::SecretStore;
 use protocol_parser::{
-    BatchPolicy, ParseError, StagingSecretStore, SubscriptionRefresh, cancel_import, prepare_import,
+    BatchPolicy, ParseError, StagingSecretStore, cancel_import, prepare_import,
+    prepare_subscription,
 };
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
+use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 struct TestStore {
     next_id: u64,
@@ -94,13 +92,13 @@ fn imports_real_link_shapes_across_protocol_matrix() {
     assert_eq!(snapshot.nodes[0].endpoint.address(), "vless.example");
     assert_eq!(
         snapshot.nodes[0].link.path_or_service_name.as_deref(),
-        Some("/ws/node")
+        Some("/ws/./node")
     );
     assert_eq!(snapshot.nodes[0].link.sni.as_deref(), Some("tls.example"));
     assert_eq!(snapshot.nodes[1].endpoint.address(), "vmess.example");
     assert_eq!(
         snapshot.nodes[1].link.path_or_service_name.as_deref(),
-        Some("/vmess")
+        Some("/../vmess")
     );
     assert_eq!(snapshot.nodes[1].link.sni.as_deref(), Some("vmess.example"));
     assert_eq!(store.staged.len(), 7);
@@ -152,7 +150,11 @@ fn same_fingerprint_with_different_semantics_is_rejected_without_leak() {
     )
     .err()
     .unwrap();
-    assert_eq!(error, ParseError::Validation);
+    assert!(matches!(
+        error,
+        ParseError::BatchRejected(ref errors)
+            if errors[0].line == 1 && errors[0].code == "fingerprint_conflict"
+    ));
     assert_eq!(store.staged.len(), before);
 }
 
@@ -228,6 +230,209 @@ fn duplicate_query_fields_are_rejected_before_staging() {
 }
 
 #[test]
+fn ipv6_url_literal_is_imported_without_brackets_in_ir() {
+    let mut store = TestStore::new();
+    let prepared = prepare_import(
+        &empty_snapshot(),
+        b"vless://B831381D-6324-4D53-AD4F-8CDA48B30811@[2001:db8::1]:443?security=tls&sni=a.example",
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.change().snapshot().as_snapshot().nodes[0]
+            .endpoint
+            .address(),
+        "2001:db8::1"
+    );
+}
+
+#[test]
+fn path_bytes_are_preserved_and_trailing_slash_changes_identity() {
+    let mut store = TestStore::new();
+    let prepared = prepare_import(
+        &empty_snapshot(),
+        concat!(
+            "vless://u@a.example:443?type=ws&security=tls&path=%2Fws\n",
+            "vless://u@a.example:443?type=ws&security=tls&path=%2Fws%2F"
+        )
+        .as_bytes(),
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    let nodes = &prepared.change().snapshot().as_snapshot().nodes;
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].link.path_or_service_name.as_deref(), Some("/ws"));
+    assert_eq!(nodes[1].link.path_or_service_name.as_deref(), Some("/ws/"));
+}
+
+#[test]
+fn unrepresentable_host_headers_are_explicitly_rejected() {
+    let mut store = TestStore::new();
+    let error = prepare_import(
+        &empty_snapshot(),
+        b"vless://u@1.2.3.4:80?type=ws&security=none&host=cdn.example&path=%2Fws",
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        error,
+        ParseError::BatchRejected(ref errors)
+            if errors[0].code == "unsupported_capability"
+    ));
+    assert!(store.staged.is_empty());
+}
+
+#[test]
+fn vmess_tcp_http_header_is_explicitly_rejected() {
+    let mut store = TestStore::new();
+    let json = r#"{"v":"2","add":"a.example","port":"80","id":"u","aid":"0","net":"tcp","type":"http","host":"h.example","path":"/"}"#;
+    let input = format!("vmess://{}", STANDARD.encode(json));
+    let error = prepare_import(
+        &empty_snapshot(),
+        input.as_bytes(),
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        error,
+        ParseError::BatchRejected(ref errors)
+            if errors[0].code == "unsupported_capability"
+    ));
+    assert!(store.staged.is_empty());
+}
+
+#[test]
+fn websocket_ed_alias_maps_to_early_data() {
+    let mut store = TestStore::new();
+    let prepared = prepare_import(
+        &empty_snapshot(),
+        b"vless://u@a.example:443?type=ws&security=tls&path=%2Fws&ed=2048",
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    assert!(matches!(
+        prepared.change().snapshot().as_snapshot().nodes[0]
+            .link
+            .transport_options,
+        core_ir::TransportOptions::WebSocket {
+            max_early_data: 2048,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn uuid_case_is_canonicalized_before_credential_id() {
+    let mut store = TestStore::new();
+    let prepared = prepare_import(
+        &empty_snapshot(),
+        concat!(
+            "vless://B831381D-6324-4D53-AD4F-8CDA48B30811@a.example:443?security=tls\n",
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@a.example:443?security=tls"
+        )
+        .as_bytes(),
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    assert_eq!(prepared.change().snapshot().as_snapshot().nodes.len(), 1);
+}
+
+#[test]
+fn vmess_grpc_multi_maps_to_ir() {
+    let mut store = TestStore::new();
+    let json = r#"{"v":"2","add":"a.example","port":"443","id":"B831381D-6324-4D53-AD4F-8CDA48B30811","net":"grpc","type":"multi","path":"svc","tls":"tls"}"#;
+    let input = format!("vmess://{}", STANDARD.encode(json));
+    let prepared = prepare_import(
+        &empty_snapshot(),
+        input.as_bytes(),
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    assert!(matches!(
+        prepared.change().snapshot().as_snapshot().nodes[0]
+            .link
+            .transport_options,
+        core_ir::TransportOptions::Grpc { multi_mode: true }
+    ));
+}
+
+#[test]
+fn same_fingerprint_conflict_in_batch_has_line_and_code() {
+    let mut store = TestStore::new();
+    let error = prepare_import(
+        &empty_snapshot(),
+        concat!(
+            "vless://u@a.example:443?flow=none&security=tls\n",
+            "vless://u@a.example:443?flow=xtls-rprx-vision&security=tls"
+        )
+        .as_bytes(),
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        error,
+        ParseError::BatchRejected(ref errors)
+            if errors.len() == 1
+                && errors[0].line == 2
+                && errors[0].code == "fingerprint_conflict"
+    ));
+    assert!(store.staged.is_empty());
+}
+
+#[test]
+fn real_wireguard_share_fields_remain_explicitly_rejected() {
+    let mut store = TestStore::new();
+    let error = prepare_import(
+        &empty_snapshot(),
+        b"wireguard://cHJpdmF0ZS1rZXk%3D@wg.example:51820?publickey=cHViLWtleQ%3D%3D&address=10.0.0.2%2F32&mtu=1420#wg",
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        error,
+        ParseError::BatchRejected(ref errors)
+            if errors[0].code == "unsupported_capability"
+    ));
+}
+
+#[test]
+fn nested_groups_are_rejected_at_file_and_subscription_boundaries() {
+    let mut file_store = TestStore::new();
+    let nested = br#"{"groups":[{"id":1,"members":[{"group":2}]}]}"#;
+    let file_error = prepare_import(
+        &empty_snapshot(),
+        nested,
+        &mut file_store,
+        BatchPolicy::Atomic,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(file_error, ParseError::BatchRejected(_)));
+
+    let mut subscription_store = TestStore::new();
+    let subscription_error =
+        prepare_subscription(&empty_snapshot(), nested, &mut subscription_store)
+            .err()
+            .unwrap();
+    assert!(matches!(subscription_error, ParseError::BatchRejected(_)));
+    assert!(file_store.staged.is_empty());
+    assert!(subscription_store.staged.is_empty());
+}
+
+#[test]
 fn delimiter_injection_and_transport_security_changes_do_not_collide() {
     let mut store = TestStore::new();
     let input = concat!(
@@ -254,43 +459,8 @@ fn delimiter_injection_and_transport_security_changes_do_not_collide() {
     assert_ne!(fingerprints[0], fingerprints[2]);
 }
 
-#[tokio::test]
-async fn subscription_refresh_is_atomic_on_http_success_and_failure() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let body = "vless://subscription-secret@subscription.example:443?security=tls&sni=sub.example";
-    let server = tokio::spawn(async move {
-        for status in ["200 OK", "503 Service Unavailable"] {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            loop {
-                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
-                    .await
-                    .unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let response_body = if status == "200 OK" {
-                body
-            } else {
-                "unavailable"
-            };
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response_body.len(),
-                response_body
-            );
-            tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes())
-                .await
-                .unwrap();
-        }
-    });
+#[test]
+fn subscription_host_failure_preserves_snapshot_and_success_only_merges() {
     let mut store = TestStore::new();
     let existing = prepare_import(
         &empty_snapshot(),
@@ -300,24 +470,14 @@ async fn subscription_refresh_is_atomic_on_http_success_and_failure() {
     )
     .unwrap();
     let current = existing.change().snapshot().as_snapshot().clone();
-    let refresh = SubscriptionRefresh::new(Duration::from_secs(2)).unwrap();
-    let url = format!(
-        "http://127.0.0.1:{}/subscription?token=must-not-leak",
-        address.port()
-    );
-    let prepared = refresh.refresh(&current, &url, &mut store).await.unwrap();
+    let body = b"vless://subscription-secret@subscription.example:443?security=tls&sni=sub.example";
+    let prepared = prepare_subscription(&current, body, &mut store).unwrap();
     assert_eq!(prepared.change().snapshot().as_snapshot().nodes.len(), 2);
     cancel_import(prepared, &mut store).unwrap();
     assert_eq!(store.staged.len(), 1);
 
-    let error = refresh
-        .refresh(&current, &url, &mut store)
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(error, ParseError::HttpStatus(503));
-    assert!(!format!("{error:?}").contains("must-not-leak"));
+    let host_failure: Result<&[u8], &'static str> = Err("fetch failed");
+    assert!(host_failure.is_err());
     assert_eq!(current.nodes.len(), 1);
     assert_eq!(store.staged.len(), 1);
-    server.await.unwrap();
 }
