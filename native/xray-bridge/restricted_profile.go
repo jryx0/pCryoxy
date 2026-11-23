@@ -18,7 +18,6 @@ import (
 	"github.com/xtls/xray-core/proxy/freedom"
 	httpproxy "github.com/xtls/xray-core/proxy/http"
 	"github.com/xtls/xray-core/proxy/socks"
-	tunproxy "github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
@@ -221,12 +220,18 @@ func validateProfileInbounds(configs []*core.InboundHandlerConfig) error {
 		default:
 			return status.Error(codes.FailedPrecondition, "unsupported inbound proxy type")
 		}
+		if err := validatePlatformInboundType(proxyType); err != nil {
+			return err
+		}
 		proxySettings, err := cfg.GetProxySettings().GetInstance()
 		if err != nil {
 			return status.Error(codes.InvalidArgument, "invalid inbound proxy settings")
 		}
 		if !knownGeoFields(proxySettings.ProtoReflect()) {
 			return status.Error(codes.FailedPrecondition, "unknown inbound proxy field")
+		}
+		if err := validatePlatformInboundProxySettings(proxyType, proxySettings); err != nil {
+			return err
 		}
 		switch proxyType {
 		case profileInboundSocks:
@@ -236,10 +241,6 @@ func validateProfileInbounds(configs []*core.InboundHandlerConfig) error {
 		case profileInboundHTTP:
 			if _, ok := proxySettings.(*httpproxy.ServerConfig); !ok {
 				return status.Error(codes.InvalidArgument, "invalid HTTP inbound settings")
-			}
-		case profileInboundTUN:
-			if _, ok := proxySettings.(*tunproxy.Config); !ok {
-				return status.Error(codes.InvalidArgument, "invalid TUN inbound settings")
 			}
 		}
 
@@ -273,8 +274,8 @@ func validateProfileInbounds(configs []*core.InboundHandlerConfig) error {
 				}
 			}
 		}
-		if proxyType == profileInboundTUN && (sniffing == nil || !sniffing.GetEnabled()) {
-			return status.Error(codes.FailedPrecondition, "TUN inbound requires sniffing to route by domain")
+		if err := validatePlatformInboundSniffing(proxyType, sniffing); err != nil {
+			return err
 		}
 		if stream := receiver.GetStreamSettings(); stream != nil &&
 			(len(stream.GetTcpmasks()) != 0 || len(stream.GetUdpmasks()) != 0) {
@@ -286,10 +287,9 @@ func validateProfileInbounds(configs []*core.InboundHandlerConfig) error {
 			if !isLoopbackListenAddress(receiver.GetListen()) {
 				return status.Error(codes.FailedPrecondition, "SOCKS and HTTP inbounds must listen on 127.0.0.1 or ::1")
 			}
-		case profileInboundTUN:
-			if receiver.GetListen() != nil || receiver.GetPortList() != nil && len(receiver.GetPortList().GetRange()) != 0 {
-				return status.Error(codes.FailedPrecondition, "TUN inbound cannot configure a listener address or port")
-			}
+		}
+		if err := validatePlatformInboundReceiver(proxyType, receiver); err != nil {
+			return err
 		}
 	}
 	return nil

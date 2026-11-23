@@ -21,7 +21,6 @@ import (
 	"github.com/xtls/xray-core/proxy/freedom"
 	httpproxy "github.com/xtls/xray-core/proxy/http"
 	"github.com/xtls/xray-core/proxy/socks"
-	tunproxy "github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport/internet"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -128,7 +127,7 @@ func TestValidateRestrictedProfileRejectsAmbiguousGeoMetadata(t *testing.T) {
 	}
 }
 
-func TestValidateRestrictedProfileAllowsWhitelistedInboundsAndRouteOutbounds(t *testing.T) {
+func TestValidateRestrictedProfileAllowsLoopbackInboundsAndRouteOutbounds(t *testing.T) {
 	config := profileTestConfig()
 	sniffing := &proxyman.SniffingConfig{Enabled: true, RouteOnly: true, DestinationOverride: []string{"http", "tls"}}
 	receiver := func(listen *xnet.IPOrDomain) *serial.TypedMessage {
@@ -137,7 +136,6 @@ func TestValidateRestrictedProfileAllowsWhitelistedInboundsAndRouteOutbounds(t *
 	config.Inbound = []*core.InboundHandlerConfig{
 		{Tag: "socks", ReceiverSettings: receiver(loopbackAddress([]byte{127, 0, 0, 1})), ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{})},
 		{Tag: "http", ReceiverSettings: receiver(loopbackAddress([]byte{127, 0, 0, 1})), ProxySettings: serial.ToTypedMessage(&httpproxy.ServerConfig{})},
-		{Tag: "tun", ReceiverSettings: receiver(nil), ProxySettings: serial.ToTypedMessage(&tunproxy.Config{})},
 	}
 	config.Outbound = []*core.OutboundHandlerConfig{
 		{Tag: "direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
@@ -155,7 +153,7 @@ func TestValidateRestrictedProfileAllowsWhitelistedInboundsAndRouteOutbounds(t *
 	}
 }
 
-func TestValidateRestrictedProfileSniffingRequirements(t *testing.T) {
+func TestValidateRestrictedProfileLoopbackSniffingRequirements(t *testing.T) {
 	tests := []struct {
 		name        string
 		proxyType   string
@@ -164,10 +162,8 @@ func TestValidateRestrictedProfileSniffingRequirements(t *testing.T) {
 	}{
 		{name: "socks-disabled", proxyType: profileInboundSocks},
 		{name: "http-disabled", proxyType: profileInboundHTTP, sniffing: &proxyman.SniffingConfig{}},
-		{name: "tun-disabled", proxyType: profileInboundTUN, wantFailure: true},
 		{name: "socks-route-only", proxyType: profileInboundSocks, sniffing: &proxyman.SniffingConfig{Enabled: true, RouteOnly: true, DestinationOverride: []string{"tls"}}},
 		{name: "socks-route-only-false", proxyType: profileInboundSocks, sniffing: &proxyman.SniffingConfig{Enabled: true, DestinationOverride: []string{"tls"}}, wantFailure: true},
-		{name: "tun-route-only-false", proxyType: profileInboundTUN, sniffing: &proxyman.SniffingConfig{Enabled: true, DestinationOverride: []string{"tls"}}, wantFailure: true},
 		{name: "enabled-empty-override", proxyType: profileInboundHTTP, sniffing: &proxyman.SniffingConfig{Enabled: true, RouteOnly: true}, wantFailure: true},
 		{name: "fakedns-override", proxyType: profileInboundSocks, sniffing: &proxyman.SniffingConfig{Enabled: true, RouteOnly: true, DestinationOverride: []string{"fakedns"}}, wantFailure: true},
 		{name: "sniffing-exclusions", proxyType: profileInboundHTTP, sniffing: &proxyman.SniffingConfig{Enabled: true, RouteOnly: true, DestinationOverride: []string{"http"}, DomainsExcluded: []*geodata.DomainRule{{Value: &geodata.DomainRule_Custom{Custom: &geodata.Domain{Type: geodata.Domain_Full, Value: "excluded.example"}}}}}, wantFailure: true},
@@ -185,8 +181,6 @@ func TestValidateRestrictedProfileSniffingRequirements(t *testing.T) {
 			case profileInboundHTTP:
 				proxySettings = serial.ToTypedMessage(&httpproxy.ServerConfig{})
 				listen = loopbackAddress([]byte{127, 0, 0, 1})
-			case profileInboundTUN:
-				proxySettings = serial.ToTypedMessage(&tunproxy.Config{})
 			default:
 				t.Fatalf("unknown test inbound %q", test.proxyType)
 			}
