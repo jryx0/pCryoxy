@@ -604,6 +604,18 @@ func TestValidateRestrictedProfileRejectsUnmanagedInboundAndDNSWithoutMutation(t
 				config.App = append(config.App, &serial.TypedMessage{Type: "xray.app.dns.fakedns.FakeDnsPool"})
 			},
 		},
+		{
+			name: "policy-app",
+			mutate: func(config *core.Config) {
+				config.App = append(config.App, &serial.TypedMessage{Type: "xray.app.policy.Config"})
+			},
+		},
+		{
+			name: "stats-app",
+			mutate: func(config *core.Config) {
+				config.App = append(config.App, &serial.TypedMessage{Type: "xray.app.stats.Config"})
+			},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
