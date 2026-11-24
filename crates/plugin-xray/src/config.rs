@@ -326,6 +326,15 @@ fn build_node_outbound<S: SecretStore>(node: &Node, secrets: &S) -> Result<Value
     let tag = format!("node/{}", node.id.0);
     let address = node.endpoint.address();
     let port = node.endpoint.port().get();
+    if matches!(
+        &node.options,
+        ProtocolOptions::Hysteria2(_) | ProtocolOptions::Masque(_)
+    ) && (node.link.transport != Transport::Native
+        || !matches!(&node.link.transport_options, TransportOptions::Native))
+    {
+        return Err(BuildError::node(node, "non-native-transport"));
+    }
+    validate_tls_security(node)?;
     let settings = match &node.options {
         ProtocolOptions::Vless(options) => {
             let id = read_node_credential(node, secrets)?;
@@ -442,6 +451,31 @@ fn build_node_outbound<S: SecretStore>(node: &Node, secrets: &S) -> Result<Value
             })
         }
         ProtocolOptions::Masque(options) => {
+            match (&node.link.security, &node.link.security_options) {
+                (core_ir::Security::Tls, SecurityOptions::Tls(_)) => {}
+                (core_ir::Security::Reality, _) => {
+                    return Err(BuildError::node(node, "masque-reality-unsupported"));
+                }
+                _ => return Err(BuildError::node(node, "masque-none-security")),
+            }
+            if node
+                .link
+                .final_mask
+                .as_ref()
+                .is_some_and(|masks| !masks.is_empty())
+            {
+                return Err(BuildError::node(node, "masque-finalmask"));
+            }
+            if let Some(path) = node.link.path_or_service_name.as_deref()
+                && !path.is_empty()
+                && (!path.starts_with('/')
+                    || path.len() > 2048
+                    || !path
+                        .bytes()
+                        .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'#'))
+            {
+                return Err(BuildError::node(node, "masque-path"));
+            }
             let (user, pass) = match options.authentication {
                 MasqueAuthentication::Legacy => {
                     return Err(BuildError::node(node, "masque-reentry-required"));
@@ -485,31 +519,32 @@ fn build_node_outbound<S: SecretStore>(node: &Node, secrets: &S) -> Result<Value
             .as_object_mut()
             .unwrap()
             .remove("_pass");
-        let mut stream = build_stream_settings(node, secrets)?;
-        stream["masqueSettings"] = json!({
+        let mut stream = json!({ "network": "masque" });
+        build_security_settings(node, &mut stream)?;
+        let mut settings = json!({
             "user": user,
             "pass": pass,
-            "host": node.link.sni,
-            "path": node.link.path_or_service_name
+            "host": node.link.sni
         });
-        stream["network"] = json!("masque");
-        stream
-            .as_object_mut()
-            .expect("stream settings are an object")
-            .remove("rawSettings");
+        if let Some(path) = node.link.path_or_service_name.as_deref()
+            && !path.is_empty()
+        {
+            settings["path"] = json!(path);
+        }
+        stream["masqueSettings"] = settings;
         outbound["streamSettings"] = stream;
     } else if let ProtocolOptions::Hysteria2(options) = &node.options {
         let auth = read_node_credential(node, secrets)?;
-        let mut stream = build_stream_settings(node, secrets)?;
-        stream["network"] = json!("hysteria");
+        let mut stream = json!({ "network": "hysteria" });
+        build_security_settings(node, &mut stream)?;
         stream["hysteriaSettings"] = json!({
             "version": 2,
             "auth": auth
         });
-        stream
-            .as_object_mut()
-            .expect("stream settings are an object")
-            .remove("rawSettings");
+        if let Some(masks) = &node.link.final_mask {
+            let (tcp, udp) = build_final_masks(node, masks, secrets)?;
+            stream["finalmask"] = json!({ "tcp": tcp, "udp": udp });
+        }
         if options.congestion_control == CongestionControl::Bbr {
             if stream.get("finalmask").is_none() {
                 stream["finalmask"] = json!({});
@@ -608,15 +643,23 @@ fn build_stream_settings<S: SecretStore>(node: &Node, secrets: &S) -> Result<Val
         }
         TransportOptions::Quic => return Err(BuildError::node(node, "removed-quic-transport")),
     }
+    build_security_settings(node, &mut stream)?;
+    if let Some(masks) = &node.link.final_mask {
+        let (tcp, udp) = build_final_masks(node, masks, secrets)?;
+        stream["finalmask"] = json!({ "tcp": tcp, "udp": udp });
+    }
+    Ok(stream)
+}
+
+fn build_security_settings(node: &Node, stream: &mut Value) -> Result<(), BuildError> {
+    validate_tls_security(node)?;
     match &node.link.security_options {
         SecurityOptions::None => {
             stream["security"] = json!("none");
         }
         SecurityOptions::Tls(options) => {
             stream["security"] = json!("tls");
-            let mut settings = json!({
-                "allowInsecure": options.allow_insecure
-            });
+            let mut settings = json!({});
             if let Some(name) = &node.link.sni {
                 settings["serverName"] = json!(name);
             }
@@ -643,11 +686,15 @@ fn build_stream_settings<S: SecretStore>(node: &Node, secrets: &S) -> Result<Val
             stream["realitySettings"] = settings;
         }
     }
-    if let Some(masks) = &node.link.final_mask {
-        let (tcp, udp) = build_final_masks(node, masks, secrets)?;
-        stream["finalmask"] = json!({ "tcp": tcp, "udp": udp });
+    Ok(())
+}
+
+fn validate_tls_security(node: &Node) -> Result<(), BuildError> {
+    if matches!(&node.link.security_options, SecurityOptions::Tls(options) if options.allow_insecure)
+    {
+        return Err(BuildError::node(node, "allow_insecure"));
     }
-    Ok(stream)
+    Ok(())
 }
 
 fn build_final_masks<S: SecretStore>(
@@ -1480,6 +1527,21 @@ mod tests {
         }
     }
 
+    fn masque_node() -> Node {
+        let mut node = hysteria_node(CongestionControl::Bbr, None);
+        node.protocol = Protocol::Masque;
+        node.options = ProtocolOptions::Masque(core_ir::MasqueOptions {
+            congestion_control: CongestionControl::Bbr,
+            authentication: MasqueAuthentication::Basic {
+                user: SecretRef(1),
+                pass: SecretRef(2),
+            },
+            remote_dns: Vec::new(),
+        });
+        node.link.sni = Some("example.invalid".to_owned());
+        node
+    }
+
     fn node_rule(id: u64, node: u64) -> core_ir::RoutingRule {
         core_ir::RoutingRule {
             id: core_ir::RuleId(id),
@@ -1617,10 +1679,205 @@ mod tests {
             build_node_outbound(&hysteria_node(CongestionControl::Bbr, None), &DummySecrets)
                 .unwrap();
         assert_eq!(outbound["streamSettings"]["security"], "tls");
-        assert_eq!(
-            outbound["streamSettings"]["tlsSettings"]["allowInsecure"],
-            false
+        assert!(
+            outbound["streamSettings"]["tlsSettings"]
+                .get("allowInsecure")
+                .is_none()
         );
+    }
+
+    #[test]
+    fn native_protocol_streams_have_only_allowed_keys() {
+        for (node, expected) in [
+            (
+                hysteria_node(CongestionControl::Bbr, None),
+                vec![
+                    "finalmask",
+                    "hysteriaSettings",
+                    "network",
+                    "security",
+                    "tlsSettings",
+                ],
+            ),
+            (
+                masque_node(),
+                vec!["masqueSettings", "network", "security", "tlsSettings"],
+            ),
+        ] {
+            let outbound = build_node_outbound(&node, &DummySecrets).unwrap();
+            let keys = outbound["streamSettings"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(keys, expected.into_iter().collect());
+        }
+    }
+
+    #[test]
+    fn native_protocols_reject_non_native_transport_options() {
+        for mut node in [hysteria_node(CongestionControl::Bbr, None), masque_node()] {
+            for (transport, options) in [
+                (
+                    Transport::WebSocket,
+                    TransportOptions::WebSocket {
+                        max_early_data: 0,
+                        early_data_header: None,
+                    },
+                ),
+                (
+                    Transport::XHttp,
+                    TransportOptions::XHttp {
+                        mode: core_ir::XHttpMode::Auto,
+                        keep_alive_period_ms: None,
+                    },
+                ),
+                (Transport::HttpUpgrade, TransportOptions::HttpUpgrade),
+                (
+                    Transport::Grpc,
+                    TransportOptions::Grpc { multi_mode: false },
+                ),
+                (Transport::Native, TransportOptions::Raw),
+            ] {
+                node.link.transport = transport;
+                node.link.transport_options = options;
+                let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
+                assert!(matches!(
+                    error,
+                    BuildError::UnsupportedConfiguration(NodeId(9), "non-native-transport")
+                ));
+                assert_eq!(
+                    error.to_string(),
+                    "node 9: unsupported field non-native-transport"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allow_insecure_is_rejected_without_rewriting() {
+        for mut node in [hysteria_node(CongestionControl::Bbr, None), masque_node()] {
+            let SecurityOptions::Tls(options) = &mut node.link.security_options else {
+                panic!("expected TLS");
+            };
+            options.allow_insecure = true;
+            let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
+            assert!(matches!(
+                error,
+                BuildError::UnsupportedConfiguration(NodeId(9), "allow_insecure")
+            ));
+            assert_eq!(
+                error.to_string(),
+                "node 9: unsupported field allow_insecure"
+            );
+        }
+        for options in [
+            ProtocolOptions::Trojan,
+            ProtocolOptions::Vless(core_ir::VlessOptions {
+                flow: VlessFlow::None,
+                encryption: VlessEncryption::None,
+            }),
+        ] {
+            let mut node = hysteria_node(CongestionControl::Bbr, None);
+            node.protocol = options.protocol();
+            node.options = options;
+            let SecurityOptions::Tls(options) = &mut node.link.security_options else {
+                panic!("expected TLS");
+            };
+            options.allow_insecure = true;
+            let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
+            assert!(matches!(
+                error,
+                BuildError::UnsupportedConfiguration(NodeId(9), "allow_insecure")
+            ));
+            assert_eq!(
+                error.to_string(),
+                "node 9: unsupported field allow_insecure"
+            );
+        }
+    }
+
+    #[test]
+    fn masque_requires_tls_and_rejects_finalmask() {
+        let mut node = masque_node();
+        for (security, options, field) in [
+            (
+                core_ir::Security::None,
+                SecurityOptions::None,
+                "masque-none-security",
+            ),
+            (
+                core_ir::Security::Reality,
+                SecurityOptions::Reality(core_ir::RealityOptions {
+                    public_key: [0; 32],
+                    short_id: Vec::new(),
+                    spider_x: None,
+                }),
+                "masque-reality-unsupported",
+            ),
+        ] {
+            node.link.security = security;
+            node.link.security_options = options;
+            let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
+            assert!(matches!(
+                &error,
+                BuildError::UnsupportedConfiguration(NodeId(9), actual) if *actual == field
+            ));
+            assert_eq!(
+                error.to_string(),
+                format!("node 9: unsupported field {field}")
+            );
+        }
+        let mut node = masque_node();
+        node.link.final_mask = Some(vec![FinalMaskOption::None]);
+        let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
+        assert!(matches!(
+            error,
+            BuildError::UnsupportedConfiguration(NodeId(9), "masque-finalmask")
+        ));
+    }
+
+    #[test]
+    fn masque_path_is_validated_and_default_is_omitted() {
+        let mut node = masque_node();
+        let default = build_node_outbound(&node, &DummySecrets).unwrap();
+        assert!(
+            default["streamSettings"]["masqueSettings"]
+                .get("path")
+                .is_none()
+        );
+        assert_eq!(
+            default["streamSettings"]["tlsSettings"]["serverName"],
+            "example.invalid"
+        );
+        node.link.path_or_service_name = Some(String::new());
+        let empty = build_node_outbound(&node, &DummySecrets).unwrap();
+        assert!(
+            empty["streamSettings"]["masqueSettings"]
+                .get("path")
+                .is_none()
+        );
+        for valid in ["/".to_owned(), format!("/{}", "a".repeat(2047))] {
+            node.link.path_or_service_name = Some(valid.clone());
+            let outbound = build_node_outbound(&node, &DummySecrets).unwrap();
+            assert_eq!(outbound["streamSettings"]["masqueSettings"]["path"], valid);
+        }
+        for invalid in [
+            "relative".to_owned(),
+            "/with space".to_owned(),
+            "/fragment#x".to_owned(),
+            "/é".to_owned(),
+            format!("/{}", "a".repeat(2048)),
+        ] {
+            node.link.path_or_service_name = Some(invalid);
+            let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
+            assert!(matches!(
+                error,
+                BuildError::UnsupportedConfiguration(NodeId(9), "masque-path")
+            ));
+            assert_eq!(error.to_string(), "node 9: unsupported field masque-path");
+        }
     }
 
     #[test]
