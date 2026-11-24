@@ -1,0 +1,164 @@
+# PC-07 支持矩阵（预验，未结卡）
+
+固定核心：Xray 26.11.9，`676eaf66f8f05d4d558ee7a74b4736623d3feeb9`，
+二进制 SHA-256 `5517dabd65eb2ef3ae829584813b0bad26c88b3ec31a15efc12896d69b455e7d`。
+所有核心实跑证据仅来自 Linux WSL；Windows、Android 的核心连接均未取证。
+经桥 prepare 和经桥连接均为**待 PC-04c**，不可从核心直跑推断。
+
+## 三维组合
+
+各格表示**实际连接栏**，不是协议支持承诺。`U` 为未取证且缺该组合夹具；
+`R` 为生成阶段拒绝，不表示缺夹具是唯一原因；`D` 为核心配置直接拒绝，
+不表示已经做过本组合端到端测试。`P` 后缀指下表对应的核心直跑测试。
+所有 `U` 的解析、生成和 `run -test` 逐组合均未取证，不能当作通过。
+所有 `R` 的生成拒绝证据为 `native_protocols_reject_non_native_transport_options`、
+`hysteria2_none_security_is_rejected`、`hysteria2_reality_security_is_rejected`、
+`masque_requires_tls_and_rejects_finalmask`；并非经桥测试。
+核心的 REALITY 限制见固定核心 `infra/conf/transport_internet.go:117-120`。
+两种 native 协议必须为 `Native`（含 transport options），其他传输在生成时拒绝，
+因核心实际使用原生传输而不读取其他传输设置。
+
+| 协议 | 传输 | none | tls | reality |
+|---|---|---|---|---|
+| VLESS | raw | 核心直跑预验（V-R） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VLESS | ws | 核心直跑预验（V-W） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| VLESS | xhttp | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VLESS | httpupgrade | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| VLESS | grpc | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VLESS Vision | raw | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VLESS Vision | ws | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| VLESS Vision | xhttp | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VLESS Vision | httpupgrade | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| VLESS Vision | grpc | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VLESS Encryption | raw | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VLESS Encryption | ws | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| VLESS Encryption | xhttp | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VLESS Encryption | httpupgrade | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| VLESS Encryption | grpc | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VMess | raw | 核心直跑预验（M-R） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VMess | ws | 核心直跑预验（M-W） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| VMess | xhttp | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| VMess | httpupgrade | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| VMess | grpc | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Trojan | raw | 核心直跑预验（T-R） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Trojan | ws | 核心直跑预验（T-W） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| Trojan | xhttp | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Trojan | httpupgrade | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| Trojan | grpc | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Shadowsocks | raw | 核心直跑预验（S-R） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Shadowsocks | ws | 核心直跑预验（S-W） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| Shadowsocks | xhttp | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Shadowsocks | httpupgrade | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| Shadowsocks | grpc | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Shadowsocks 2022 | raw | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Shadowsocks 2022 | ws | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| Shadowsocks 2022 | xhttp | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Shadowsocks 2022 | httpupgrade | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| Shadowsocks 2022 | grpc | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| Hysteria2 | raw | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| Hysteria2 | ws | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| Hysteria2 | xhttp | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| Hysteria2 | httpupgrade | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| Hysteria2 | grpc | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| Hysteria2 | native | 未通过／缺夹具（R） | 未通过／缺夹具（H） | 未通过／缺夹具（R） |
+| WireGuard | raw | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| WireGuard | ws | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| WireGuard | xhttp | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| WireGuard | httpupgrade | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（D） |
+| WireGuard | grpc | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| WireGuard | native | 未通过／缺夹具（U） | 未通过／缺夹具（U） | 未通过／缺夹具（U） |
+| MASQUE | raw | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| MASQUE | ws | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| MASQUE | xhttp | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| MASQUE | httpupgrade | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| MASQUE | grpc | 未通过／缺夹具（R） | 未通过／缺夹具（R） | 未通过／缺夹具（R） |
+| MASQUE | native | 未通过／缺夹具（R） | 未通过／缺夹具（U） | 未通过／缺夹具（R） |
+
+### 栏位证据
+
+| 格 | 解析 | 生成 | 核心 run -test | 桥 prepare | 实际连接 / 平台 |
+|---|---|---|---|---|---|
+| V-R / V-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 待 PC-04c | 核心直跑预验：`vless_raw` / `vless_websocket`；Linux |
+| M-R / M-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 待 PC-04c | 核心直跑预验：`vmess_raw` / `vmess_websocket`；Linux |
+| T-R / T-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 待 PC-04c | 核心直跑预验：`trojan_raw` / `trojan_websocket`；Linux |
+| S-R / S-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 待 PC-04c | 核心直跑预验：`shadowsocks_raw` / `shadowsocks_websocket`，chacha20-poly1305；Linux |
+| H | `hy2://` 有解析测试；该组合未逐项取证 | `hysteria2_tls_security_is_preserved` | 核心直跑预验（当前完整启动配置） | 待 PC-04c | 未通过／缺夹具：原始生成配置使用内建 CA，不能信任临时证书；Linux |
+| U | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；Linux、Windows、Android |
+| R | 未通过／缺夹具（该组合未逐项取证） | 通过（拒绝，见上列测试） | 不适用：生成拒绝 | 待 PC-04c | 未通过／缺夹具（生成拒绝）；所有平台 |
+| D | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（核心明确拒绝） | 待 PC-04c | 未通过／缺夹具；所有平台 |
+
+`hysteria2_tls_with_fixture_trust_override` 是另行诊断：夹具在客户端生成配置
+的 TLS 设置中加入 `useSystemCA=true` 并用临时公有证书配置该进程的
+`SSL_CERT_FILE`，完成一个字节往返。这**不是原始生成配置**，不能填成 H 格通过。
+证书私钥、协议凭据只存在内存和子进程 stdin，不持久化；临时公有证书在退出时删除。
+其余八项不修改生成配置，服务端 freedom 仅放行回环 echo 端口；
+`run -test` 与真实请求均在测试中分别执行。日志见
+`~/.agent-tools/run/pc07/logs/local-interop-final.log`。
+H 的完整启动配置 `~/.agent-tools/run/pc07/logs/hy-new-generated.json`
+SHA-256 为 `bbf6f768f4cd15e1888d239837fac88e992bacc35cdf73433b8908f375a25db5`；
+`xray run -c <该配置> -test` 退出 0，输出 `Configuration OK.`，日志为
+`~/.agent-tools/run/pc07/logs/hy-new-core-test.log`。它只证明构造，不证明连接。
+探测监听后释放端口再启动核心存在小概率端口竞争，失败会显式报错。
+
+## 输入与限制
+
+- `imports_supported_link_shapes_across_protocol_matrix` 覆盖 VLESS/ws/tls、
+  VMess/ws/tls、Trojan/grpc/tls、Shadowsocks/raw 和 Hysteria2/native/tls
+  的示例解析，不代表它们其他组合的连接结果。
+- WireGuard、MASQUE：解析为**高级入口（待 PC-14/15）**；分享链接被
+  `wireguard_and_masque_links_are_rejected_before_staging` 明确拒绝。
+- FinalMask：**无输入入口**（高级入口待 PC-14/15），不得视为连接通过。
+- Hysteria2 的 parser 仍接受 `type=ws` 等通用传输输入，但生成侧拒绝；
+  MASQUE 链接入口整体拒绝。MASQUE 手工 IR 的 path 保留：非空须以 `/` 开头、
+  1–2048 ASCII 可见字节且不含 `#`；缺省省略，由核心决定默认值。
+  节点详情未来显示「默认：/.well-known/masque/ip/*/*/」。
+- `hy2` 的 `insecure=1`、VLESS/Trojan 的 `allowInsecure=1` 可在导入阶段
+  接受，但生成阶段明确拒绝；`allow_insecure=false` 不输出 `allowInsecure`，
+  不转换成证书固定。测试：`allow_insecure_is_rejected_without_rewriting`。
+- MASQUE 非空 FinalMask 明确拒绝；none 和 reality 分别报
+  `masque-none-security` 和 `masque-reality-unsupported`。None 由核心
+  `proxy/masque/client.go:66-68` 明确拒绝；Reality 则先由
+  `infra/conf/transport_internet.go:117-120` 限制传输而拒绝。
+- WireGuard 尚未实现受控服务端密钥、地址和路由夹具；MASQUE 尚未实现受控
+  CONNECT-IP 服务端和地址路由夹具。两者不以「待 PC-04c」代替缺夹具。
+
+## 其他能力
+
+| 能力 | 解析 / 输入 | 生成 | 核心 run -test | 桥 prepare | 实际连接 / 平台 |
+|---|---|---|---|---|---|
+| sniffing route-only | 无输入入口（构建上下文） | 通过：`tun_inbound_is_platform_gated_and_requires_route_only_sniffing` | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| freedom 显式直连 | 无输入入口（路由 IR） | 通过：`system_outbounds_place_blackhole_before_freedom` | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| 本地 DNS / DNS 出站 | 无输入入口（构建上下文） | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| TCP fragment | 无输入入口 | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| TCP sudoku | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| TCP xmc | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| UDP mkcp aes128gcm | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| UDP mkcp header | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| UDP mkcp original | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| UDP noise | 无输入入口 | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| UDP salamander | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| UDP salamander Gecko | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| UDP sudoku | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| Windows TUN | 无输入入口 | 通过（拒绝）：`tun_inbound_is_platform_gated_and_requires_route_only_sniffing` | 不适用 | 待 PC-04c | 未通过／缺夹具；P0 Windows 使用系统代理 |
+
+`待接口` 指未批准或未实施的 IR 契约；此版本相关 IR 已批准且已实施，不能将缺夹具写成待接口。
+
+## 本轮验证
+
+- Windows 原生 Git Bash，`cargo fmt --all --check`、`cargo clippy --workspace
+  --all-targets --locked --offline -- -D warnings`、`cargo test --workspace --locked
+  --offline` 均退出 0。测试为 106 passed、0 failed、13 ignored；其中 9 项为
+  `local_interop`，需要显式指定固定核心并执行 ignored。另 4 项属于 secure-store：
+  `concurrent_process_child` 由 `actual_cross_process_provisioning_and_commits_survive_test_cleanup`
+  调用，`restart_child` 由 `actual_windows_large_secret_restart_hmac_and_staging`
+  调用，`w5_write_own` 和 `w5_read_foreign` 仅用于 W5 跨账户测试。
+- Linux WSL，`cargo fmt --all --check` 和 `cargo clippy --workspace --exclude
+  pcryoxy-app --all-targets --locked --offline -- -D warnings` 均退出 0。
+  `cargo test --workspace --exclude pcryoxy-app --locked --offline` 退出 101：
+  在 Windows 挂载中 secure-store 3 个权限测试失败，其他已运行测试 90 passed、
+  12 ignored；失败后未运行的目标不计入。将工作目录切到用户私有 ext4 目录，
+  执行同一已构建的 secure-store 测试二进制，得到 4 passed、0 failed、3 ignored；不能
+  把补充测试替代为原工作区命令通过。
+- Windows 全工作区和 Linux 允许的工作区测试均包含 PC-06 parser 23 个测试；
+  Linux 排除 `pcryoxy-app` 的原因是它引入 GTK/WebKit 系统依赖，按 `01c29be`
+  不安装系统包。持久日志位于 `~/.agent-tools/run/pc07/logs/native-*`。
