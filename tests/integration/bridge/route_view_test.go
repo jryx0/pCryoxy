@@ -55,7 +55,10 @@ func TestPC04GeoOverrideAndRetiredView(t *testing.T) {
 	oldRoot, newRoot := pc04GeoRoot(t, "before.invalid", 1), pc04GeoRoot(t, "after.invalid", 2)
 	config := &Config{BalancingRule: []*BalancingRule{{Tag: "pool", Strategy: "roundrobin", OutboundSelector: []string{"rr"}}}, Rule: []*RoutingRule{{RuleTag: "geo", TargetTag: &RoutingRule_BalancingTag{BalancingTag: "pool"}, Domain: []*geodata.DomainRule{{Value: &geodata.DomainRule_Geosite{Geosite: &geodata.GeoSiteRule{File: "geosite.dat", Code: "TEST"}}}}, Ip: []*geodata.IPRule{{Value: &geodata.IPRule_Geoip{Geoip: &geodata.GeoIPRule{File: "geoip.dat", Code: "TEST"}}}}}}}
 	r := new(Router)
-	if err := r.initWithGeoRoot(context.Background(), config, nil, &luaRouteOutboundManager{}, nil, oldRoot); err != nil {
+	if err := r.initWithGeoRoot(context.Background(), config, nil, newLuaRouteOutboundManager(config), nil, oldRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.BindOutboundHandlers(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
@@ -191,7 +194,10 @@ func TestPC04RetiredGeoSnapshotReleasedAfterLastReader(t *testing.T) {
 		}},
 	}
 	r := new(Router)
-	if err := r.initWithGeoRoot(context.Background(), config, nil, &luaRouteOutboundManager{}, nil, oldRoot); err != nil {
+	if err := r.initWithGeoRoot(context.Background(), config, nil, newLuaRouteOutboundManager(config), nil, oldRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.BindOutboundHandlers(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })

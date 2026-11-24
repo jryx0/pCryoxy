@@ -48,7 +48,8 @@ func validateProfileRoutes(c *router.Config, bootstrap bool) error {
 		}
 	}
 	for _, b := range c.GetBalancingRule() {
-		if b == nil || b.GetStrategySettings() != nil || (b.GetStrategy() != "" && b.GetStrategy() != "random" && b.GetStrategy() != "roundrobin") {
+		if b == nil || b.GetFallbackTag() != "" || b.GetStrategySettings() != nil ||
+			(b.GetStrategy() != "" && b.GetStrategy() != "random" && b.GetStrategy() != "roundrobin") {
 			return status.Error(codes.InvalidArgument, "profile allows only simple random/roundrobin balancing")
 		}
 	}

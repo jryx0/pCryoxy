@@ -202,6 +202,31 @@ func TestValidateRestrictedProfileAllowsLoopbackInboundsAndRouteOutbounds(t *tes
 	}
 }
 
+func TestValidateProfileRoutesRejectsScriptsAndFallbackTags(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *router.Config
+	}{
+		{
+			name:   "router script",
+			config: &router.Config{Script: "function HandleRoute() return 'unsafe' end"},
+		},
+		{
+			name: "fallback tag",
+			config: &router.Config{BalancingRule: []*router.BalancingRule{{
+				Tag: "pool", FallbackTag: "node/missing",
+			}}},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := validateProfileRoutes(test.config, false); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("configuration was not rejected as invalid: %v", err)
+			}
+		})
+	}
+}
+
 func TestValidateRestrictedProfileDefaultReject(t *testing.T) {
 	tests := []struct {
 		name      string

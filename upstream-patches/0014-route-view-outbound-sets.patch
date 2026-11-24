@@ -1,0 +1,1339 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 809b44e..5fea410 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -478,6 +478,9 @@ func outboundForDispatch(ctx context.Context, manager outbound.Manager, tag stri
+ 			return snapshot.OutboundHandler(tag)
+ 		}
+ 	}
++	if !isBootstrapOutbound(tag) {
++		return nil
++	}
+ 	return manager.GetHandler(tag)
+ }
+ 
+@@ -489,7 +492,15 @@ func defaultOutboundForDispatch(ctx context.Context, manager outbound.Manager) o
+ 			return snapshot.DefaultOutboundHandler()
+ 		}
+ 	}
+-	return manager.GetDefaultHandler()
++	handler := manager.GetDefaultHandler()
++	if handler == nil || !isBootstrapOutbound(handler.Tag()) {
++		return nil
++	}
++	return handler
++}
++
++func isBootstrapOutbound(tag string) bool {
++	return tag == "sys/reject" || tag == "sys/direct"
+ }
+ 
+ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+diff --git a/app/dispatcher/default_route_view_test.go b/app/dispatcher/default_route_view_test.go
+index 17ced09..d0ce848 100644
+--- a/app/dispatcher/default_route_view_test.go
++++ b/app/dispatcher/default_route_view_test.go
+@@ -25,15 +25,16 @@ func (*dispatchViewTestHandler) ProxySettings() *serial.TypedMessage       { ret
+ 
+ type dispatchViewTestManager struct {
+ 	outbound.Manager
+-	current outbound.Handler
++	handlers       map[string]outbound.Handler
++	defaultHandler outbound.Handler
+ }
+ 
+-func (m *dispatchViewTestManager) GetHandler(string) outbound.Handler {
+-	return m.current
++func (m *dispatchViewTestManager) GetHandler(tag string) outbound.Handler {
++	return m.handlers[tag]
+ }
+ 
+ func (m *dispatchViewTestManager) GetDefaultHandler() outbound.Handler {
+-	return m.current
++	return m.defaultHandler
+ }
+ 
+ type dispatchViewTestScope struct {
+@@ -51,7 +52,7 @@ func (s dispatchViewTestScope) DefaultOutboundHandler() outbound.Handler {
+ func TestPC04DispatcherUsesPinnedOutboundHandlers(t *testing.T) {
+ 	pinned := &dispatchViewTestHandler{tag: "direct"}
+ 	current := &dispatchViewTestHandler{tag: "replacement"}
+-	manager := &dispatchViewTestManager{current: current}
++	manager := &dispatchViewTestManager{handlers: map[string]outbound.Handler{"direct": current, "sys/reject": current, "node/a": current}, defaultHandler: current}
+ 	ctx := routing.WithDispatchScope(context.Background(), dispatchViewTestScope{handler: pinned})
+ 
+ 	if got := outboundForDispatch(ctx, manager, "direct"); got != pinned {
+@@ -62,6 +63,34 @@ func TestPC04DispatcherUsesPinnedOutboundHandlers(t *testing.T) {
+ 	}
+ }
+ 
++func TestPC04DispatcherWithoutScopeOnlyUsesBootstrapOutbounds(t *testing.T) {
++	reject := &dispatchViewTestHandler{tag: "sys/reject"}
++	direct := &dispatchViewTestHandler{tag: "sys/direct"}
++	node := &dispatchViewTestHandler{tag: "node/a"}
++	manager := &dispatchViewTestManager{
++		handlers:       map[string]outbound.Handler{"sys/reject": reject, "sys/direct": direct, "node/a": node},
++		defaultHandler: reject,
++	}
++	ctx := context.Background()
++
++	if got := outboundForDispatch(ctx, manager, "sys/reject"); got != reject {
++		t.Fatal("unscoped dispatcher did not resolve sys/reject")
++	}
++	if got := outboundForDispatch(ctx, manager, "sys/direct"); got != direct {
++		t.Fatal("unscoped dispatcher did not resolve sys/direct")
++	}
++	if got := outboundForDispatch(ctx, manager, "node/a"); got != nil {
++		t.Fatal("unscoped dispatcher resolved a non-bootstrap outbound")
++	}
++	if got := defaultOutboundForDispatch(ctx, manager); got != reject {
++		t.Fatal("unscoped dispatcher did not retain the bootstrap default")
++	}
++	manager.defaultHandler = node
++	if got := defaultOutboundForDispatch(ctx, manager); got != nil {
++		t.Fatal("unscoped default resolved a non-bootstrap outbound")
++	}
++}
++
+ func TestPC04RouteOnlyKeepsLiteralIPAsConnectionTarget(t *testing.T) {
+ 	literalTarget := xnet.TCPDestination(xnet.ParseAddress("192.0.2.10"), 443)
+ 	sniffedRouteTarget := xnet.TCPDestination(xnet.ParseAddress("service.example"), 443)
+diff --git a/app/proxyman/outbound/detach_test.go b/app/proxyman/outbound/detach_test.go
+new file mode 100644
+index 0000000..4a62d80
+--- /dev/null
++++ b/app/proxyman/outbound/detach_test.go
+@@ -0,0 +1,92 @@
++package outbound
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++
++	"github.com/xtls/xray-core/app/proxyman"
++	"github.com/xtls/xray-core/common/serial"
++	featureOutbound "github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/transport"
++)
++
++type detachTestHandler struct {
++	tag     string
++	started atomic.Int32
++	closed  atomic.Int32
++}
++
++func (h *detachTestHandler) Start() error                            { h.started.Add(1); return nil }
++func (h *detachTestHandler) Close() error                            { h.closed.Add(1); return nil }
++func (h *detachTestHandler) Tag() string                             { return h.tag }
++func (*detachTestHandler) Dispatch(context.Context, *transport.Link) {}
++func (*detachTestHandler) SenderSettings() *serial.TypedMessage      { return nil }
++func (*detachTestHandler) ProxySettings() *serial.TypedMessage       { return nil }
++
++func TestDetachHandlersTransfersLifecycleOwnership(t *testing.T) {
++	ctx := context.Background()
++	manager, err := New(ctx, &proxyman.OutboundConfig{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	handler := &detachTestHandler{tag: "node/test"}
++	if err := manager.AddHandler(ctx, handler); err != nil {
++		t.Fatal(err)
++	}
++	alreadyStarted, err := manager.DetachHandlers(ctx, []string{handler.Tag()})
++	if err != nil || alreadyStarted {
++		t.Fatalf("pre-start detach = %t, %v", alreadyStarted, err)
++	}
++	if got := manager.ListHandlers(ctx); len(got) != 0 {
++		t.Fatalf("manager retained %d detached handlers", len(got))
++	}
++	if err := manager.Start(); err != nil {
++		t.Fatal(err)
++	}
++	if handler.started.Load() != 0 {
++		t.Fatal("manager started a detached handler")
++	}
++	if err := manager.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if handler.closed.Load() != 0 {
++		t.Fatal("manager closed a detached handler")
++	}
++	if err := handler.Start(); err != nil {
++		t.Fatal(err)
++	}
++	if err := handler.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if handler.started.Load() != 1 || handler.closed.Load() != 1 {
++		t.Fatalf("external owner lifecycle counts = start:%d close:%d", handler.started.Load(), handler.closed.Load())
++	}
++}
++
++func TestDetachHandlersReportsPriorManagerStart(t *testing.T) {
++	ctx := context.Background()
++	manager, err := New(ctx, &proxyman.OutboundConfig{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	handler := &detachTestHandler{tag: "node/test"}
++	if err := manager.AddHandler(ctx, handler); err != nil {
++		t.Fatal(err)
++	}
++	if err := manager.Start(); err != nil {
++		t.Fatal(err)
++	}
++	alreadyStarted, err := manager.DetachHandlers(ctx, []string{handler.Tag()})
++	if err != nil || !alreadyStarted {
++		t.Fatalf("running-manager detach = %t, %v", alreadyStarted, err)
++	}
++	if err := manager.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if handler.started.Load() != 1 || handler.closed.Load() != 0 {
++		t.Fatalf("manager lifecycle after detach = start:%d close:%d", handler.started.Load(), handler.closed.Load())
++	}
++}
++
++var _ featureOutbound.Handler = (*detachTestHandler)(nil)
+diff --git a/app/proxyman/outbound/outbound.go b/app/proxyman/outbound/outbound.go
+index d865428..b5e82b2 100644
+--- a/app/proxyman/outbound/outbound.go
++++ b/app/proxyman/outbound/outbound.go
+@@ -145,6 +145,25 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
+ 	return nil
+ }
+ 
++// DetachHandlers transfers the specified tagged handlers out of manager ownership.
++func (m *Manager) DetachHandlers(ctx context.Context, tags []string) (bool, error) {
++	m.access.Lock()
++	defer m.access.Unlock()
++	for _, tag := range tags {
++		if tag == "" || m.taggedHandler[tag] == nil {
++			return false, errors.New("outbound handler not found: ", tag)
++		}
++	}
++	for _, tag := range tags {
++		delete(m.taggedHandler, tag)
++		if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
++			m.defaultHandler = nil
++		}
++	}
++	m.tagsCache = &sync.Map{}
++	return m.running, nil
++}
++
+ // ListHandlers implements outbound.Manager.
+ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
+ 	m.access.RLock()
+diff --git a/app/router/balancing.go b/app/router/balancing.go
+index 04d7c14..548a198 100644
+--- a/app/router/balancing.go
++++ b/app/router/balancing.go
+@@ -87,6 +87,7 @@ type Balancer struct {
+ 	selectors   []string
+ 	strategy    BalancingStrategy
+ 	ohm         outbound.Manager
++	outbounds   *outboundSet
+ 	fallbackTag string
+ 
+ 	override override
+@@ -94,12 +95,22 @@ type Balancer struct {
+ 
+ // PickOutbound picks the tag of a outbound
+ func (b *Balancer) PickOutbound() (string, error) {
+-	candidates, err := b.SelectOutbounds()
++	return b.PickOutboundFrom(b.outbounds)
++}
++
++func (b *Balancer) PickOutboundFrom(set *outboundSet) (string, error) {
++	candidates, err := selectOutbounds(set, b.selectors)
+ 	if err != nil {
+ 		if b.fallbackTag != "" {
++			if set == nil || set.handlers[b.fallbackTag] == nil {
++				return "", errors.New("balancer fallback outbound is unavailable: ", b.fallbackTag)
++			}
+ 			errors.LogInfo(context.Background(), "fallback to [", b.fallbackTag, "], due to error: ", err)
+ 			return b.fallbackTag, nil
+ 		}
++		if set != nil && set.handlers["sys/reject"] != nil {
++			return "sys/reject", nil
++		}
+ 		return "", err
+ 	}
+ 	var tag string
+@@ -110,11 +121,19 @@ func (b *Balancer) PickOutbound() (string, error) {
+ 	}
+ 	if tag == "" {
+ 		if b.fallbackTag != "" {
++			if set == nil || set.handlers[b.fallbackTag] == nil {
++				return "", errors.New("balancer fallback outbound is unavailable: ", b.fallbackTag)
++			}
+ 			errors.LogInfo(context.Background(), "fallback to [", b.fallbackTag, "], due to empty tag returned")
+ 			return b.fallbackTag, nil
+ 		}
+-		// will use default handler
+-		return "", errors.New("balancing strategy returns empty tag")
++		if set != nil && set.handlers["sys/reject"] != nil {
++			return "sys/reject", nil
++		}
++		return "", errors.New("balancing strategy returns empty tag and sys/reject is unavailable")
++	}
++	if set == nil || set.handlers[tag] == nil {
++		return "", errors.New("balancing strategy selected an unavailable outbound: ", tag)
+ 	}
+ 	return tag, nil
+ }
+@@ -125,14 +144,28 @@ func (b *Balancer) InjectContext(ctx context.Context) {
+ 	}
+ }
+ 
++func (b *Balancer) cloneForOutboundSet(set *outboundSet) *Balancer {
++	next := &Balancer{
++		selectors:   b.selectors,
++		strategy:    b.strategy,
++		ohm:         b.ohm,
++		outbounds:   set,
++		fallbackTag: b.fallbackTag,
++	}
++	next.override.Put(b.override.Get())
++	return next
++}
++
+ // SelectOutbounds select outbounds with selectors of the Balancer
+ func (b *Balancer) SelectOutbounds() ([]string, error) {
+-	hs, ok := b.ohm.(outbound.HandlerSelector)
+-	if !ok {
+-		return nil, errors.New("outbound.Manager is not a HandlerSelector")
++	return selectOutbounds(b.outbounds, b.selectors)
++}
++
++func selectOutbounds(set *outboundSet, selectors []string) ([]string, error) {
++	if set == nil {
++		return nil, errors.New("outbound handler set is not bound to the route view")
+ 	}
+-	tags := hs.Select(b.selectors)
+-	return tags, nil
++	return set.selectTags(selectors), nil
+ }
+ 
+ // GetPrincipleTarget implements routing.BalancerPrincipleTarget.
+@@ -177,7 +210,7 @@ func (r *Router) setOverrideTarget(tag, target string, expected *uint64) error {
+ 		return errors.New("cannot find tag")
+ 	}
+ 	// Share only the concurrency-safe strategy, never copy the override mutex.
+-	next := &Balancer{selectors: b.selectors, strategy: b.strategy, ohm: b.ohm, fallbackTag: b.fallbackTag}
++	next := &Balancer{selectors: b.selectors, strategy: b.strategy, ohm: b.ohm, outbounds: b.outbounds, fallbackTag: b.fallbackTag}
+ 	next.override.Put(target)
+ 	balancers := maps.Clone(base.balancers)
+ 	balancers[tag] = next
+diff --git a/app/router/config.go b/app/router/config.go
+index 2edbaae..7650d41 100644
+--- a/app/router/config.go
++++ b/app/router/config.go
+@@ -26,6 +26,13 @@ func (r *Rule) GetTag() (string, error) {
+ 	return r.Tag, nil
+ }
+ 
++func (r *Rule) getTag(set *outboundSet) (string, error) {
++	if r.Balancer != nil {
++		return r.Balancer.PickOutboundFrom(set)
++	}
++	return r.Tag, nil
++}
++
+ // Apply checks rule matching of current routing context.
+ func (r *Rule) Apply(ctx routing.Context) bool {
+ 	return r.Condition.Apply(ctx)
+diff --git a/app/router/route_view.go b/app/router/route_view.go
+index 1de2046..2ac9a41 100644
+--- a/app/router/route_view.go
++++ b/app/router/route_view.go
+@@ -1,6 +1,9 @@
+ package router
+ 
+ import (
++	"context"
++	"slices"
++	"strings"
+ 	"sync"
+ 	"sync/atomic"
+ 
+@@ -55,6 +58,8 @@ func (r *Router) RollbackRoutes(expected uint64, s *RetainedRoutes) (*RetainedRo
+ // ErrRouteConflict denotes an epoch mismatch, including while preparing a candidate.
+ var ErrRouteConflict = errors.New("route publication conflict")
+ 
++var ErrOutboundSetLimit = errors.New("outbound handler set limit reached")
++
+ func (r *Router) RouteEpoch() (uint64, bool) {
+ 	epoch, _, ok := r.RouteState()
+ 	return epoch, ok
+@@ -111,22 +116,78 @@ func (r *viewResource) release() {
+ }
+ 
+ type routeView struct {
+-	config          *Config
+-	geoRoot         string
+-	geoVersion      string
+-	geo             *geodata.VersionMatchers
+-	refs            atomic.Int64
+-	epoch           uint64
+-	revision        uint64
+-	rules           []*Rule
+-	balancers       map[string]*Balancer
+-	hooks           map[*WebhookNotifier]*viewResource
+-	script          *viewResource
+-	engine          *scriptEngine
+-	dns             dns.Client
+-	dnsLife         *viewResource
+-	outbounds       map[string]outbound.Handler
+-	defaultOutbound outbound.Handler
++	config     *Config
++	geoRoot    string
++	geoVersion string
++	geo        *geodata.VersionMatchers
++	refs       atomic.Int64
++	epoch      uint64
++	revision   uint64
++	rules      []*Rule
++	balancers  map[string]*Balancer
++	hooks      map[*WebhookNotifier]*viewResource
++	script     *viewResource
++	engine     *scriptEngine
++	dns        dns.Client
++	dnsLife    *viewResource
++	outbounds  *outboundSet
++}
++
++type outboundSet struct {
++	refs           atomic.Int64
++	ownedMu        sync.Mutex
++	owner          *Router
++	handlers       map[string]outbound.Handler
++	defaultHandler outbound.Handler
++	owned          []outbound.Handler
++}
++
++func newOutboundSet(owner *Router, handlers map[string]outbound.Handler, defaultHandler outbound.Handler, owned []outbound.Handler) *outboundSet {
++	set := &outboundSet{owner: owner, handlers: handlers, defaultHandler: defaultHandler, owned: owned}
++	set.refs.Store(1)
++	return set
++}
++
++func (s *outboundSet) retain() {
++	s.refs.Add(1)
++}
++
++func (s *outboundSet) release() {
++	if s.refs.Add(-1) != 0 {
++		return
++	}
++	s.ownedMu.Lock()
++	owned := s.owned
++	s.owned = nil
++	s.ownedMu.Unlock()
++	for _, handler := range owned {
++		if err := handler.Close(); err != nil {
++			errors.LogError(context.Background(), "failed to close retained outbound ", handler.Tag(), ": ", err)
++		}
++	}
++	if s.owner != nil {
++		s.owner.removeOutboundSet(s)
++	}
++}
++
++func (s *outboundSet) setOwned(handlers []outbound.Handler) {
++	s.ownedMu.Lock()
++	s.owned = handlers
++	s.ownedMu.Unlock()
++}
++
++func (s *outboundSet) selectTags(selectors []string) []string {
++	tags := make([]string, 0, len(s.handlers))
++	for tag := range s.handlers {
++		for _, selector := range selectors {
++			if strings.HasPrefix(tag, selector) {
++				tags = append(tags, tag)
++				break
++			}
++		}
++	}
++	slices.Sort(tags)
++	return tags
+ }
+ 
+ type dispatchScope struct {
+@@ -155,11 +216,17 @@ func (s dispatchScope) BuildDomainMatcher(rules []*geodata.DomainRule) (geodata.
+ }
+ 
+ func (s dispatchScope) OutboundHandler(tag string) outbound.Handler {
+-	return s.view.outbounds[tag]
++	if s.view.outbounds == nil {
++		return nil
++	}
++	return s.view.outbounds.handlers[tag]
+ }
+ 
+ func (s dispatchScope) DefaultOutboundHandler() outbound.Handler {
+-	return s.view.defaultOutbound
++	if s.view.outbounds == nil {
++		return nil
++	}
++	return s.view.outbounds.defaultHandler
+ }
+ 
+ // The caller keeps base alive until the candidate has its own resource references.
+@@ -174,7 +241,10 @@ func newRouteView(base *routeView, rules []*Rule, balancers map[string]*Balancer
+ 			v.geo = base.geo.Retain()
+ 		}
+ 		v.dns, v.dnsLife = base.dns, base.dnsLife
+-		v.outbounds, v.defaultOutbound = base.outbounds, base.defaultOutbound
++		v.outbounds = base.outbounds
++		if v.outbounds != nil {
++			v.outbounds.retain()
++		}
+ 		if v.dnsLife != nil {
+ 			v.dnsLife.refs.Add(1)
+ 		}
+@@ -212,6 +282,9 @@ func (v *routeView) release() {
+ 	if v.dnsLife != nil {
+ 		v.dnsLife.release()
+ 	}
++	if v.outbounds != nil {
++		v.outbounds.release()
++	}
+ 	if v.geo != nil {
+ 		if err := v.geo.Close(); err != nil {
+ 			panic(err)
+@@ -236,6 +309,16 @@ func (r *Router) publish(base, next *routeView) error {
+ 		next.release()
+ 		return ErrRouteConflict
+ 	}
++	if next.outbounds != nil && next.outbounds != base.outbounds {
++		if _, exists := r.outboundSets[next.outbounds]; !exists {
++			if len(r.outboundSets) >= 8 {
++				r.mu.Unlock()
++				next.release()
++				return ErrOutboundSetLimit
++			}
++			r.outboundSets[next.outbounds] = struct{}{}
++		}
++	}
+ 	next.epoch = base.epoch + 1
+ 	r.active = next
+ 	r.mu.Unlock()
+@@ -243,6 +326,12 @@ func (r *Router) publish(base, next *routeView) error {
+ 	return nil
+ }
+ 
++func (r *Router) removeOutboundSet(set *outboundSet) {
++	r.mu.Lock()
++	delete(r.outboundSets, set)
++	r.mu.Unlock()
++}
++
+ // restoreRouteView publishes retained in-memory routing state with a new epoch.
+ // The caller must own references to both retained and current until this returns.
+ func (r *Router) restoreRouteView(current, retained *routeView) error {
+diff --git a/app/router/route_view_binding_test.go b/app/router/route_view_binding_test.go
+index a342b55..66000b4 100644
+--- a/app/router/route_view_binding_test.go
++++ b/app/router/route_view_binding_test.go
+@@ -2,20 +2,28 @@ package router
+ 
+ import (
+ 	"context"
++	"fmt"
++	"runtime"
++	"sync/atomic"
+ 	"testing"
+ 
++	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/features/outbound"
+ 	"github.com/xtls/xray-core/features/routing"
++	routing_session "github.com/xtls/xray-core/features/routing/session"
+ 	"github.com/xtls/xray-core/transport"
+ )
+ 
+ type routeViewTestHandler struct {
+-	tag string
++	tag     string
++	started atomic.Int32
++	closed  atomic.Int32
+ }
+ 
+-func (*routeViewTestHandler) Start() error                              { return nil }
+-func (*routeViewTestHandler) Close() error                              { return nil }
++func (h *routeViewTestHandler) Start() error                            { h.started.Add(1); return nil }
++func (h *routeViewTestHandler) Close() error                            { h.closed.Add(1); return nil }
+ func (h *routeViewTestHandler) Tag() string                             { return h.tag }
+ func (*routeViewTestHandler) Dispatch(context.Context, *transport.Link) {}
+ func (*routeViewTestHandler) SenderSettings() *serial.TypedMessage      { return nil }
+@@ -23,19 +31,38 @@ func (*routeViewTestHandler) ProxySettings() *serial.TypedMessage       { return
+ 
+ type routeViewTestManager struct {
+ 	outbound.Manager
+-	handler outbound.Handler
++	handler        outbound.Handler
++	handlers       []outbound.Handler
++	defaultHandler outbound.Handler
++	alreadyStarted bool
++	detached       []string
+ }
+ 
+ func (m *routeViewTestManager) ListHandlers(context.Context) []outbound.Handler {
++	if m.handlers != nil {
++		return m.handlers
++	}
+ 	return []outbound.Handler{m.handler}
+ }
+ 
+ func (m *routeViewTestManager) GetDefaultHandler() outbound.Handler {
++	if m.defaultHandler != nil {
++		return m.defaultHandler
++	}
+ 	return m.handler
+ }
+ 
++func (*routeViewTestManager) RemoveHandler(context.Context, string) error {
++	return nil
++}
++
++func (m *routeViewTestManager) DetachHandlers(_ context.Context, tags []string) (bool, error) {
++	m.detached = append(m.detached, tags...)
++	return m.alreadyStarted, nil
++}
++
+ func TestPC04RouteViewRetainsOutboundHandlersAcrossRouteUpdate(t *testing.T) {
+-	handler := &routeViewTestHandler{tag: "direct"}
++	handler := &routeViewTestHandler{tag: "sys/direct"}
+ 	manager := &routeViewTestManager{handler: handler}
+ 	r := new(Router)
+ 	if err := r.Init(context.Background(), &Config{}, nil, manager, nil); err != nil {
+@@ -55,7 +82,7 @@ func TestPC04RouteViewRetainsOutboundHandlersAcrossRouteUpdate(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	first := routing.DispatchScopeFrom(ctx).(dispatchScope)
+-	if first.Epoch() != epoch || first.OutboundHandler("direct") != handler || first.DefaultOutboundHandler() != handler {
++	if first.Epoch() != epoch || first.OutboundHandler("sys/direct") != handler || first.DefaultOutboundHandler() != handler {
+ 		release()
+ 		t.Fatal("initial RouteView did not bind the configured outbound handler")
+ 	}
+@@ -70,7 +97,235 @@ func TestPC04RouteViewRetainsOutboundHandlersAcrossRouteUpdate(t *testing.T) {
+ 	}
+ 	defer release()
+ 	next := routing.DispatchScopeFrom(ctx).(dispatchScope)
+-	if next.Epoch() != epoch+1 || next.OutboundHandler("direct") != handler || next.DefaultOutboundHandler() != handler {
++	if next.Epoch() != epoch+1 || next.OutboundHandler("sys/direct") != handler || next.DefaultOutboundHandler() != handler {
+ 		t.Fatal("hot route update changed the outbound handler binding")
+ 	}
+ }
++
++func TestPC04OutboundSetPublishRollbackAndReferenceLifetime(t *testing.T) {
++	reject := &routeViewTestHandler{tag: "sys/reject"}
++	oldHandler := &routeViewTestHandler{tag: "node/old"}
++	manager := &routeViewTestManager{
++		handlers:       []outbound.Handler{reject, oldHandler},
++		defaultHandler: reject,
++	}
++	r := new(Router)
++	if err := r.Init(context.Background(), &Config{}, nil, manager, nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.BindOutboundHandlers(); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.Start(); err != nil {
++		t.Fatal(err)
++	}
++	if oldHandler.started.Load() != 1 || len(manager.detached) != 1 || manager.detached[0] != "node/old" {
++		t.Fatal("startup did not transfer and start the initial dynamic handler")
++	}
++	ctx, releaseDispatch, err := r.PinDispatchContext(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if routing.DispatchScopeFrom(ctx).(dispatchScope).OutboundHandler("node/old") != oldHandler {
++		t.Fatal("initial view does not resolve its outbound")
++	}
++	epoch, live := r.RouteEpoch()
++	if !live {
++		t.Fatal("router has no active view")
++	}
++
++	newHandler := &routeViewTestHandler{tag: "node/new"}
++	config := &Config{
++		BalancingRule: []*BalancingRule{{Tag: "pool", OutboundSelector: []string{"node/"}}},
++		Rule: []*RoutingRule{{
++			TargetTag: &RoutingRule_BalancingTag{BalancingTag: "pool"},
++			Networks:  []net.Network{net.Network_TCP},
++		}},
++	}
++	point, err := r.ReplaceRoutesAndOutboundHandlers(epoch, config, []outbound.Handler{newHandler})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if newHandler.started.Load() != 1 {
++		t.Fatal("runtime candidate handler was not started before publication")
++	}
++	if active, _ := r.RouteEpoch(); active != epoch+1 {
++		t.Fatalf("publish epoch = %d, want %d", active, epoch+1)
++	}
++	ctx = session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++		Target: net.TCPDestination(net.DomainAddress("example.invalid"), 443),
++	}})
++	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
++	if err != nil || route.GetOutboundTag() != "node/new" {
++		t.Fatalf("new view selected outbound %v, %v; want node/new", route, err)
++	}
++	if oldHandler.closed.Load() != 0 {
++		t.Fatal("old outbound closed while an old dispatch still retained its view")
++	}
++
++	reverse, err := r.RollbackRoutes(epoch+1, point)
++	if err != nil {
++		t.Fatal(err)
++	}
++	point.Close()
++	if active, _ := r.RouteEpoch(); active != epoch+2 {
++		t.Fatalf("rollback epoch = %d, want %d", active, epoch+2)
++	}
++	if newHandler.closed.Load() != 0 {
++		t.Fatal("new outbound closed before its rollback point was released")
++	}
++	reverse.Close()
++	if newHandler.closed.Load() != 1 {
++		t.Fatalf("new outbound close count = %d, want 1", newHandler.closed.Load())
++	}
++	releaseDispatch()
++	if oldHandler.closed.Load() != 0 {
++		t.Fatal("active old outbound closed before router shutdown")
++	}
++	if err := r.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if oldHandler.closed.Load() != 1 {
++		t.Fatalf("old outbound close count = %d, want 1", oldHandler.closed.Load())
++	}
++}
++
++func TestPC04BalancerUsesViewSetAndFailsClosed(t *testing.T) {
++	reject := &routeViewTestHandler{tag: "sys/reject"}
++	fallback := &routeViewTestHandler{tag: "node/fallback"}
++	candidate := &routeViewTestHandler{tag: "node/a"}
++	set := newOutboundSet(nil, map[string]outbound.Handler{
++		"sys/reject":    reject,
++		"node/fallback": fallback,
++		"node/a":        candidate,
++		"other/b":       &routeViewTestHandler{tag: "other/b"},
++	}, reject, nil)
++	defer set.release()
++
++	balancer := &Balancer{selectors: []string{"node/"}, strategy: &RandomStrategy{}, outbounds: set}
++	tags, err := balancer.SelectOutbounds()
++	if err != nil || len(tags) != 2 || tags[0] != "node/a" || tags[1] != "node/fallback" {
++		t.Fatalf("view candidates = %v, %v", tags, err)
++	}
++	balancer.selectors = []string{"missing/"}
++	balancer.fallbackTag = "node/fallback"
++	if got, err := balancer.PickOutbound(); err != nil || got != "node/fallback" {
++		t.Fatalf("configured fallback = %q, %v", got, err)
++	}
++	balancer.fallbackTag = ""
++	if got, err := balancer.PickOutbound(); err != nil || got != "sys/reject" {
++		t.Fatalf("fail-closed fallback = %q, %v", got, err)
++	}
++	balancer.fallbackTag = "node/missing"
++	if _, err := balancer.PickOutbound(); err == nil {
++		t.Fatal("missing fallback outbound was accepted")
++	}
++}
++
++func TestPC04OutboundPublishRejectsMissingRouteAndFallbackTags(t *testing.T) {
++	reject := &routeViewTestHandler{tag: "sys/reject"}
++	manager := &routeViewTestManager{handlers: []outbound.Handler{reject}, defaultHandler: reject}
++	r := new(Router)
++	if err := r.Init(context.Background(), &Config{}, nil, manager, nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.BindOutboundHandlers(); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer r.Close()
++	epoch, _ := r.RouteEpoch()
++	tests := []struct {
++		name   string
++		config *Config
++	}{
++		{
++			name: "missing route tag",
++			config: &Config{Rule: []*RoutingRule{{
++				TargetTag: &RoutingRule_Tag{Tag: "node/missing"},
++				Networks:  []net.Network{net.Network_TCP},
++			}}},
++		},
++		{
++			name: "missing fallback tag",
++			config: &Config{
++				BalancingRule: []*BalancingRule{{Tag: "pool", FallbackTag: "node/missing"}},
++				Rule: []*RoutingRule{{
++					TargetTag: &RoutingRule_BalancingTag{BalancingTag: "pool"},
++					Networks:  []net.Network{net.Network_TCP},
++				}},
++			},
++		},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			handler := &routeViewTestHandler{tag: "node/candidate"}
++			if _, err := r.ReplaceRoutesAndOutboundHandlers(epoch, test.config, []outbound.Handler{handler}); err == nil {
++				t.Fatal("invalid outbound reference was accepted")
++			}
++			if active, _ := r.RouteEpoch(); active != epoch {
++				t.Fatalf("rejected update changed active epoch to %d", active)
++			}
++			if handler.closed.Load() != 1 {
++				t.Fatalf("rejected candidate close count = %d, want 1", handler.closed.Load())
++			}
++		})
++	}
++}
++
++func TestPC04OutboundSetLimitRejectsNinthGeneration(t *testing.T) {
++	reject := &routeViewTestHandler{tag: "sys/reject"}
++	initial := &routeViewTestHandler{tag: "node/0"}
++	manager := &routeViewTestManager{
++		handlers:       []outbound.Handler{reject, initial},
++		defaultHandler: reject,
++	}
++	r := new(Router)
++	if err := r.Init(context.Background(), &Config{}, nil, manager, nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.BindOutboundHandlers(); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.Start(); err != nil {
++		t.Fatal(err)
++	}
++	points := make([]*RetainedRoutes, 0, 8)
++	defer func() {
++		for _, point := range points {
++			point.Close()
++		}
++		_ = r.Close()
++	}()
++	epoch, _ := r.RouteEpoch()
++	for i := 1; i <= 7; i++ {
++		handler := &routeViewTestHandler{tag: fmt.Sprintf("node/%d", i)}
++		point, err := r.ReplaceRoutesAndOutboundHandlers(epoch, &Config{}, []outbound.Handler{handler})
++		if err != nil {
++			t.Fatalf("generation %d: %v", i, err)
++		}
++		points = append(points, point)
++		epoch++
++	}
++	if len(r.outboundSets) != 8 {
++		t.Fatalf("retained outbound generations = %d, want 8", len(r.outboundSets))
++	}
++	var before, after runtime.MemStats
++	runtime.ReadMemStats(&before)
++	goroutinesBefore := runtime.NumGoroutine()
++	ninth := &routeViewTestHandler{tag: "node/8"}
++	if _, err := r.ReplaceRoutesAndOutboundHandlers(epoch, &Config{}, []outbound.Handler{ninth}); err == nil {
++		t.Fatal("ninth live outbound generation was accepted")
++	}
++	goroutinesAfter := runtime.NumGoroutine()
++	runtime.ReadMemStats(&after)
++	t.Logf("eight outbound generations: goroutines=%d->%d heap=%d->%d bytes", goroutinesBefore, goroutinesAfter, before.HeapAlloc, after.HeapAlloc)
++	if got, _ := r.RouteEpoch(); got != epoch {
++		t.Fatalf("failed ninth publish changed active epoch to %d, want %d", got, epoch)
++	}
++	if ninth.closed.Load() != 1 {
++		t.Fatalf("rejected handler close count = %d, want 1", ninth.closed.Load())
++	}
++}
+diff --git a/app/router/router.go b/app/router/router.go
+index 53cb1c5..5504640 100644
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -27,12 +27,15 @@ type Router struct {
+ 	scriptSource   string
+ 	dns            dns.Client
+ 
+-	ctx        context.Context
+-	ohm        outbound.Manager
+-	dispatcher routing.Dispatcher
+-	mu         sync.Mutex // protects only publication and acquisition
+-	active     *routeView
+-	closed     bool
++	ctx                   context.Context
++	ohm                   outbound.Manager
++	dispatcher            routing.Dispatcher
++	mu                    sync.Mutex // protects only publication and acquisition
++	active                *routeView
++	outboundSets          map[*outboundSet]struct{}
++	pendingOutboundDetach []outbound.Handler
++	started               bool
++	closed                bool
+ }
+ 
+ // Route is an implementation of routing.Route.
+@@ -55,6 +58,7 @@ func (r *Router) initWithGeoRoot(ctx context.Context, config *Config, d dns.Clie
+ 	r.ctx = ctx
+ 	r.ohm = ohm
+ 	r.dispatcher = dispatcher
++	r.outboundSets = make(map[*outboundSet]struct{})
+ 
+ 	r.active = newRouteView(nil, nil, nil)
+ 	r.active.dns = d
+@@ -110,9 +114,35 @@ func (r *Router) BindOutboundHandlers() error {
+ 	if base.outbounds != nil {
+ 		return errors.New("outbound handlers already bound")
+ 	}
+-	next := newRouteView(base, base.rules, base.balancers)
+-	next.outbounds = handlers
+-	next.defaultOutbound = defaultHandler
++	owned := make([]outbound.Handler, 0, len(handlers))
++	for tag, handler := range handlers {
++		if tag != "sys/reject" && tag != "sys/direct" {
++			owned = append(owned, handler)
++		}
++	}
++	set := newOutboundSet(r, handlers, defaultHandler, nil)
++	balancers := make(map[string]*Balancer, len(base.balancers))
++	balancerCopies := make(map[*Balancer]*Balancer, len(base.balancers))
++	for tag, balancer := range base.balancers {
++		clone := balancer.cloneForOutboundSet(set)
++		balancers[tag] = clone
++		balancerCopies[balancer] = clone
++	}
++	rules := make([]*Rule, len(base.rules))
++	for i, rule := range base.rules {
++		rules[i] = rule
++		if rule.Balancer != nil {
++			copy := *rule
++			copy.Balancer = balancerCopies[rule.Balancer]
++			rules[i] = &copy
++		}
++	}
++	next := newRouteView(base, rules, balancers)
++	next.outbounds = set
++	if err := validateRouteViewOutbounds(next); err != nil {
++		next.release()
++		return err
++	}
+ 
+ 	r.mu.Lock()
+ 	if r.closed || r.active != base {
+@@ -120,6 +150,8 @@ func (r *Router) BindOutboundHandlers() error {
+ 		next.release()
+ 		return ErrRouteConflict
+ 	}
++	r.pendingOutboundDetach = owned
++	r.outboundSets[set] = struct{}{}
+ 	next.epoch, next.revision = base.epoch, base.revision
+ 	r.active = next
+ 	r.mu.Unlock()
+@@ -127,6 +159,21 @@ func (r *Router) BindOutboundHandlers() error {
+ 	return nil
+ }
+ 
++func validateRouteViewOutbounds(view *routeView) error {
++	if view.outbounds == nil {
++		return nil
++	}
++	for _, rule := range view.rules {
++		if rule.Balancer == nil && rule.Tag != "" && view.outbounds.handlers[rule.Tag] == nil {
++			return errors.New("route references missing outbound tag: ", rule.Tag)
++		}
++		if rule.Balancer != nil && rule.Balancer.fallbackTag != "" && view.outbounds.handlers[rule.Balancer.fallbackTag] == nil {
++			return errors.New("balancer fallback references missing outbound tag: ", rule.Balancer.fallbackTag)
++		}
++	}
++	return nil
++}
++
+ // PinDispatchContext retains one RouteView for the full dispatch lifetime.
+ func (r *Router) PinDispatchContext(parent context.Context) (context.Context, func(), error) {
+ 	if scope, ok := routing.DispatchScopeFrom(parent).(dispatchScope); ok && scope.owner == r {
+@@ -175,7 +222,7 @@ func (r *Router) pickPinnedRoute(ctx routing.Context, view *routeView) (routing.
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	tag, err := rule.GetTag()
++	tag, err := rule.getTag(view.outbounds)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -264,6 +311,70 @@ func (r *Router) ReplaceRoutesRetaining(expectedEpoch uint64, config *Config, ov
+ 	return &RetainedRoutes{owner: r, view: base}, nil
+ }
+ 
++// ReplaceRoutesAndOutboundHandlers publishes a complete route configuration and
++// its newly-created dynamic handlers as one RouteView epoch. Ownership of handlers
++// transfers to the router for the duration of this call, including failures.
++func (r *Router) ReplaceRoutesAndOutboundHandlers(expectedEpoch uint64, config *Config, handlers []outbound.Handler) (*RetainedRoutes, error) {
++	if config == nil {
++		return nil, errors.New("missing complete router configuration")
++	}
++	r.mu.Lock()
++	started := r.started
++	r.mu.Unlock()
++	if !started {
++		return nil, errors.New("router must be started before replacing outbound handlers")
++	}
++	config = proto.CloneOf(config)
++	if config.DomainStrategy != r.domainStrategy {
++		return nil, errors.New("domainStrategy changes require a router restart")
++	}
++	if config.Script != r.scriptSource {
++		return nil, errors.New("routing script changes require a router restart")
++	}
++	base := r.acquire()
++	if base == nil {
++		return nil, ErrRouteConflict
++	}
++	if base.epoch != expectedEpoch {
++		base.release()
++		return nil, ErrRouteConflict
++	}
++	if base.outbounds == nil || base.outbounds.handlers["sys/reject"] == nil {
++		base.release()
++		return nil, errors.New("sys/reject outbound is required")
++	}
++
++	all := make(map[string]outbound.Handler, len(handlers)+2)
++	all["sys/reject"] = base.outbounds.handlers["sys/reject"]
++	if direct := base.outbounds.handlers["sys/direct"]; direct != nil {
++		all["sys/direct"] = direct
++	}
++	for _, handler := range handlers {
++		if handler == nil || handler.Tag() == "" || handler.Tag() == "sys/reject" || handler.Tag() == "sys/direct" {
++			base.release()
++			return nil, errors.New("invalid or reserved dynamic outbound handler")
++		}
++		if _, exists := all[handler.Tag()]; exists {
++			base.release()
++			return nil, errors.New("duplicate outbound handler tag: ", handler.Tag())
++		}
++		all[handler.Tag()] = handler
++	}
++	set := newOutboundSet(r, all, all["sys/reject"], handlers)
++	defer set.release()
++	for _, handler := range handlers {
++		if err := handler.Start(); err != nil {
++			base.release()
++			return nil, errors.New("failed to start outbound handler ", handler.Tag()).Base(err)
++		}
++	}
++	if err := r.rebuildPreparedWithOutbounds(base, config, false, base.geoRoot, base.geoVersion, base.geo, nil, set); err != nil {
++		base.release()
++		return nil, err
++	}
++	return &RetainedRoutes{owner: r, view: base}, nil
++}
++
+ func (r *Router) normalizeAndRebuild(base *routeView, config *Config, appendRules, inherit bool, overrides map[string]string) error {
+ 	config = proto.CloneOf(config)
+ 	if inherit {
+@@ -338,6 +449,10 @@ func (r *Router) PublishScopedGeo(expected, revision uint64, version string, geo
+ }
+ 
+ func (r *Router) rebuildPrepared(base *routeView, config *Config, shouldAppend bool, root, version string, geo *geodata.VersionMatchers, overrides map[string]string) error {
++	return r.rebuildPreparedWithOutbounds(base, config, shouldAppend, root, version, geo, overrides, nil)
++}
++
++func (r *Router) rebuildPreparedWithOutbounds(base *routeView, config *Config, shouldAppend bool, root, version string, geo *geodata.VersionMatchers, overrides map[string]string, replacement *outboundSet) error {
+ 	config = proto.CloneOf(config)
+ 	oldRules, oldBalancers := base.rules, base.balancers
+ 	var prepared []*WebhookNotifier
+@@ -365,10 +480,17 @@ func (r *Router) rebuildPrepared(base *routeView, config *Config, shouldAppend b
+ 		if _, found := newBalancers[rule.Tag]; found {
+ 			return errors.New("duplicate balancer tag")
+ 		}
++		if replacement != nil && rule.FallbackTag != "" && replacement.handlers[rule.FallbackTag] == nil {
++			return errors.New("balancer fallback references missing outbound tag: ", rule.FallbackTag)
++		}
+ 		balancer, err := rule.Build(r.ohm, r.dispatcher)
+ 		if err != nil {
+ 			return err
+ 		}
++		balancer.outbounds = base.outbounds
++		if replacement != nil {
++			balancer.outbounds = replacement
++		}
+ 		balancer.InjectContext(r.ctx)
+ 		newBalancers[rule.Tag] = balancer
+ 	}
+@@ -432,6 +554,13 @@ func (r *Router) rebuildPrepared(base *routeView, config *Config, shouldAppend b
+ 	}
+ 
+ 	next := newRouteView(base, newRules, newBalancers)
++	if replacement != nil {
++		if next.outbounds != nil {
++			next.outbounds.release()
++		}
++		replacement.retain()
++		next.outbounds = replacement
++	}
+ 	if shouldAppend {
+ 		config.Rule = append(append([]*RoutingRule(nil), base.config.Rule...), config.Rule...)
+ 		config.BalancingRule = append(append([]*BalancingRule(nil), base.config.BalancingRule...), config.BalancingRule...)
+@@ -449,6 +578,10 @@ func (r *Router) rebuildPrepared(base *routeView, config *Config, shouldAppend b
+ 	}
+ 	next.config, next.geoRoot = config, root
+ 	next.geoVersion = version
++	if err := validateRouteViewOutbounds(next); err != nil {
++		next.release()
++		return err
++	}
+ 	if geo == base.geo || base.config == nil {
+ 		next.revision = base.epoch + 1
+ 	}
+@@ -583,6 +716,45 @@ func (r *Router) Start() error {
+ 		return errors.New("router closed")
+ 	}
+ 	defer view.release()
++	r.mu.Lock()
++	pending := append([]outbound.Handler(nil), r.pendingOutboundDetach...)
++	r.mu.Unlock()
++	if len(pending) > 0 {
++		tags := make([]string, len(pending))
++		for i, handler := range pending {
++			tags[i] = handler.Tag()
++		}
++		alreadyStarted := false
++		if detacher, ok := r.ohm.(interface {
++			DetachHandlers(context.Context, []string) (bool, error)
++		}); ok {
++			var err error
++			alreadyStarted, err = detacher.DetachHandlers(r.ctx, tags)
++			if err != nil {
++				return errors.New("failed to detach outbound handlers from manager").Base(err)
++			}
++		} else {
++			for _, tag := range tags {
++				if err := r.ohm.RemoveHandler(r.ctx, tag); err != nil {
++					return errors.New("failed to detach outbound handler ", tag).Base(err)
++				}
++			}
++		}
++		if view.outbounds == nil {
++			return errors.New("route view outbound set unavailable")
++		}
++		view.outbounds.setOwned(pending)
++		r.mu.Lock()
++		r.pendingOutboundDetach = nil
++		r.mu.Unlock()
++		if !alreadyStarted {
++			for _, handler := range pending {
++				if err := handler.Start(); err != nil {
++					return errors.New("failed to start detached outbound handler ", handler.Tag()).Base(err)
++				}
++			}
++		}
++	}
+ 	if view.engine != nil && view.engine.pool == nil {
+ 		if err := view.engine.startView(r, view); err != nil {
+ 			return errors.New("failed to initialize routing script").Base(err)
+@@ -593,6 +765,9 @@ func (r *Router) Start() error {
+ 			return err
+ 		}
+ 	}
++	r.mu.Lock()
++	r.started = true
++	r.mu.Unlock()
+ 	return nil
+ }
+ 
+diff --git a/app/router/router_test.go b/app/router/router_test.go
+index 323e9a6..c0daf6b 100644
+--- a/app/router/router_test.go
++++ b/app/router/router_test.go
+@@ -9,16 +9,45 @@ import (
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/geodata"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/outbound"
+ 	routing_session "github.com/xtls/xray-core/features/routing/session"
+ 	"github.com/xtls/xray-core/testing/mocks"
++	"github.com/xtls/xray-core/transport"
+ )
+ 
+ type mockOutboundManager struct {
+ 	outbound.Manager
+ 	outbound.HandlerSelector
++	handlers []outbound.Handler
++}
++
++type routerTestOutboundHandler struct {
++	tag string
++}
++
++func (*routerTestOutboundHandler) Start() error                              { return nil }
++func (*routerTestOutboundHandler) Close() error                              { return nil }
++func (h *routerTestOutboundHandler) Tag() string                             { return h.tag }
++func (*routerTestOutboundHandler) Dispatch(context.Context, *transport.Link) {}
++func (*routerTestOutboundHandler) SenderSettings() *serial.TypedMessage      { return nil }
++func (*routerTestOutboundHandler) ProxySettings() *serial.TypedMessage       { return nil }
++
++func (m *mockOutboundManager) ListHandlers(context.Context) []outbound.Handler {
++	return m.handlers
++}
++
++func (m *mockOutboundManager) GetDefaultHandler() outbound.Handler {
++	if len(m.handlers) == 0 {
++		return nil
++	}
++	return m.handlers[0]
++}
++
++func (*mockOutboundManager) RemoveHandler(context.Context, string) error {
++	return nil
+ }
+ 
+ func TestSimpleRouter(t *testing.T) {
+@@ -41,10 +70,16 @@ func TestSimpleRouter(t *testing.T) {
+ 	mockHs := mocks.NewOutboundHandlerSelector(mockCtl)
+ 
+ 	r := new(Router)
+-	common.Must(r.Init(context.TODO(), config, mockDNS, &mockOutboundManager{
++	ohm := &mockOutboundManager{
+ 		Manager:         mockOhm,
+ 		HandlerSelector: mockHs,
+-	}, nil))
++		handlers: []outbound.Handler{
++			&routerTestOutboundHandler{tag: "sys/reject"},
++			&routerTestOutboundHandler{tag: "test"},
++		},
++	}
++	common.Must(r.Init(context.TODO(), config, mockDNS, ohm, nil))
++	common.Must(r.BindOutboundHandlers())
+ 
+ 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+ 		Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
+@@ -81,20 +116,24 @@ func TestSimpleBalancer(t *testing.T) {
+ 	mockOhm := mocks.NewOutboundManager(mockCtl)
+ 	mockHs := mocks.NewOutboundHandlerSelector(mockCtl)
+ 
+-	mockHs.EXPECT().Select(gomock.Eq([]string{"test-"})).Return([]string{"test"})
+-
+ 	r := new(Router)
+-	common.Must(r.Init(context.TODO(), config, mockDNS, &mockOutboundManager{
++	ohm := &mockOutboundManager{
+ 		Manager:         mockOhm,
+ 		HandlerSelector: mockHs,
+-	}, nil))
++		handlers: []outbound.Handler{
++			&routerTestOutboundHandler{tag: "sys/reject"},
++			&routerTestOutboundHandler{tag: "test-outbound"},
++		},
++	}
++	common.Must(r.Init(context.TODO(), config, mockDNS, ohm, nil))
++	common.Must(r.BindOutboundHandlers())
+ 
+ 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+ 		Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
+ 	}})
+ 	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
+ 	common.Must(err)
+-	if tag := route.GetOutboundTag(); tag != "test" {
++	if tag := route.GetOutboundTag(); tag != "test-outbound" {
+ 		t.Error("expect tag 'test', bug actually ", tag)
+ 	}
+ }
+diff --git a/app/router/script_test.go b/app/router/script_test.go
+index 701a1a6..0c79e64 100644
+--- a/app/router/script_test.go
++++ b/app/router/script_test.go
+@@ -37,9 +37,67 @@ func (d *luaRouteDNSClient) LookupIP(domain string, option featureDNS.IPOption)
+ 	return d.lookup(domain, option)
+ }
+ 
+-type luaRouteOutboundManager struct{ outbound.Manager }
++type luaRouteOutboundManager struct {
++	outbound.Manager
++	handlers []outbound.Handler
++}
++
++func newLuaRouteOutboundManager(configs ...*Config) *luaRouteOutboundManager {
++	tags := map[string]struct{}{
++		"sys/reject":  {},
++		"sys/direct":  {},
++		"rr":          {},
++		"old":         {},
++		"new":         {},
++		"a":           {},
++		"b":           {},
++		"override":    {},
++		"initial":     {},
++		"appended":    {},
++		"replacement": {},
++		"complete":    {},
++	}
++	for _, config := range configs {
++		if config == nil {
++			continue
++		}
++		for _, rule := range config.Rule {
++			if tag := rule.GetTag(); tag != "" {
++				tags[tag] = struct{}{}
++			}
++		}
++		for _, balancing := range config.BalancingRule {
++			for _, selector := range balancing.OutboundSelector {
++				tags[selector] = struct{}{}
++			}
++			if balancing.FallbackTag != "" {
++				tags[balancing.FallbackTag] = struct{}{}
++			}
++		}
++	}
++	handlers := make([]outbound.Handler, 0, len(tags))
++	for tag := range tags {
++		handlers = append(handlers, &routeViewTestHandler{tag: tag})
++	}
++	// Keep the runtime default aligned with the fail-closed bootstrap outbound.
++	for i, handler := range handlers {
++		if handler.Tag() == "sys/reject" {
++			handlers[0], handlers[i] = handlers[i], handlers[0]
++			break
++		}
++	}
++	return &luaRouteOutboundManager{handlers: handlers}
++}
++
++func (m *luaRouteOutboundManager) ListHandlers(context.Context) []outbound.Handler {
++	return m.handlers
++}
++
++func (m *luaRouteOutboundManager) GetDefaultHandler() outbound.Handler {
++	return m.handlers[0]
++}
+ 
+-func (*luaRouteOutboundManager) Select(selectors []string) []string { return selectors }
++func (*luaRouteOutboundManager) RemoveHandler(context.Context, string) error { return nil }
+ 
+ func writeRouteScript(t *testing.T, script string) string {
+ 	t.Helper()
+@@ -57,7 +115,10 @@ func startLuaRouter(t *testing.T, script string, d featureDNS.Client, config *Co
+ 	}
+ 	config.Script = writeRouteScript(t, script)
+ 	r := new(Router)
+-	if err := r.Init(context.Background(), config, d, &luaRouteOutboundManager{}, nil); err != nil {
++	if err := r.Init(context.Background(), config, d, newLuaRouteOutboundManager(config), nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.BindOutboundHandlers(); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if err := r.Start(); err != nil {
