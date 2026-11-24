@@ -202,6 +202,39 @@ func TestValidateRestrictedProfileAllowsLoopbackInboundsAndRouteOutbounds(t *tes
 	}
 }
 
+func TestValidateProfileInboundsRejectsSocketSettings(t *testing.T) {
+	tests := []struct {
+		name        string
+		socket      *internet.SocketConfig
+		wantFailure bool
+	}{
+		{name: "nil socket settings"},
+		{name: "mark", socket: &internet.SocketConfig{Mark: 1}, wantFailure: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := profileTestConfig()
+			config.Inbound = []*core.InboundHandlerConfig{{
+				Tag: "socks",
+				ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+					Listen: loopbackAddress([]byte{127, 0, 0, 1}),
+					StreamSettings: &internet.StreamConfig{
+						SocketSettings: test.socket,
+					},
+				}),
+				ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{}),
+			}}
+			err := ValidateRestrictedProfile(config, testGeoRoot(t))
+			if test.wantFailure && status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("socket settings were not rejected during prepare: %v", err)
+			}
+			if !test.wantFailure && err != nil {
+				t.Fatalf("nil socket settings should remain supported: %v", err)
+			}
+		})
+	}
+}
+
 func TestValidateProfileRoutesRejectsScriptsAndFallbackTags(t *testing.T) {
 	tests := []struct {
 		name   string

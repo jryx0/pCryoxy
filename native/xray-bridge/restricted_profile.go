@@ -281,9 +281,13 @@ func validateProfileInbounds(configs []*core.InboundHandlerConfig) error {
 		if err := validatePlatformInboundSniffing(proxyType, sniffing); err != nil {
 			return err
 		}
-		if stream := receiver.GetStreamSettings(); stream != nil &&
-			(len(stream.GetTcpmasks()) != 0 || len(stream.GetUdpmasks()) != 0) {
-			return status.Error(codes.FailedPrecondition, "FinalMask is supported only on outbound stream settings")
+		if stream := receiver.GetStreamSettings(); stream != nil {
+			if stream.GetSocketSettings() != nil {
+				return status.Error(codes.FailedPrecondition, "inbound socket settings are unsupported in P0")
+			}
+			if len(stream.GetTcpmasks()) != 0 || len(stream.GetUdpmasks()) != 0 {
+				return status.Error(codes.FailedPrecondition, "FinalMask is supported only on outbound stream settings")
+			}
 		}
 
 		switch proxyType {
