@@ -1,8 +1,11 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"os"
@@ -29,9 +32,11 @@ import (
 	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xmc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -151,6 +156,176 @@ func TestValidateRestrictedProfileRejectsSocketSettings(t *testing.T) {
 				t.Fatal("prepare mutated the caller's protobuf configuration")
 			}
 		})
+	}
+}
+
+func TestPrepareProfileOutboundsDerivesXMCKeysWithoutMutatingInput(t *testing.T) {
+	raw, err := proto.Marshal(&xmc.Config{
+		Password: "test-password",
+		Profiles: []*xmc.Profile{{Username: "test-user", Uuid: []byte{1}, TexturesValue: "value", TexturesSignature: "signature"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := []*core.OutboundHandlerConfig{
+		profileTestReject(),
+		{
+			Tag:           "node/xmc",
+			ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+				StreamSettings: &internet.StreamConfig{Tcpmasks: []*serial.TypedMessage{{Type: finalMaskTCPXMC, Value: raw}}},
+			}),
+		},
+	}
+	before := proto.CloneOf(&core.Config{Outbound: configs})
+	prepared, err := prepareProfileOutbounds(configs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(&core.Config{Outbound: configs}, before) {
+		t.Fatal("outbound preparation mutated the caller's protobuf")
+	}
+	senderMessage, err := prepared[1].GetSenderSettings().GetInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := senderMessage.(*proxyman.SenderConfig)
+	var got xmc.Config
+	if err := proto.Unmarshal(sender.GetStreamSettings().GetTcpmasks()[0].GetValue(), &got); err != nil {
+		t.Fatal(err)
+	}
+	key, err := xmc.DeriveRSAKey("test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPublic, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.GetRsaPrivateKey(), x509.MarshalPKCS1PrivateKey(key)) ||
+		!bytes.Equal(got.GetRsaPublicKey(), wantPublic) {
+		t.Fatal("bridge-derived XMC RSA keys do not match the password-derived key")
+	}
+}
+
+func TestStartupAndTransactionOutboundPreparationAreEquivalent(t *testing.T) {
+	raw, err := proto.Marshal(&xmc.Config{
+		Password: "test-password",
+		Profiles: []*xmc.Profile{{Username: "test-user", Uuid: []byte{1}, TexturesValue: "value", TexturesSignature: "signature"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := profileTestConfig()
+	config.Outbound = []*core.OutboundHandlerConfig{
+		profileTestReject(),
+		{
+			Tag:           "node/xmc",
+			ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+				StreamSettings: &internet.StreamConfig{Tcpmasks: []*serial.TypedMessage{{Type: finalMaskTCPXMC, Value: raw}}},
+			}),
+		},
+	}
+	before := proto.CloneOf(config)
+	prepared, err := prepareProfileOutbounds(config.GetOutbound())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := grpc.NewServer()
+	defer server.Stop()
+	runtime, stop, err := RegisterRuntime(server, config, lifecycleGeoRoot(t, "outbound-equivalence", "equivalence.example", 3),
+		func(context.Context) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := stop(); err != nil {
+			t.Errorf("stop runtime: %v", err)
+		}
+	}()
+	if !proto.Equal(config, before) {
+		t.Fatal("startup preparation mutated the caller's configuration")
+	}
+
+	_, _, _, startupTags, ok := runtime.router.RouteSnapshot()
+	if !ok {
+		t.Fatal("startup route view is unavailable")
+	}
+	startupHasXMC := false
+	for _, tag := range startupTags {
+		if tag == "node/xmc" {
+			startupHasXMC = true
+			break
+		}
+	}
+	if !startupHasXMC {
+		t.Fatal("startup route view omitted the prepared XMC outbound")
+	}
+	for _, handler := range runtime.outbounds.ListHandlers(context.Background()) {
+		if handler.Tag() == "node/xmc" {
+			t.Fatal("startup registered the dynamic XMC outbound in the live outbound manager")
+		}
+	}
+	transactionHandlers, err := runtime.createOutboundHandlers(prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := closeOutboundHandlers(transactionHandlers); err != nil {
+			t.Errorf("close transaction candidate: %v", err)
+		}
+	}()
+	if len(transactionHandlers) != 1 || transactionHandlers[0].Tag() != prepared[1].GetTag() ||
+		!proto.Equal(transactionHandlers[0].SenderSettings(), prepared[1].GetSenderSettings()) ||
+		!proto.Equal(transactionHandlers[0].ProxySettings(), prepared[1].GetProxySettings()) {
+		t.Fatal("runtime transaction did not use the prepared startup outbound settings")
+	}
+}
+
+func TestPrepareProfileOutboundsRejectsSuppliedXMCRSAFields(t *testing.T) {
+	for _, field := range []protowire.Number{8, 9} {
+		t.Run(fmt.Sprintf("field-%d", field), func(t *testing.T) {
+			raw, err := proto.Marshal(&xmc.Config{
+				Password: "test-password",
+				Profiles: []*xmc.Profile{{Username: "test-user", Uuid: []byte{1}, TexturesValue: "value", TexturesSignature: "signature"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = protowire.AppendTag(raw, field, protowire.BytesType)
+			raw = protowire.AppendBytes(raw, nil)
+			configs := []*core.OutboundHandlerConfig{
+				profileTestReject(),
+				{
+					Tag:           "node/xmc",
+					ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+					SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+						StreamSettings: &internet.StreamConfig{Tcpmasks: []*serial.TypedMessage{{Type: finalMaskTCPXMC, Value: raw}}},
+					}),
+				},
+			}
+			if _, err := prepareProfileOutbounds(configs); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("caller-supplied XMC RSA field %d was accepted: %v", field, err)
+			}
+		})
+	}
+}
+
+func TestPrepareProfileOutboundsRejectsEnabledMux(t *testing.T) {
+	configs := []*core.OutboundHandlerConfig{
+		profileTestReject(),
+		{
+			Tag:           "node/mux",
+			ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+				MultiplexSettings: &proxyman.MultiplexingConfig{Enabled: true},
+			}),
+		},
+	}
+	if _, err := prepareProfileOutbounds(configs); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("mux.enabled=true was accepted: %v", err)
 	}
 }
 
@@ -478,6 +653,11 @@ func TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes(t *testing.T) {
 			mask := &serial.TypedMessage{Type: test.name}
 			if test.name == finalMaskTCPFragment {
 				mask = serial.ToTypedMessage(&fragment.Config{LengthsMin: []int64{1}, LengthsMax: []int64{1}, DelaysMin: []int64{0}, DelaysMax: []int64{0}})
+			} else if test.name == finalMaskTCPXMC {
+				mask = serial.ToTypedMessage(&xmc.Config{
+					Password: "test-password",
+					Profiles: []*xmc.Profile{{Username: "test-user", Uuid: []byte{1}, TexturesValue: "value", TexturesSignature: "signature"}},
+				})
 			}
 			stream := &internet.StreamConfig{}
 			if test.tcp {
@@ -497,9 +677,13 @@ func TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes(t *testing.T) {
 				t.Fatalf("explicit FinalMask type rejected during prepare: %v", err)
 			}
 
+			prepared, err := prepareProfileOutbounds(config.Outbound)
+			if err != nil {
+				t.Fatal(err)
+			}
 			runtimeConfig := &core.Config{
 				App:      config.App,
-				Outbound: config.Outbound,
+				Outbound: prepared,
 			}
 			instance, err := core.New(runtimeConfig)
 			if err != nil {

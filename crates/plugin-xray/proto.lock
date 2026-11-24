@@ -32,20 +32,20 @@
     { "path": "crates/plugin-xray/proto/core/config.proto", "sha256": "312ef0a4a9add73bbc044eab8864025fd8452ede49e7687fe75cccb17a749394" },
     { "path": "crates/plugin-xray/proto/common/net/network.proto", "sha256": "c7b4623d176f5cf63995df8fa225f72fe8ffd03725df786764e5f5a5660d299b" },
     { "path": "crates/plugin-xray/proto/LICENSE", "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5" },
-    { "path": "native/xray-bridge/core_control.proto", "sha256": "219b73833e9d369e5a47f6aa0ff16648d210b20b448e7a8dc461b263b17e6a33" }
+    { "path": "native/xray-bridge/core_control.proto", "sha256": "b2deab43c7303717d61ac2af99ba151a4723e235c118442678def59b062a1d3f" }
   ],
   "descriptor": {
     "path": "crates/plugin-xray/proto/descriptor.pb",
-    "sha256": "7aa1dc216b86f9ee871ce080b84a884064e2aa7842054167bb96ccc3bf04123b"
+    "sha256": "ab75bace425517b416b98c1af6bcaa546a7beed28da9fec008130164f58b02d0"
   },
   "goBindings": {
     "service": "pcryoxy.bridge.v1.Control",
     "module": "gitee.com/ParvaUltra/pCryoxy/native/xray-bridge",
     "package": "bridge",
     "inputSizes": {
-      "native/xray-bridge/core_control.proto": 2125,
+      "native/xray-bridge/core_control.proto": 2470,
       "crates/plugin-xray/proto/common/serial/typed_message.proto": 473,
-      "crates/plugin-xray/proto/descriptor.pb": 9607
+      "crates/plugin-xray/proto/descriptor.pb": 10044
     },
     "protocVersionOutput": "libprotoc 29.5",
     "plugins": [
@@ -76,13 +76,13 @@
     "outputs": [
       {
         "path": "native/xray-bridge/core_control.pb.go",
-        "bytes": 32541,
-        "sha256": "f6e3cf3a4e2ee59656b35ed43d01a3eae29c0167f9c7706a2c72851a7f5bd548"
+        "bytes": 36353,
+        "sha256": "c9eb22e64e6badeaa48a6cbada7b5dd822ff4d8c100ec6fd9a745428f8b1ff85"
       },
       {
         "path": "native/xray-bridge/core_control_grpc.pb.go",
-        "bytes": 12368,
-        "sha256": "c151d7d3041bc85251b982b809108c6e359d8e2bd87262096783235345c81df9"
+        "bytes": 14242,
+        "sha256": "c32f5aa57b34be7c529bb287f4464901e4a2ad0ff8542a34241d0e9600cc100e"
       }
     ]
   },
@@ -115,6 +115,7 @@
     "/xray.app.router.command.RoutingService/ListRule",
     "/pcryoxy.bridge.v1.Control/QueryState",
     "/pcryoxy.bridge.v1.Control/ReplaceRoutes",
+    "/pcryoxy.bridge.v1.Control/ReplaceRoutingAndOutbounds",
     "/pcryoxy.bridge.v1.Control/ReloadGeo",
     "/pcryoxy.bridge.v1.Control/Rollback",
     "/pcryoxy.bridge.v1.Control/QueryOperation",

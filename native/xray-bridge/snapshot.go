@@ -20,13 +20,9 @@ func (s *Runtime) QueryState(ctx context.Context, req *QueryStateRequest) (*Quer
 	if id := req.GetInstanceId(); id != "" && id != s.instance {
 		return nil, status.Error(codes.Aborted, "instance conflict; resync without instance_id")
 	}
-	epoch, revision, geo, live := s.router.RouteGeoState()
+	epoch, revision, geo, tags, live := s.router.RouteSnapshot()
 	if !live {
 		return nil, status.Error(codes.Unavailable, "router closed")
-	}
-	var tags []string
-	for _, handler := range s.outbounds.ListHandlers(ctx) {
-		tags = append(tags, handler.Tag())
 	}
 	sort.Strings(tags)
 	digest := sha256.New()
@@ -35,7 +31,7 @@ func (s *Runtime) QueryState(ctx context.Context, req *QueryStateRequest) (*Quer
 		_, _ = digest.Write([]byte(tag))
 	}
 
-	caps := []string{"replace_routes", "route_rollback", "query_operation"}
+	caps := []string{"replace_routes", "replace_routing_and_outbounds", "route_rollback", "query_operation"}
 	if s.geo != nil {
 		caps = append(caps, "reload_geo")
 	}
@@ -44,8 +40,8 @@ func (s *Runtime) QueryState(ctx context.Context, req *QueryStateRequest) (*Quer
 		OutboundTagDigest: hex.EncodeToString(digest.Sum(nil))}, nil
 }
 
-func (s *Runtime) receipt(epoch, revision uint64, geo string, point *router.RetainedRoutes, effect ApplyEffect) *CommitReceipt {
+func (s *Runtime) receipt(epoch, revision uint64, geo string, point *router.RetainedRoutes, effect ApplyEffect, withOutbounds bool) *CommitReceipt {
 	id := rand.Text()
-	s.points[id] = point
+	s.points[id] = &rollbackPoint{routes: point, withOutbounds: withOutbounds}
 	return &CommitReceipt{InstanceId: s.instance, Epoch: epoch, Revision: revision, GeoVersion: geo, RetainedVersionId: id, Effect: effect}
 }

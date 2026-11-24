@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"crypto/x509"
 	"fmt"
 	"io/fs"
 	"math"
@@ -35,6 +36,7 @@ import (
 	_ "github.com/xtls/xray-core/transport/internet/udp"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -315,6 +317,27 @@ func isLoopbackListenAddress(address interface {
 }
 
 func validateProfileOutbounds(configs []*core.OutboundHandlerConfig) error {
+	_, err := prepareProfileOutbounds(configs)
+	return err
+}
+
+func prepareProfileOutbounds(configs []*core.OutboundHandlerConfig) ([]*core.OutboundHandlerConfig, error) {
+	prepared := make([]*core.OutboundHandlerConfig, len(configs))
+	for i, config := range configs {
+		if config != nil {
+			prepared[i] = proto.CloneOf(config)
+		}
+	}
+	if err := validateProfileOutboundsInPlace(prepared); err != nil {
+		return nil, err
+	}
+	if err := deriveProfileXMCKeys(prepared); err != nil {
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func validateProfileOutboundsInPlace(configs []*core.OutboundHandlerConfig) error {
 	if len(configs) == 0 || configs[0] == nil || configs[0].GetTag() != "sys/reject" ||
 		configs[0].GetProxySettings() == nil || configs[0].GetProxySettings().GetType() != profileOutboundReject {
 		return status.Error(codes.FailedPrecondition, "first outbound must be sys/reject blackhole")
@@ -357,6 +380,9 @@ func validateProfileOutbounds(configs []*core.OutboundHandlerConfig) error {
 				len(settings.Noises) != 0 || len(settings.FinalRules) != 0 {
 				return status.Error(codes.FailedPrecondition, "freedom outbound supports direct routing only")
 			}
+			if cfg.GetTag() == "sys/reject" {
+				return status.Error(codes.FailedPrecondition, "sys/reject cannot be replaced")
+			}
 		case *proxydns.Config:
 			if proxyType != profileOutboundDNS {
 				return status.Error(codes.InvalidArgument, "outbound proxy type mismatch")
@@ -367,8 +393,88 @@ func validateProfileOutbounds(configs []*core.OutboundHandlerConfig) error {
 		default:
 			return status.Error(codes.InvalidArgument, "invalid outbound proxy settings")
 		}
+		if cfg.GetTag() == "sys/direct" && proxyType != profileOutboundFree {
+			return status.Error(codes.FailedPrecondition, "sys/direct cannot be replaced")
+		}
 		if err := validateSenderSettings(cfg.GetSenderSettings()); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func systemOutboundBaseline(configs []*core.OutboundHandlerConfig) map[string]*core.OutboundHandlerConfig {
+	baseline := make(map[string]*core.OutboundHandlerConfig, 2)
+	for _, cfg := range configs {
+		if cfg != nil && (cfg.GetTag() == "sys/reject" || cfg.GetTag() == "sys/direct") {
+			baseline[cfg.GetTag()] = proto.CloneOf(cfg)
+		}
+	}
+	return baseline
+}
+
+func validateSystemOutbounds(configs []*core.OutboundHandlerConfig, baseline map[string]*core.OutboundHandlerConfig) error {
+	current := systemOutboundBaseline(configs)
+	for _, tag := range []string{"sys/reject", "sys/direct"} {
+		expected, existed := baseline[tag]
+		actual, present := current[tag]
+		if existed != present || existed && !proto.Equal(expected, actual) {
+			return status.Errorf(codes.FailedPrecondition, "%s cannot be deleted, added, or replaced", tag)
+		}
+	}
+	return nil
+}
+
+func deriveProfileXMCKeys(configs []*core.OutboundHandlerConfig) error {
+	marshal := proto.MarshalOptions{Deterministic: true}
+	for _, cfg := range configs {
+		raw := cfg.GetSenderSettings()
+		if raw == nil {
+			continue
+		}
+		instance, err := raw.GetInstance()
+		if err != nil {
+			return status.Error(codes.InvalidArgument, "invalid outbound sender settings")
+		}
+		sender, ok := instance.(*proxyman.SenderConfig)
+		if !ok || sender.GetStreamSettings() == nil {
+			continue
+		}
+		changed := false
+		for _, mask := range sender.GetStreamSettings().GetTcpmasks() {
+			if mask.GetType() != finalMaskTCPXMC {
+				continue
+			}
+			config := new(xmc.Config)
+			if err := proto.Unmarshal(mask.GetValue(), config); err != nil {
+				return status.Error(codes.InvalidArgument, "invalid XMC FinalMask payload")
+			}
+			if config.GetPassword() == "" || len(config.GetProfiles()) == 0 {
+				return status.Error(codes.InvalidArgument, "XMC requires a password and at least one profile")
+			}
+			privateKey, err := xmc.DeriveRSAKey(config.GetPassword())
+			if err != nil {
+				return status.Error(codes.InvalidArgument, "XMC RSA key derivation failed")
+			}
+			publicDER, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+			if err != nil {
+				return status.Error(codes.Internal, "XMC RSA public key encoding failed")
+			}
+			config.RsaPrivateKey = x509.MarshalPKCS1PrivateKey(privateKey)
+			config.RsaPublicKey = publicDER
+			payload, err := marshal.Marshal(config)
+			if err != nil {
+				return status.Error(codes.Internal, "XMC FinalMask encoding failed")
+			}
+			mask.Value = payload
+			changed = true
+		}
+		if changed {
+			payload, err := marshal.Marshal(sender)
+			if err != nil {
+				return status.Error(codes.Internal, "outbound sender settings encoding failed")
+			}
+			raw.Value = payload
 		}
 	}
 	return nil
@@ -406,6 +512,9 @@ func validateSenderSettings(raw *serial.TypedMessage) error {
 	if !ok || !knownGeoFields(sender.ProtoReflect()) {
 		return status.Error(codes.FailedPrecondition, "unknown outbound sender field")
 	}
+	if sender.GetMultiplexSettings().GetEnabled() {
+		return status.Error(codes.FailedPrecondition, "mux.enabled=true is unsupported in P0")
+	}
 	stream := sender.GetStreamSettings()
 	if stream == nil {
 		return nil
@@ -442,6 +551,9 @@ func validateFinalMask(raw *serial.TypedMessage, tcp bool) error {
 	if err := proto.Unmarshal(raw.GetValue(), config); err != nil {
 		return status.Error(codes.InvalidArgument, "invalid FinalMask payload")
 	}
+	if raw.GetType() == finalMaskTCPXMC && (hasProtoField(raw.GetValue(), 8) || hasProtoField(raw.GetValue(), 9)) {
+		return status.Error(codes.InvalidArgument, "XMC RSA fields must be derived by the bridge")
+	}
 	if !knownGeoFields(config.ProtoReflect()) {
 		return status.Error(codes.FailedPrecondition, "unknown FinalMask field")
 	}
@@ -461,6 +573,25 @@ func validateFinalMask(raw *serial.TypedMessage, tcp bool) error {
 		return status.Error(codes.FailedPrecondition, "FinalMask type does not implement UDP masking")
 	}
 	return nil
+}
+
+func hasProtoField(data []byte, target protowire.Number) bool {
+	for len(data) > 0 {
+		number, wireType, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return false
+		}
+		data = data[n:]
+		if number == target {
+			return true
+		}
+		n = protowire.ConsumeFieldValue(number, wireType, data)
+		if n < 0 {
+			return false
+		}
+		data = data[n:]
+	}
+	return false
 }
 
 func validateFragmentRanges(field string, mins, maxs []int64, lower int64) error {

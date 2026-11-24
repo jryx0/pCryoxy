@@ -22,6 +22,11 @@ type operation struct {
 	err     error
 }
 
+type rollbackPoint struct {
+	routes        *router.RetainedRoutes
+	withOutbounds bool
+}
+
 func (s *Runtime) QueryOperation(ctx context.Context, req *QueryOperationRequest) (*QueryOperationResponse, error) {
 	if err := s.check(ctx); err != nil {
 		return nil, err
