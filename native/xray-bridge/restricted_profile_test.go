@@ -228,10 +228,6 @@ func TestStartupAndTransactionOutboundPreparationAreEquivalent(t *testing.T) {
 		},
 	}
 	before := proto.CloneOf(config)
-	prepared, err := prepareProfileOutbounds(config.GetOutbound())
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	server := grpc.NewServer()
 	defer server.Stop()
@@ -249,39 +245,77 @@ func TestStartupAndTransactionOutboundPreparationAreEquivalent(t *testing.T) {
 		t.Fatal("startup preparation mutated the caller's configuration")
 	}
 
-	_, _, _, startupTags, ok := runtime.router.RouteSnapshot()
-	if !ok {
-		t.Fatal("startup route view is unavailable")
+	startupPrivateKey, startupPublicKey := readXMCOutboundKeys(t, runtime.router)
+	if len(startupPrivateKey) == 0 || len(startupPublicKey) == 0 {
+		t.Fatal("startup XMC handler has empty derived RSA key bytes")
 	}
-	startupHasXMC := false
-	for _, tag := range startupTags {
-		if tag == "node/xmc" {
-			startupHasXMC = true
-			break
-		}
-	}
-	if !startupHasXMC {
-		t.Fatal("startup route view omitted the prepared XMC outbound")
-	}
-	for _, handler := range runtime.outbounds.ListHandlers(context.Background()) {
-		if handler.Tag() == "node/xmc" {
-			t.Fatal("startup registered the dynamic XMC outbound in the live outbound manager")
-		}
-	}
-	transactionHandlers, err := runtime.createOutboundHandlers(prepared)
+	state, err := runtime.QueryState(context.Background(), &QueryStateRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := closeOutboundHandlers(transactionHandlers); err != nil {
-			t.Errorf("close transaction candidate: %v", err)
-		}
-	}()
-	if len(transactionHandlers) != 1 || transactionHandlers[0].Tag() != prepared[1].GetTag() ||
-		!proto.Equal(transactionHandlers[0].SenderSettings(), prepared[1].GetSenderSettings()) ||
-		!proto.Equal(transactionHandlers[0].ProxySettings(), prepared[1].GetProxySettings()) {
-		t.Fatal("runtime transaction did not use the prepared startup outbound settings")
+	receipt, err := runtime.ReplaceRoutingAndOutbounds(context.Background(), &ReplaceRoutingAndOutboundsRequest{
+		Header:       &OpHeader{OperationId: "equivalent-xmc", InstanceId: state.GetInstanceId(), ExpectedEpoch: state.GetEpoch()},
+		Outbounds:    config.GetOutbound(),
+		RouterConfig: serial.ToTypedMessage(&router.Config{}),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	if receipt.GetEpoch() != state.GetEpoch()+1 {
+		t.Fatalf("outbound transaction epoch=%d, want %d", receipt.GetEpoch(), state.GetEpoch()+1)
+	}
+	transactionPrivateKey, transactionPublicKey := readXMCOutboundKeys(t, runtime.router)
+	if len(transactionPrivateKey) == 0 || len(transactionPublicKey) == 0 {
+		t.Fatal("transaction XMC handler has empty derived RSA key bytes")
+	}
+	if !bytes.Equal(startupPrivateKey, transactionPrivateKey) || !bytes.Equal(startupPublicKey, transactionPublicKey) {
+		t.Fatal("startup and transaction XMC RSA key bytes differ")
+	}
+	if !proto.Equal(config, before) {
+		t.Fatal("startup or transaction preparation mutated the caller's configuration")
+	}
+}
+
+func readXMCOutboundKeys(t *testing.T, r *router.Router) ([]byte, []byte) {
+	t.Helper()
+	var privateKey, publicKey []byte
+	err := r.WithRouteSnapshot(func(_, _ uint64, _ string, handlers []outbound.Handler) error {
+		for _, handler := range handlers {
+			if handler.Tag() != "node/xmc" {
+				continue
+			}
+			senderSettings := handler.SenderSettings()
+			if senderSettings == nil {
+				return errors.New("node/xmc has no sender settings")
+			}
+			senderMessage, err := senderSettings.GetInstance()
+			if err != nil {
+				return fmt.Errorf("decode node/xmc sender settings: %w", err)
+			}
+			sender, ok := senderMessage.(*proxyman.SenderConfig)
+			if !ok || sender.GetStreamSettings() == nil {
+				return errors.New("node/xmc sender settings have no stream configuration")
+			}
+			for _, mask := range sender.GetStreamSettings().GetTcpmasks() {
+				if mask == nil || mask.GetType() != finalMaskTCPXMC {
+					continue
+				}
+				var config xmc.Config
+				if err := proto.Unmarshal(mask.GetValue(), &config); err != nil {
+					return fmt.Errorf("decode node/xmc FinalMask: %w", err)
+				}
+				privateKey = bytes.Clone(config.GetRsaPrivateKey())
+				publicKey = bytes.Clone(config.GetRsaPublicKey())
+				return nil
+			}
+			return errors.New("node/xmc has no XMC FinalMask")
+		}
+		return errors.New("node/xmc is absent from route view")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return privateKey, publicKey
 }
 
 func TestPrepareProfileOutboundsRejectsSuppliedXMCRSAFields(t *testing.T) {

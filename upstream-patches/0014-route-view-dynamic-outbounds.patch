@@ -368,22 +368,25 @@ index 1de2046..2ac9a41 100644
  func (r *Router) RouteEpoch() (uint64, bool) {
  	epoch, _, ok := r.RouteState()
  	return epoch, ok
-@@ -76,0 +81,16 @@
-+func (r *Router) RouteSnapshot() (uint64, uint64, string, []string, bool) {
+@@ -76,0 +81,19 @@
++// WithRouteSnapshot keeps the view leased while the callback inspects its handlers.
++func (r *Router) WithRouteSnapshot(read func(uint64, uint64, string, []outbound.Handler) error) error {
++	if read == nil {
++		return errors.New("route snapshot reader required")
++	}
 +	view := r.acquire()
 +	if view == nil {
-+		return 0, 0, "", nil, false
++		return errors.New("route snapshot unavailable")
 +	}
 +	defer view.release()
-+	var tags []string
++	handlers := make([]outbound.Handler, 0)
 +	if view.outbounds != nil {
-+		tags = make([]string, 0, len(view.outbounds.handlers))
-+		for tag := range view.outbounds.handlers {
-+			tags = append(tags, tag)
++		handlers = make([]outbound.Handler, 0, len(view.outbounds.handlers))
++		for _, handler := range view.outbounds.handlers {
++			handlers = append(handlers, handler)
 +		}
 +	}
-+	slices.Sort(tags)
-+	return view.epoch, view.revision, view.geoVersion, tags, true
++	return read(view.epoch, view.revision, view.geoVersion, handlers)
 +}
 @@ -111,22 +116,78 @@ func (r *viewResource) release() {
  }

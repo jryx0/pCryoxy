@@ -81,6 +81,7 @@ func (s *Runtime) ReplaceRoutingAndOutbounds(ctx context.Context, req *ReplaceRo
 		if err := validateSystemOutbounds(prepared, s.systemOutbounds); err != nil {
 			return nil, err
 		}
+		// 必须先校验保留出站未被替换，再创建 handler；createOutboundHandlers 跳过 sys/* 不等于允许替换
 		overrides := make(map[string]string)
 		for _, override := range req.GetDesiredOverrides() {
 			tag := override.GetBalancerTag()
@@ -100,7 +101,7 @@ func (s *Runtime) ReplaceRoutingAndOutbounds(ctx context.Context, req *ReplaceRo
 		if err != nil {
 			return nil, routeError(err)
 		}
-		return s.receipt(h.GetExpectedEpoch()+1, h.GetExpectedEpoch()+1, point.GeoVersion(), point, ApplyEffect_APPLIED, true), nil
+		return s.receipt(h.GetExpectedEpoch()+1, h.GetExpectedEpoch()+1, point.GeoVersion(), point, ApplyEffect_APPLIED), nil
 	})
 }
 
@@ -167,7 +168,7 @@ func (s *Runtime) ReplaceRoutes(ctx context.Context, req *ReplaceRoutesRequest) 
 		if err != nil {
 			return nil, routeError(err)
 		}
-		return s.receipt(h.GetExpectedEpoch()+1, h.GetExpectedEpoch()+1, prev.GeoVersion(), prev, ApplyEffect_APPLIED, false), nil
+		return s.receipt(h.GetExpectedEpoch()+1, h.GetExpectedEpoch()+1, prev.GeoVersion(), prev, ApplyEffect_APPLIED), nil
 	})
 }
 
@@ -191,7 +192,7 @@ func (s *Runtime) Rollback(ctx context.Context, req *RollbackRequest) (*CommitRe
 		if err != nil {
 			return nil, status.Error(codes.FailedPrecondition, "rollback point unavailable")
 		}
-		return s.receipt(h.GetExpectedEpoch()+1, point.routes.RouteRevision(), point.routes.GeoVersion(), prev, ApplyEffect_ROLLED_BACK, point.withOutbounds), nil
+		return s.receipt(h.GetExpectedEpoch()+1, point.routes.RouteRevision(), point.routes.GeoVersion(), prev, ApplyEffect_ROLLED_BACK), nil
 	})
 }
 

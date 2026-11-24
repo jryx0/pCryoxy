@@ -256,6 +256,6 @@ func (s *Runtime) ReloadGeo(ctx context.Context, req *ReloadGeoRequest) (*Commit
 		if err != nil {
 			return nil, err
 		}
-		return s.receipt(epoch+1, req.GetSnapshotRevision(), req.GetAssetVersionId(), prev, ApplyEffect_APPLIED, false), nil
+		return s.receipt(epoch+1, req.GetSnapshotRevision(), req.GetAssetVersionId(), prev, ApplyEffect_APPLIED), nil
 	})
 }

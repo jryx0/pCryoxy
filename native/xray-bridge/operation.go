@@ -23,8 +23,7 @@ type operation struct {
 }
 
 type rollbackPoint struct {
-	routes        *router.RetainedRoutes
-	withOutbounds bool
+	routes *router.RetainedRoutes
 }
 
 func (s *Runtime) QueryOperation(ctx context.Context, req *QueryOperationRequest) (*QueryOperationResponse, error) {
