@@ -165,7 +165,8 @@ SHA-256 为 `bbf6f768f4cd15e1888d239837fac88e992bacc35cdf73433b8908f375a25db5`�
 
 - Windows 原生 Git Bash，`cargo fmt --all --check`、`cargo clippy --workspace
   --all-targets --locked --offline -- -D warnings`、`cargo test --workspace --locked
-  --offline` 均退出 0。测试为 106 passed、0 failed、13 ignored；其中 9 项为
+  --offline` 均退出 0。测试为 107 passed、0 failed、13 ignored；本轮新增
+  `hysteria2_final_mask_is_preserved`。其中 9 项为
   `local_interop`，需要显式指定固定核心并执行 ignored。另 4 项属于 secure-store：
   `concurrent_process_child` 由 `actual_cross_process_provisioning_and_commits_survive_test_cleanup`
   调用，`restart_child` 由 `actual_windows_large_secret_restart_hmac_and_staging`
@@ -179,4 +180,6 @@ SHA-256 为 `bbf6f768f4cd15e1888d239837fac88e992bacc35cdf73433b8908f375a25db5`�
   把补充测试替代为原工作区命令通过。
 - Windows 全工作区和 Linux 允许的工作区测试均包含 PC-06 parser 23 个测试；
   Linux 排除 `pcryoxy-app` 的原因是它引入 GTK/WebKit 系统依赖，按 `01c29be`
-  不安装系统包。持久日志位于 `~/.agent-tools/run/pc07/logs/native-*`。
+  不安装系统包。Windows 修正验证日志位于
+  `~/.agent-tools/run/pc07/logs/correction-win-{fmt,clippy-verified,test}.log`；
+  先前验证日志位于 `~/.agent-tools/run/pc07/logs/native-*`。
