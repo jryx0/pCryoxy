@@ -45,6 +45,7 @@ pub(crate) fn build_snapshot<S: StagingSecretStore>(
             return Err(ParseError::BatchRejected(vec![crate::LineError {
                 line: candidate.line,
                 code: "fingerprint_conflict",
+                hint: None,
             }]));
         }
 

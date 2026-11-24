@@ -1,11 +1,14 @@
 use std::num::NonZeroU64;
 
 use core_ir::{
-    Action, AffectedIds, CanonicalNodeKey, CredentialId, DisplayName, Endpoint, FinalMaskOption,
-    Fingerprint, GroupId, InputError, InputFieldError, LinkOptions, Match, Member, Network, Node,
-    NodeId, NodeState, ParsedChange, PortRange, Protocol, ProtocolOptions, ProxyGroup, RoutingRule,
-    RuleId, SecretRef, Security, SecurityOptions, Snapshot, Strategy, TlsOptions, Transport,
-    TransportOptions, VlessEncryption, VlessFlow, VlessOptions, validate_change, validate_snapshot,
+    Action, AffectedIds, CanonicalNodeKey, CongestionControl, CredentialId, DisplayName, Endpoint,
+    FinalMaskOption, Fingerprint, FragmentPackets, GroupId, InputError, InputFieldError, IpCidr,
+    LinkOptions, MaskRange, MasqueAuthentication, MasqueOptions, Match, Member, Network, Node,
+    NodeId, NodeState, NoiseItem, NoisePacket, NoiseSegment, ParsedChange, PortRange, Protocol,
+    ProtocolOptions, ProxyGroup, RoutingRule, RuleId, SecretRef, Security, SecurityOptions,
+    Snapshot, Strategy, SudokuAscii, SudokuMask, TlsOptions, Transport, TransportOptions,
+    VlessEncryption, VlessFlow, VlessOptions, WireGuardConfig, WireGuardOptions, WireGuardPeer,
+    XmcProfile, validate_change, validate_snapshot,
 };
 
 fn credential_bytes() -> [u8; 32] {
@@ -105,6 +108,309 @@ fn refresh_fingerprint(node: &mut Node) {
         path_or_service_name: node.link.path_or_service_name.as_deref(),
     })
     .expect("valid refreshed fingerprint");
+}
+
+fn advanced_node(options: ProtocolOptions) -> Node {
+    let mut node = node(1, "advanced");
+    node.protocol = options.protocol();
+    node.options = options;
+    node.link = LinkOptions {
+        transport: Transport::Native,
+        security: Security::None,
+        sni: None,
+        path_or_service_name: None,
+        transport_options: TransportOptions::Native,
+        security_options: SecurityOptions::None,
+        final_mask: None,
+    };
+    refresh_fingerprint(&mut node);
+    node
+}
+
+fn wireguard_config() -> WireGuardConfig {
+    let address =
+        IpCidr::new("192.0.2.1".parse().unwrap(), 32).unwrap_or_else(|_| panic!("valid address"));
+    WireGuardConfig {
+        private_key: SecretRef(10),
+        addresses: vec![address.clone()],
+        peers: vec![WireGuardPeer {
+            public_key: [1; 32],
+            endpoint: Endpoint::new("example.invalid", 51820).unwrap(),
+            allowed_ips: vec![address],
+            preshared_key: Some(SecretRef(11)),
+            keep_alive_seconds: 65535,
+        }],
+        mtu: Some(1280),
+        reserved: Some([1, 2, 3]),
+    }
+}
+
+#[test]
+fn wireguard_advanced_configuration_enforces_resource_limits() {
+    let config = wireguard_config();
+    let make = |config| {
+        snapshot(
+            1,
+            vec![advanced_node(ProtocolOptions::WireGuard(
+                WireGuardOptions::configured(config),
+            ))],
+        )
+    };
+    assert!(validate_snapshot(make(config.clone())).is_ok());
+
+    let mut invalid = config.clone();
+    invalid.mtu = Some(1279);
+    assert!(matches!(
+        validate_snapshot(make(invalid)),
+        Err(InputError::InvalidWireGuard(_))
+    ));
+    let mut invalid = config.clone();
+    invalid.mtu = Some(1501);
+    assert!(matches!(
+        validate_snapshot(make(invalid)),
+        Err(InputError::InvalidWireGuard(_))
+    ));
+    let mut invalid = config.clone();
+    invalid.addresses.clear();
+    assert!(matches!(
+        validate_snapshot(make(invalid)),
+        Err(InputError::InvalidWireGuard(_))
+    ));
+    let mut invalid = config.clone();
+    invalid.addresses.resize(65, invalid.addresses[0].clone());
+    assert!(matches!(
+        validate_snapshot(make(invalid)),
+        Err(InputError::InvalidWireGuard(_))
+    ));
+    let mut invalid = config.clone();
+    invalid.peers.resize(17, invalid.peers[0].clone());
+    assert!(matches!(
+        validate_snapshot(make(invalid)),
+        Err(InputError::InvalidWireGuard(_))
+    ));
+    let mut invalid = config.clone();
+    invalid.peers[0].allowed_ips.clear();
+    assert!(matches!(
+        validate_snapshot(make(invalid)),
+        Err(InputError::InvalidWireGuard(_))
+    ));
+    let mut invalid = config;
+    let address = invalid.peers[0].allowed_ips[0].clone();
+    invalid.peers[0].allowed_ips.resize(65, address);
+    assert!(matches!(
+        validate_snapshot(make(invalid)),
+        Err(InputError::InvalidWireGuard(_))
+    ));
+}
+
+#[test]
+fn masque_remote_dns_is_bounded_and_round_trips_secret_references() {
+    let dns = "192.0.2.53".parse().unwrap();
+    let options = MasqueOptions {
+        congestion_control: CongestionControl::Cubic,
+        authentication: MasqueAuthentication::Basic {
+            user: SecretRef(20),
+            pass: SecretRef(21),
+        },
+        remote_dns: vec![dns; 8],
+    };
+    let input = snapshot(
+        1,
+        vec![advanced_node(ProtocolOptions::Masque(options.clone()))],
+    );
+    let stored = validate_snapshot(input.clone()).unwrap().to_stored();
+    assert_eq!(stored.schema_version(), Some(1));
+    assert!(stored.restore().unwrap() == input);
+    let mut invalid = options;
+    invalid.remote_dns.push(dns);
+    assert!(matches!(
+        validate_snapshot(snapshot(
+            1,
+            vec![advanced_node(ProtocolOptions::Masque(invalid))]
+        )),
+        Err(InputError::InvalidMasque(_))
+    ));
+}
+
+fn with_mask(mask: FinalMaskOption) -> Snapshot {
+    let mut node = node(1, "mask");
+    node.link.final_mask = Some(vec![mask]);
+    snapshot(1, vec![node])
+}
+
+fn range(from: i32, to: i32) -> MaskRange {
+    MaskRange { from, to }
+}
+
+#[test]
+fn final_mask_variants_round_trip_without_exposing_secrets() {
+    let sudoku = SudokuMask {
+        password: SecretRef(77),
+        ascii: SudokuAscii::PreferEntropy,
+        custom_table: Some(*b"xpxvvpvv"),
+        padding_min: 0,
+        padding_max: 100,
+    };
+    let masks = [
+        FinalMaskOption::TcpFragment {
+            packets: FragmentPackets::TlsHello,
+            length: range(1, 2),
+            delay: range(0, 3),
+            max_split: range(0, 1),
+        },
+        FinalMaskOption::TcpSudoku(sudoku.clone()),
+        FinalMaskOption::TcpXmc {
+            password: SecretRef(78),
+            hostname: "example.invalid".into(),
+            profiles: vec![XmcProfile {
+                username: "test_user".into(),
+                uuid: [1; 16],
+                textures_value: "value".into(),
+                textures_signature: "signature".into(),
+            }],
+        },
+        FinalMaskOption::UdpMkcpAes128Gcm {
+            password: SecretRef(79),
+        },
+        FinalMaskOption::UdpMkcpHeader {
+            id: 0,
+            domain: Some("example.invalid".into()),
+        },
+        FinalMaskOption::UdpMkcpOriginal,
+        FinalMaskOption::UdpNoise {
+            reset: range(0, 0),
+            items: vec![NoiseItem {
+                rand: range(0, 1),
+                rand_range: None,
+                packet: NoisePacket::None,
+                delay: range(0, 0),
+            }],
+        },
+        FinalMaskOption::UdpSalamander {
+            password: SecretRef(80),
+        },
+        FinalMaskOption::UdpSalamanderGecko {
+            password: SecretRef(81),
+            min_packet_size: 1,
+            max_packet_size: 2048,
+        },
+        FinalMaskOption::UdpSudoku(sudoku),
+    ];
+    for mask in masks {
+        let input = with_mask(mask);
+        let stored = validate_snapshot(input.clone()).unwrap().to_stored();
+        assert!(stored.restore().unwrap() == input);
+    }
+}
+
+#[test]
+fn fragment_lengths_reject_zero_negative_and_reversed_without_rewriting() {
+    let mask = |length| FinalMaskOption::TcpFragment {
+        packets: FragmentPackets::All,
+        length,
+        delay: range(0, 0),
+        max_split: range(0, 0),
+    };
+    assert!(validate_snapshot(with_mask(mask(range(1, 1)))).is_ok());
+    for (from, to) in [(0, 0), (-1, -1), (-1, 5), (5, 3)] {
+        assert!(matches!(
+            validate_snapshot(with_mask(mask(range(from, to)))),
+            Err(InputError::InvalidFinalMask {
+                field: "fragment-length",
+                item: Some(1),
+                range: Some(actual),
+                ..
+            }) if actual == (from, to)
+        ));
+    }
+}
+
+#[test]
+fn noise_limits_measure_maximum_emitted_bytes_and_report_item() {
+    let item = |packet, rand| NoiseItem {
+        rand,
+        rand_range: None,
+        packet,
+        delay: range(0, 0),
+    };
+    let mask = |items| FinalMaskOption::UdpNoise {
+        reset: range(0, 0),
+        items,
+    };
+    let boundary_segments = vec![
+        NoiseSegment::Bytes(vec![0; 2032]),
+        NoiseSegment::Timestamp,
+        NoiseSegment::Counter,
+        NoiseSegment::Nonce,
+    ];
+    assert!(
+        validate_snapshot(with_mask(mask(vec![item(
+            NoisePacket::Segments(boundary_segments.clone()),
+            range(0, 0)
+        )])))
+        .is_ok()
+    );
+    let mut overflow = boundary_segments;
+    overflow.push(NoiseSegment::Bytes(vec![0]));
+    let error = validate_snapshot(with_mask(mask(vec![
+        item(NoisePacket::None, range(0, 0)),
+        item(NoisePacket::Segments(overflow), range(0, 0)),
+    ])));
+    assert!(matches!(
+        error,
+        Err(InputError::InvalidFinalMask {
+            item: Some(2),
+            length: Some(2049),
+            ..
+        })
+    ));
+    for packet in [
+        NoisePacket::Bytes(vec![0; 2048]),
+        NoisePacket::Segments(vec![NoiseSegment::Random(range(0, 2048))]),
+    ] {
+        assert!(validate_snapshot(with_mask(mask(vec![item(packet, range(0, 0))]))).is_ok());
+    }
+    for packet in [
+        NoisePacket::Bytes(vec![0; 2049]),
+        NoisePacket::Segments(vec![NoiseSegment::Random(range(0, 2049))]),
+    ] {
+        assert!(matches!(
+            validate_snapshot(with_mask(mask(vec![item(packet, range(0, 0))]))),
+            Err(InputError::InvalidFinalMask {
+                item: Some(1),
+                length: Some(2049),
+                ..
+            })
+        ));
+    }
+    assert!(
+        validate_snapshot(with_mask(mask(vec![item(
+            NoisePacket::None,
+            range(0, 2048)
+        )])))
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_snapshot(with_mask(mask(vec![item(
+            NoisePacket::None,
+            range(0, 2049)
+        )]))),
+        Err(InputError::InvalidFinalMask {
+            item: Some(1),
+            length: Some(2049),
+            ..
+        })
+    ));
+    for invalid in [
+        item(NoisePacket::None, range(-1, 1)),
+        item(NoisePacket::Segments(Vec::new()), range(0, 0)),
+        item(NoisePacket::Bytes(vec![0]), range(0, 1)),
+    ] {
+        assert!(matches!(
+            validate_snapshot(with_mask(mask(vec![invalid]))),
+            Err(InputError::InvalidFinalMask { item: Some(1), .. })
+        ));
+    }
 }
 
 #[test]

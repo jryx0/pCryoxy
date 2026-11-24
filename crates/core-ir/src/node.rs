@@ -2,6 +2,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 
+use crate::routing::IpCidr;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u64);
 
@@ -146,14 +148,68 @@ pub struct Hysteria2Options {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct WireGuardOptions {
-    pub peers: Vec<IpAddr>,
+pub struct WireGuardPeer {
+    pub public_key: [u8; 32],
+    pub endpoint: Endpoint,
+    pub allowed_ips: Vec<IpCidr>,
+    pub preshared_key: Option<SecretRef>,
+    pub keep_alive_seconds: u16,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct WireGuardConfig {
+    pub private_key: SecretRef,
+    pub addresses: Vec<IpCidr>,
+    pub peers: Vec<WireGuardPeer>,
+    pub mtu: Option<u16>,
     pub reserved: Option<[u8; 3]>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct WireGuardOptions {
+    config: Option<WireGuardConfig>,
+    legacy: Option<(Vec<IpAddr>, Option<[u8; 3]>)>,
+}
+
+impl WireGuardOptions {
+    pub fn configured(config: WireGuardConfig) -> Self {
+        Self {
+            config: Some(config),
+            legacy: None,
+        }
+    }
+
+    pub fn config(&self) -> Option<&WireGuardConfig> {
+        self.config.as_ref()
+    }
+
+    pub fn legacy_peer_ips(&self) -> Option<&[IpAddr]> {
+        self.legacy.as_ref().map(|(peers, _)| peers.as_slice())
+    }
+
+    pub(crate) fn from_legacy(peers: Vec<IpAddr>, reserved: Option<[u8; 3]>) -> Self {
+        Self {
+            config: None,
+            legacy: Some((peers, reserved)),
+        }
+    }
+
+    pub(crate) fn legacy_reserved(&self) -> Option<[u8; 3]> {
+        self.legacy.as_ref().and_then(|(_, reserved)| *reserved)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum MasqueAuthentication {
+    Legacy,
+    Basic { user: SecretRef, pass: SecretRef },
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct MasqueOptions {
     pub congestion_control: CongestionControl,
+    pub authentication: MasqueAuthentication,
+    pub remote_dns: Vec<IpAddr>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -315,7 +371,108 @@ impl LinkOptions {
 #[derive(Clone, PartialEq, Eq)]
 pub enum FinalMaskOption {
     None,
-    Header { name: String, value: String },
+    Header {
+        name: String,
+        value: String,
+    },
+    TcpFragment {
+        packets: FragmentPackets,
+        length: MaskRange,
+        delay: MaskRange,
+        max_split: MaskRange,
+    },
+    TcpSudoku(SudokuMask),
+    TcpXmc {
+        password: SecretRef,
+        hostname: String,
+        profiles: Vec<XmcProfile>,
+    },
+    UdpMkcpAes128Gcm {
+        password: SecretRef,
+    },
+    UdpMkcpHeader {
+        id: u8,
+        domain: Option<String>,
+    },
+    UdpMkcpOriginal,
+    UdpNoise {
+        reset: MaskRange,
+        items: Vec<NoiseItem>,
+    },
+    UdpSalamander {
+        password: SecretRef,
+    },
+    UdpSalamanderGecko {
+        password: SecretRef,
+        min_packet_size: u16,
+        max_packet_size: u16,
+    },
+    UdpSudoku(SudokuMask),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MaskRange {
+    pub from: i32,
+    pub to: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FragmentPackets {
+    All,
+    TlsHello,
+    Range { from: i64, to: i64 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SudokuAscii {
+    Default,
+    Entropy,
+    PreferEntropy,
+    Ascii,
+    PreferAscii,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SudokuMask {
+    pub password: SecretRef,
+    pub ascii: SudokuAscii,
+    pub custom_table: Option<[u8; 8]>,
+    pub padding_min: u8,
+    pub padding_max: u8,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct XmcProfile {
+    pub username: String,
+    pub uuid: [u8; 16],
+    pub textures_value: String,
+    pub textures_signature: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct NoiseItem {
+    pub rand: MaskRange,
+    pub rand_range: Option<MaskRange>,
+    pub packet: NoisePacket,
+    pub delay: MaskRange,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum NoisePacket {
+    None,
+    Bytes(Vec<u8>),
+    Segments(Vec<NoiseSegment>),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum NoiseSegment {
+    Bytes(Vec<u8>),
+    Random(MaskRange),
+    RandomAscii(MaskRange),
+    RandomDigit(MaskRange),
+    Timestamp,
+    Counter,
+    Nonce,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

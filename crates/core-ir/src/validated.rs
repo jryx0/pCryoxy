@@ -5,9 +5,10 @@ use std::num::{NonZeroU16, NonZeroU64};
 use crate::group::{GroupId, Member, ProxyGroup};
 use crate::node::{
     CongestionControl, CredentialId, DisplayName, Endpoint, FinalMaskOption, Fingerprint,
-    Hysteria2Options, InputFieldError, LinkOptions, MasqueOptions, Node, NodeId, NodeState,
+    FragmentPackets, Hysteria2Options, InputFieldError, LinkOptions, MaskRange,
+    MasqueAuthentication, MasqueOptions, Node, NodeId, NodeState, NoisePacket, NoiseSegment,
     Protocol, ProtocolOptions, RealityOptions, SecretRef, Security, SecurityOptions,
-    ShadowsocksCipher, ShadowsocksOptions, TlsOptions, Transport, TransportOptions,
+    ShadowsocksCipher, ShadowsocksOptions, SudokuMask, TlsOptions, Transport, TransportOptions,
     VlessEncryption, VlessFlow, VlessOptions, VmessCipher, VmessOptions, WireGuardOptions,
     XHttpMode,
 };
@@ -41,6 +42,7 @@ impl ValidatedSnapshot {
 }
 
 pub struct StoredSnapshot {
+    schema_version: Option<u32>,
     revision: u64,
     nodes: Vec<StoredNode>,
     groups: Vec<StoredGroup>,
@@ -48,8 +50,13 @@ pub struct StoredSnapshot {
 }
 
 impl StoredSnapshot {
+    pub const fn schema_version(&self) -> Option<u32> {
+        self.schema_version
+    }
+
     fn from_validated(snapshot: &ValidatedSnapshot) -> Self {
         Self {
+            schema_version: Some(1),
             revision: snapshot.0.revision.get(),
             nodes: snapshot.0.nodes.iter().map(StoredNode::from).collect(),
             groups: snapshot.0.groups.iter().map(StoredGroup::from).collect(),
@@ -58,18 +65,38 @@ impl StoredSnapshot {
     }
 
     pub fn restore(&self) -> Result<Snapshot, InputError> {
+        match self.schema_version {
+            None | Some(1) => {}
+            Some(version) => return Err(InputError::UnsupportedSchemaVersion(version)),
+        }
+        if self.schema_version.is_none()
+            && self.nodes.iter().any(|node| {
+                matches!(
+                    node.options,
+                    StoredProtocolOptions::WireGuardV1(_) | StoredProtocolOptions::MasqueV1(_)
+                ) || node.link.final_mask.as_ref().is_some_and(|masks| {
+                    masks
+                        .iter()
+                        .any(|mask| matches!(mask, StoredFinalMaskOption::V1(_)))
+                })
+            })
+        {
+            return Err(InputError::InvalidStoredData);
+        }
         let revision = NonZeroU64::new(self.revision).ok_or(InputError::RevisionNotIncreased)?;
         let nodes = self
             .nodes
             .iter()
             .map(StoredNode::restore)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Snapshot {
+        let snapshot = Snapshot {
             revision,
             nodes,
             groups: self.groups.iter().map(StoredGroup::restore).collect(),
             rules: self.rules.iter().map(StoredRule::restore).collect(),
-        })
+        };
+        validate_candidate(&snapshot, None)?;
+        Ok(snapshot)
     }
 }
 
@@ -107,6 +134,15 @@ impl From<&Node> for StoredNode {
 
 impl StoredNode {
     fn restore(&self) -> Result<Node, InputError> {
+        if matches!(
+            self.options,
+            StoredProtocolOptions::Hysteria2 {
+                hop_interval_seconds: Some(0),
+                ..
+            }
+        ) {
+            return Err(InputError::InvalidStoredData);
+        }
         let node_id = NodeId(self.id);
         let display_name = DisplayName::new(self.display_name.clone())
             .map_err(|error| InputError::InvalidNodeField { node_id, error })?;
@@ -148,9 +184,11 @@ enum StoredProtocolOptions {
         peers: Vec<std::net::IpAddr>,
         reserved: Option<[u8; 3]>,
     },
+    WireGuardV1(WireGuardOptions),
     Masque {
         congestion_control: CongestionControl,
     },
+    MasqueV1(MasqueOptions),
 }
 
 impl From<&ProtocolOptions> for StoredProtocolOptions {
@@ -172,13 +210,21 @@ impl From<&ProtocolOptions> for StoredProtocolOptions {
                 congestion_control: options.congestion_control,
                 hop_interval_seconds: options.hop_interval_seconds.map(NonZeroU16::get),
             },
-            ProtocolOptions::WireGuard(options) => Self::WireGuard {
-                peers: options.peers.clone(),
-                reserved: options.reserved,
+            ProtocolOptions::WireGuard(options) => match options.legacy_peer_ips() {
+                Some(peers) => Self::WireGuard {
+                    peers: peers.to_vec(),
+                    reserved: options.legacy_reserved(),
+                },
+                None => Self::WireGuardV1(options.clone()),
             },
-            ProtocolOptions::Masque(options) => Self::Masque {
-                congestion_control: options.congestion_control,
-            },
+            ProtocolOptions::Masque(options)
+                if matches!(options.authentication, MasqueAuthentication::Legacy) =>
+            {
+                Self::Masque {
+                    congestion_control: options.congestion_control,
+                }
+            }
+            ProtocolOptions::Masque(options) => Self::MasqueV1(options.clone()),
         }
     }
 }
@@ -205,13 +251,16 @@ impl StoredProtocolOptions {
                 congestion_control: *congestion_control,
                 hop_interval_seconds: hop_interval_seconds.and_then(NonZeroU16::new),
             }),
-            Self::WireGuard { peers, reserved } => ProtocolOptions::WireGuard(WireGuardOptions {
-                peers: peers.clone(),
-                reserved: *reserved,
-            }),
+            Self::WireGuard { peers, reserved } => {
+                ProtocolOptions::WireGuard(WireGuardOptions::from_legacy(peers.clone(), *reserved))
+            }
+            Self::WireGuardV1(options) => ProtocolOptions::WireGuard(options.clone()),
             Self::Masque { congestion_control } => ProtocolOptions::Masque(MasqueOptions {
                 congestion_control: *congestion_control,
+                authentication: MasqueAuthentication::Legacy,
+                remote_dns: Vec::new(),
             }),
+            Self::MasqueV1(options) => ProtocolOptions::Masque(options.clone()),
         }
     }
 }
@@ -418,6 +467,7 @@ impl StoredSecurityOptions {
 enum StoredFinalMaskOption {
     None,
     Header { name: String, value: String },
+    V1(FinalMaskOption),
 }
 
 impl From<&FinalMaskOption> for StoredFinalMaskOption {
@@ -428,6 +478,7 @@ impl From<&FinalMaskOption> for StoredFinalMaskOption {
                 name: name.clone(),
                 value: value.clone(),
             },
+            option => Self::V1(option.clone()),
         }
     }
 }
@@ -440,6 +491,7 @@ impl StoredFinalMaskOption {
                 name: name.clone(),
                 value: value.clone(),
             },
+            Self::V1(option) => option.clone(),
         }
     }
 }
@@ -600,6 +652,17 @@ pub struct AffectedIds {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum InputError {
+    UnsupportedSchemaVersion(u32),
+    InvalidStoredData,
+    InvalidWireGuard(NodeId),
+    InvalidMasque(NodeId),
+    InvalidFinalMask {
+        node_id: NodeId,
+        field: &'static str,
+        item: Option<usize>,
+        length: Option<u64>,
+        range: Option<(i32, i32)>,
+    },
     InvalidNodeField {
         node_id: NodeId,
         error: InputFieldError,
@@ -714,6 +777,44 @@ fn validate_node(node: &Node) -> Result<(), InputError> {
         return Err(InputError::RealityShortIdTooLong(node.id));
     }
 
+    match &node.options {
+        ProtocolOptions::WireGuard(options) => {
+            if let Some(config) = options.config() {
+                let addresses_valid = (1..=64).contains(&config.addresses.len());
+                let peers_valid = (1..=16).contains(&config.peers.len())
+                    && config
+                        .peers
+                        .iter()
+                        .all(|peer| (1..=64).contains(&peer.allowed_ips.len()));
+                let mtu_valid = config.mtu.is_none_or(|mtu| (1280..=1500).contains(&mtu));
+                if !addresses_valid || !peers_valid || !mtu_valid {
+                    return Err(InputError::InvalidWireGuard(node.id));
+                }
+            } else if options.legacy_peer_ips().is_none() {
+                return Err(InputError::InvalidWireGuard(node.id));
+            }
+        }
+        ProtocolOptions::Masque(options)
+            if options.remote_dns.len() > 8
+                || (matches!(options.authentication, MasqueAuthentication::Legacy)
+                    && !options.remote_dns.is_empty()) =>
+        {
+            return Err(InputError::InvalidMasque(node.id));
+        }
+        _ => {}
+    }
+    if let Some(masks) = &node.link.final_mask {
+        for mask in masks {
+            validate_final_mask(mask).map_err(|error| InputError::InvalidFinalMask {
+                node_id: node.id,
+                field: error.field,
+                item: error.item,
+                length: error.length,
+                range: error.range,
+            })?;
+        }
+    }
+
     let expected = node
         .expected_fingerprint()
         .map_err(|error| InputError::InvalidNodeField {
@@ -724,6 +825,219 @@ fn validate_node(node: &Node) -> Result<(), InputError> {
         return Err(InputError::FingerprintMismatch(node.id));
     }
     Ok(())
+}
+
+fn valid_range(range: MaskRange) -> bool {
+    range.from <= range.to
+}
+
+// Hostname limits are from RFC 1035.
+fn valid_hostname(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 {
+        return false;
+    }
+    let value = value.strip_suffix('.').unwrap_or(value);
+    value.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.as_bytes()[0].is_ascii_alphanumeric()
+            && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn validate_sudoku(mask: &SudokuMask) -> Result<(), &'static str> {
+    if mask.padding_min > mask.padding_max || mask.padding_max > 100 {
+        return Err("sudoku-padding");
+    }
+    if let Some(table) = mask.custom_table
+        && (table.iter().filter(|&&byte| byte == b'x').count() != 2
+            || table.iter().filter(|&&byte| byte == b'p').count() != 2
+            || table.iter().filter(|&&byte| byte == b'v').count() != 4)
+    {
+        return Err("sudoku-custom-table");
+    }
+    Ok(())
+}
+
+struct MaskError {
+    field: &'static str,
+    item: Option<usize>,
+    length: Option<u64>,
+    range: Option<(i32, i32)>,
+}
+
+impl From<&'static str> for MaskError {
+    fn from(field: &'static str) -> Self {
+        Self {
+            field,
+            item: None,
+            length: None,
+            range: None,
+        }
+    }
+}
+
+// Fixed core 676eaf6: fragment/conn.go:139-143 and common/crypto/crypto.go:13-15.
+fn validate_fragment_lengths(lengths: &[MaskRange]) -> Result<(), MaskError> {
+    if lengths.is_empty() {
+        return Err("fragment-length".into());
+    }
+    for (index, range) in lengths.iter().enumerate() {
+        if range.from < 1 || !valid_range(*range) {
+            return Err(MaskError {
+                field: "fragment-length",
+                item: Some(index + 1),
+                length: None,
+                range: Some((range.from, range.to)),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn noise_segments_length(segments: &[NoiseSegment]) -> Option<u64> {
+    if segments.is_empty() {
+        return None;
+    }
+    segments.iter().try_fold(0u64, |length, segment| {
+        let part = match segment {
+            NoiseSegment::Bytes(bytes) if !bytes.is_empty() => bytes.len() as u64,
+            NoiseSegment::Bytes(_) => return None,
+            NoiseSegment::Random(range)
+            | NoiseSegment::RandomAscii(range)
+            | NoiseSegment::RandomDigit(range) => {
+                if !valid_range(*range) || range.from < 0 {
+                    return None;
+                }
+                range.to as u64
+            }
+            NoiseSegment::Timestamp | NoiseSegment::Counter => 4,
+            NoiseSegment::Nonce => 8,
+        };
+        length.checked_add(part)
+    })
+}
+
+fn validate_final_mask(mask: &FinalMaskOption) -> Result<(), MaskError> {
+    // Product resource limits are human rulings; passwords are checked when the host resolves SecretRef.
+    match mask {
+        FinalMaskOption::None | FinalMaskOption::Header { .. } => Ok(()),
+        FinalMaskOption::TcpFragment {
+            packets,
+            length,
+            delay,
+            max_split,
+        } => {
+            if matches!(packets, FragmentPackets::Range { from, to } if *from <= 0 || from > to) {
+                return Err("fragment-packets".into());
+            }
+            validate_fragment_lengths(std::slice::from_ref(length))?;
+            if !valid_range(*delay) || !valid_range(*max_split) {
+                return Err("fragment-range".into());
+            }
+            Ok(())
+        }
+        FinalMaskOption::TcpSudoku(mask) | FinalMaskOption::UdpSudoku(mask) => {
+            validate_sudoku(mask).map_err(MaskError::from)
+        }
+        FinalMaskOption::TcpXmc {
+            hostname, profiles, ..
+        } => {
+            if !valid_hostname(hostname) {
+                return Err("xmc-hostname".into());
+            }
+            if !(1..=8).contains(&profiles.len()) {
+                return Err("xmc-profiles".into());
+            }
+            for profile in profiles {
+                if !(3..=16).contains(&profile.username.len())
+                    || !profile
+                        .username
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    || !(1..=8192).contains(&profile.textures_value.len())
+                    || !(1..=8192).contains(&profile.textures_signature.len())
+                {
+                    return Err("xmc-profile".into());
+                }
+            }
+            Ok(())
+        }
+        FinalMaskOption::UdpMkcpHeader { id, domain } => {
+            if *id > 5
+                || domain
+                    .as_deref()
+                    .is_some_and(|value| *id != 0 || !valid_hostname(value))
+            {
+                return Err("mkcp-header".into());
+            }
+            Ok(())
+        }
+        FinalMaskOption::UdpNoise { reset, items } => {
+            if !valid_range(*reset) || !(1..=32).contains(&items.len()) {
+                return Err("noise-items".into());
+            }
+            for (index, item) in items.iter().enumerate() {
+                let error = |field, length| MaskError {
+                    field,
+                    item: Some(index + 1),
+                    length,
+                    range: None,
+                };
+                if !valid_range(item.rand)
+                    || item.rand.from < 0
+                    || !valid_range(item.delay)
+                    || item.rand_range.is_some_and(|range| {
+                        !valid_range(range) || range.from < 0 || range.to > 255
+                    })
+                {
+                    return Err(error("noise-range", None));
+                }
+                match &item.packet {
+                    NoisePacket::None => {
+                        let length = item.rand.to as u64;
+                        if length > 2048 {
+                            return Err(error("noise-rand-length", Some(length)));
+                        }
+                    }
+                    NoisePacket::Bytes(bytes) => {
+                        let length = bytes.len() as u64;
+                        if length > 2048 || item.rand.to > 0 {
+                            return Err(error("noise-packet", Some(length)));
+                        }
+                    }
+                    NoisePacket::Segments(segments) => {
+                        let length = noise_segments_length(segments);
+                        if item.rand.from != 0
+                            || item.rand.to != 0
+                            || item.rand_range.is_some()
+                            || length.is_none_or(|length| length > 2048)
+                        {
+                            return Err(error("noise-segments", length));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        FinalMaskOption::UdpSalamanderGecko {
+            min_packet_size,
+            max_packet_size,
+            ..
+        } => {
+            if *min_packet_size == 0 || min_packet_size > max_packet_size || *max_packet_size > 2048
+            {
+                return Err("gecko-packet-size".into());
+            }
+            Ok(())
+        }
+        FinalMaskOption::UdpMkcpAes128Gcm { .. }
+        | FinalMaskOption::UdpMkcpOriginal
+        | FinalMaskOption::UdpSalamander { .. } => Ok(()),
+    }
 }
 
 fn validate_group(group: &ProxyGroup, node_ids: &HashSet<NodeId>) -> Result<(), InputError> {
@@ -894,6 +1208,26 @@ fn affected_ids(current: &Snapshot, candidate: &Snapshot) -> AffectedIds {
 impl fmt::Debug for InputError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnsupportedSchemaVersion(version) => {
+                write!(formatter, "UnsupportedSchemaVersion({version})")
+            }
+
+            Self::InvalidStoredData => formatter.write_str("InvalidStoredData"),
+            Self::InvalidWireGuard(id) => write!(formatter, "InvalidWireGuard({})", id.0),
+            Self::InvalidMasque(id) => write!(formatter, "InvalidMasque({})", id.0),
+            Self::InvalidFinalMask {
+                node_id,
+                field,
+                item,
+                length,
+                range,
+            } => {
+                write!(
+                    formatter,
+                    "InvalidFinalMask({},{field},item={item:?},length={length:?},range={range:?})",
+                    node_id.0
+                )
+            }
             Self::InvalidNodeField { node_id, error } => {
                 write!(formatter, "InvalidNodeField({:?}, {error:?})", node_id.0)
             }
@@ -944,5 +1278,143 @@ impl fmt::Debug for InputError {
             }
             Self::RevisionNotIncreased => formatter.write_str("RevisionNotIncreased"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::CanonicalNodeKey;
+
+    fn legacy_node(id: u64, options: ProtocolOptions) -> Node {
+        let endpoint = Endpoint::new("example.invalid", 443).unwrap();
+        let credential_id = CredentialId::from_bytes([id as u8; 32]);
+        let protocol = options.protocol();
+        let fingerprint = Fingerprint::compute(&CanonicalNodeKey {
+            protocol,
+            address: endpoint.address(),
+            port: endpoint.port().get(),
+            credential_id: credential_id.as_bytes(),
+            transport: Transport::Native,
+            security: Security::None,
+            sni: None,
+            path_or_service_name: None,
+        })
+        .unwrap();
+        Node {
+            id: NodeId(id),
+            display_name: DisplayName::new("legacy").unwrap(),
+            endpoint,
+            protocol,
+            options,
+            credentials: SecretRef(id),
+            credential_id,
+            fingerprint,
+            link: LinkOptions {
+                transport: Transport::Native,
+                security: Security::None,
+                sni: None,
+                path_or_service_name: None,
+                transport_options: TransportOptions::Native,
+                security_options: SecurityOptions::None,
+                final_mask: None,
+            },
+            state: NodeState::Unknown,
+        }
+    }
+
+    #[test]
+    fn legacy_snapshot_migrates_once_without_changing_revision_or_secret_refs() {
+        let wg = legacy_node(
+            1,
+            ProtocolOptions::WireGuard(WireGuardOptions::from_legacy(Vec::new(), Some([1, 2, 3]))),
+        );
+        let masque = legacy_node(
+            2,
+            ProtocolOptions::Masque(MasqueOptions {
+                congestion_control: CongestionControl::Cubic,
+                authentication: MasqueAuthentication::Legacy,
+                remote_dns: Vec::new(),
+            }),
+        );
+        let stored = StoredSnapshot {
+            schema_version: None,
+            revision: 7,
+            nodes: vec![StoredNode::from(&wg), StoredNode::from(&masque)],
+            groups: Vec::new(),
+            rules: Vec::new(),
+        };
+        let restored = stored.restore().unwrap();
+        assert_eq!(restored.revision.get(), 7);
+        assert!(restored.nodes[0] == wg && restored.nodes[1] == masque);
+        let ProtocolOptions::WireGuard(options) = &restored.nodes[0].options else {
+            panic!("expected legacy WireGuard");
+        };
+        assert!(matches!(options.legacy_peer_ips(), Some([])));
+        assert!(options.config().is_none());
+        let v1 = validate_snapshot(restored.clone()).unwrap().to_stored();
+        assert_eq!(v1.schema_version(), Some(1));
+        assert!(v1.restore().unwrap() == restored);
+    }
+
+    #[test]
+    fn stored_snapshot_rejects_unknown_versions_and_corrupt_revision() {
+        let mut stored = StoredSnapshot {
+            schema_version: Some(2),
+            revision: 7,
+            nodes: Vec::new(),
+            groups: Vec::new(),
+            rules: Vec::new(),
+        };
+        assert!(matches!(
+            stored.restore(),
+            Err(InputError::UnsupportedSchemaVersion(2))
+        ));
+        stored.schema_version = Some(1);
+        stored.revision = 0;
+        assert!(matches!(
+            stored.restore(),
+            Err(InputError::RevisionNotIncreased)
+        ));
+    }
+
+    #[test]
+    fn legacy_snapshot_rejects_unrepresentable_zero_hop_interval() {
+        let node = legacy_node(
+            1,
+            ProtocolOptions::Hysteria2(Hysteria2Options {
+                congestion_control: CongestionControl::Cubic,
+                hop_interval_seconds: None,
+            }),
+        );
+        let mut stored_node = StoredNode::from(&node);
+        stored_node.options = StoredProtocolOptions::Hysteria2 {
+            congestion_control: CongestionControl::Cubic,
+            hop_interval_seconds: Some(0),
+        };
+        let stored = StoredSnapshot {
+            schema_version: None,
+            revision: 1,
+            nodes: vec![stored_node],
+            groups: Vec::new(),
+            rules: Vec::new(),
+        };
+        assert!(matches!(
+            stored.restore(),
+            Err(InputError::InvalidStoredData)
+        ));
+    }
+
+    #[test]
+    fn fragment_length_validator_rejects_any_invalid_segment() {
+        let segments = [
+            MaskRange { from: 1, to: 1 },
+            MaskRange { from: -1, to: 5 },
+            MaskRange { from: 1, to: 2 },
+        ];
+        let error = validate_fragment_lengths(&segments).err().unwrap();
+        assert_eq!(error.field, "fragment-length");
+        assert_eq!(error.item, Some(2));
+        assert_eq!(error.range, Some((-1, 5)));
     }
 }

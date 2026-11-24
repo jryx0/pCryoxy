@@ -4,10 +4,10 @@ use std::num::NonZeroU16;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use core_ir::{
-    CongestionControl, Endpoint, FinalMaskOption, Hysteria2Options, LinkOptions, MasqueOptions,
-    Protocol, ProtocolOptions, RealityOptions, Security, SecurityOptions, ShadowsocksCipher,
+    CongestionControl, Endpoint, FinalMaskOption, Hysteria2Options, LinkOptions, Protocol,
+    ProtocolOptions, RealityOptions, Security, SecurityOptions, ShadowsocksCipher,
     ShadowsocksOptions, TlsOptions, Transport, TransportOptions, VlessEncryption, VlessFlow,
-    VlessOptions, VmessCipher, VmessOptions, WireGuardOptions, XHttpMode,
+    VlessOptions, VmessCipher, VmessOptions, XHttpMode,
 };
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
@@ -91,6 +91,12 @@ pub(crate) fn parse_batch(input: &[u8], policy: BatchPolicy) -> Result<ParsedBat
             Err(error) => errors.push(LineError {
                 line,
                 code: error_code(&error),
+                hint: match error {
+                    ParseError::UnsupportedCapability("advanced-entry") => {
+                        Some("Use the advanced configuration entry")
+                    }
+                    _ => None,
+                },
             }),
         }
     }
@@ -115,8 +121,7 @@ fn parse_link(raw: &str) -> Result<Candidate, ParseError> {
         "trojan" => parse_trojan(raw),
         "ss" => parse_shadowsocks(raw),
         "hy2" | "hysteria2" => parse_hysteria2(raw),
-        "wg" | "wireguard" => parse_wireguard(raw),
-        "masque" => parse_masque(raw),
+        "wg" | "wireguard" | "masque" => Err(ParseError::UnsupportedCapability("advanced-entry")),
         _ => Err(ParseError::UnsupportedScheme),
     }
 }
@@ -256,77 +261,6 @@ fn parse_hysteria2(raw: &str) -> Result<Candidate, ParseError> {
         hop_interval_seconds,
     });
     candidate_from_url(parsed, Zeroizing::new(credential.into_bytes()), options)
-}
-
-fn parse_wireguard(raw: &str) -> Result<Candidate, ParseError> {
-    let parsed = Url::parse(raw).map_err(|_| ParseError::InvalidEncoding)?;
-    reject_query_keys(&parsed, &["peer", "peers", "reserved", "private-key"])?;
-    let credential = parsed
-        .password()
-        .map(decoded_user)
-        .transpose()?
-        .or_else(|| query_value(&parsed, "private-key"))
-        .or_else(|| {
-            (!parsed.username().is_empty())
-                .then(|| decoded_user(parsed.username()).ok())
-                .flatten()
-        })
-        .ok_or(ParseError::MissingField("wireguard-private-key"))?;
-    let peers = parsed
-        .query_pairs()
-        .filter(|(key, _)| key == "peer" || key == "peers")
-        .flat_map(|(_, value)| value.split(',').map(str::to_owned).collect::<Vec<_>>())
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|_| ParseError::InvalidField("wireguard-peer"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let reserved = query_value(&parsed, "reserved")
-        .map(|value| decode_hex_3(&value))
-        .transpose()?;
-    candidate_from_url(
-        parsed,
-        Zeroizing::new(credential.into_bytes()),
-        ProtocolOptions::WireGuard(WireGuardOptions { peers, reserved }),
-    )
-}
-
-fn parse_masque(raw: &str) -> Result<Candidate, ParseError> {
-    let parsed = Url::parse(raw).map_err(|_| ParseError::InvalidEncoding)?;
-    reject_query_keys(
-        &parsed,
-        &[
-            "security",
-            "sni",
-            "fp",
-            "alpn",
-            "allowInsecure",
-            "allow_insecure",
-            "cc",
-        ],
-    )?;
-    let credential = parsed
-        .password()
-        .map(decoded_user)
-        .transpose()?
-        .or_else(|| {
-            (!parsed.username().is_empty())
-                .then(|| decoded_user(parsed.username()).ok())
-                .flatten()
-        })
-        .ok_or(ParseError::MissingField("masque-token"))?;
-    let congestion_control = match query_value(&parsed, "cc").as_deref() {
-        None | Some("cubic") => CongestionControl::Cubic,
-        Some("bbr") => CongestionControl::Bbr,
-        Some("brutal") => CongestionControl::Brutal,
-        Some(_) => return Err(ParseError::UnsupportedCapability("congestion-control")),
-    };
-    candidate_from_url(
-        parsed,
-        Zeroizing::new(credential.into_bytes()),
-        ProtocolOptions::Masque(MasqueOptions { congestion_control }),
-    )
 }
 
 #[derive(Deserialize)]
@@ -937,13 +871,6 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, ParseError> {
                 .map_err(|_| ParseError::InvalidEncoding)
         })
         .collect()
-}
-
-fn decode_hex_3(value: &str) -> Result<[u8; 3], ParseError> {
-    let bytes = decode_hex(value)?;
-    bytes
-        .try_into()
-        .map_err(|_| ParseError::InvalidField("wireguard-reserved"))
 }
 
 fn split_query(value: &str) -> (&str, &str) {

@@ -4,9 +4,10 @@ mod validate;
 
 use std::num::NonZeroU64;
 
-use core_ir::{Snapshot, ValidatedChange};
+use core_ir::{CredentialId, SecretRef, Snapshot, ValidatedChange};
 use plugin_sdk::SecretStore;
 use secure_store::Vault;
+use zeroize::Zeroizing;
 
 use validate::{ParsedBatch, parse_batch};
 
@@ -48,6 +49,7 @@ pub enum ParseError {
 pub struct LineError {
     pub line: usize,
     pub code: &'static str,
+    pub hint: Option<&'static str>,
 }
 
 pub struct PreparedImport {
@@ -77,6 +79,81 @@ impl PreparedImport {
 pub trait StagingSecretStore: SecretStore {
     fn credential_id(&self, value: &[u8]) -> Result<core_ir::CredentialId, Self::Error>;
     fn delete_staged(&mut self, id: core_ir::SecretRef) -> Result<(), Self::Error>;
+}
+
+pub struct PreparedMasqueCredentials {
+    user: SecretRef,
+    pass: SecretRef,
+    credential_id: CredentialId,
+}
+
+impl PreparedMasqueCredentials {
+    pub const fn user(&self) -> SecretRef {
+        self.user
+    }
+
+    pub const fn pass(&self) -> SecretRef {
+        self.pass
+    }
+
+    pub const fn credential_id(&self) -> &CredentialId {
+        &self.credential_id
+    }
+}
+
+/// Stage both MASQUE Basic credentials; cancel them if the enclosing operation fails.
+pub fn prepare_masque_credentials<S: StagingSecretStore>(
+    store: &mut S,
+    user: &str,
+    pass: &str,
+) -> Result<PreparedMasqueCredentials, ParseError> {
+    if user.contains(':') {
+        return Err(ParseError::InvalidField("masque-user"));
+    }
+    let user_len =
+        u32::try_from(user.len()).map_err(|_| ParseError::InvalidField("masque-user"))?;
+    let pass_len =
+        u32::try_from(pass.len()).map_err(|_| ParseError::InvalidField("masque-pass"))?;
+    let mut encoded = Zeroizing::new(Vec::new());
+    encoded.extend_from_slice(b"pcryoxy/masque-basic/v1");
+    encoded.extend_from_slice(&user_len.to_be_bytes());
+    encoded.extend_from_slice(user.as_bytes());
+    encoded.extend_from_slice(&pass_len.to_be_bytes());
+    encoded.extend_from_slice(pass.as_bytes());
+    let credential_id = store
+        .credential_id(&encoded)
+        .map_err(|_| ParseError::Storage)?;
+    let user_ref = store
+        .put(user.as_bytes())
+        .map_err(|_| ParseError::Storage)?;
+    let pass_ref = match store.put(pass.as_bytes()) {
+        Ok(id) => id,
+        Err(_) => {
+            store
+                .delete_staged(user_ref)
+                .map_err(|_| ParseError::StagingCleanup)?;
+            return Err(ParseError::Storage);
+        }
+    };
+    Ok(PreparedMasqueCredentials {
+        user: user_ref,
+        pass: pass_ref,
+        credential_id,
+    })
+}
+
+/// Delete both staged credentials if the enclosing operation is cancelled.
+pub fn cancel_masque_credentials<S: StagingSecretStore>(
+    prepared: PreparedMasqueCredentials,
+    store: &mut S,
+) -> Result<(), ParseError> {
+    let user_deleted = store.delete_staged(prepared.user).is_ok();
+    let pass_deleted = store.delete_staged(prepared.pass).is_ok();
+    if user_deleted && pass_deleted {
+        Ok(())
+    } else {
+        Err(ParseError::StagingCleanup)
+    }
 }
 
 impl StagingSecretStore for Vault {

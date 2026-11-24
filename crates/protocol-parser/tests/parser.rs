@@ -4,7 +4,8 @@ use core_ir::{CredentialId, SecretRef, Snapshot};
 use plugin_sdk::SecretStore;
 use protocol_parser::{
     BatchPolicy, ParseError, StagingSecretStore, SubscriptionFetchLimits, SubscriptionFetcher,
-    cancel_import, prepare_import, prepare_subscription, prepare_subscription_with_limits,
+    cancel_import, cancel_masque_credentials, prepare_import, prepare_masque_credentials,
+    prepare_subscription, prepare_subscription_with_limits,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -13,6 +14,8 @@ use std::num::NonZeroU64;
 struct TestStore {
     next_id: u64,
     staged: HashMap<u64, Vec<u8>>,
+    put_attempts: usize,
+    fail_put_at: Option<usize>,
 }
 
 struct FetchError {
@@ -59,6 +62,8 @@ impl TestStore {
         Self {
             next_id: 1,
             staged: HashMap::new(),
+            put_attempts: 0,
+            fail_put_at: None,
         }
     }
 }
@@ -67,6 +72,10 @@ impl SecretStore for TestStore {
     type Error = ();
 
     fn put(&mut self, value: &[u8]) -> Result<SecretRef, Self::Error> {
+        self.put_attempts += 1;
+        if self.fail_put_at == Some(self.put_attempts) {
+            return Err(());
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.staged.insert(id, value.to_vec());
@@ -109,14 +118,12 @@ fn full_matrix() -> String {
         "trojan://trojan-secret@trojan.example:443?type=grpc&security=tls&sni=trojan.example&serviceName=svc&alpn=h2",
         "ss://YWVzLTI1Ni1nY206c3MtZWNyZXB0ZWQ@ss.example:8388",
         "hy2://hy2-secret@hy2.example:443?sni=hy2.example&insecure=0&cc=bbr&hopInterval=10",
-        "wireguard://wg-private@wg.example:51820?peer=10.0.0.1&reserved=010203",
-        "masque://masque-token@masque.example:443?sni=masque.example&cc=cubic",
     ]
     .join("\n")
 }
 
 #[test]
-fn imports_real_link_shapes_across_protocol_matrix() {
+fn imports_supported_link_shapes_across_protocol_matrix() {
     let mut store = TestStore::new();
     let prepared = prepare_import(
         &empty_snapshot(),
@@ -126,8 +133,8 @@ fn imports_real_link_shapes_across_protocol_matrix() {
     )
     .unwrap();
     let snapshot = prepared.change().snapshot().as_snapshot();
-    assert_eq!(snapshot.nodes.len(), 7);
-    assert_eq!(prepared.staged_count(), 7);
+    assert_eq!(snapshot.nodes.len(), 5);
+    assert_eq!(prepared.staged_count(), 5);
     assert_eq!(snapshot.nodes[0].endpoint.address(), "vless.example");
     assert_eq!(
         snapshot.nodes[0].link.path_or_service_name.as_deref(),
@@ -140,7 +147,7 @@ fn imports_real_link_shapes_across_protocol_matrix() {
         Some("/../vmess")
     );
     assert_eq!(snapshot.nodes[1].link.sni.as_deref(), Some("vmess.example"));
-    assert_eq!(store.staged.len(), 7);
+    assert_eq!(store.staged.len(), 5);
 }
 
 #[test]
@@ -443,8 +450,81 @@ fn real_wireguard_share_fields_remain_explicitly_rejected() {
     assert!(matches!(
         error,
         ParseError::BatchRejected(ref errors)
-            if errors[0].code == "unsupported_capability"
+            if errors[0].line == 1
+                && errors[0].code == "unsupported_capability"
+                && errors[0].hint == Some("Use the advanced configuration entry")
     ));
+}
+
+#[test]
+fn wireguard_and_masque_links_are_rejected_before_staging() {
+    let mut store = TestStore::new();
+    let input = concat!(
+        "# comment\n",
+        "wireguard://example.invalid:51820\n",
+        "wg://example.invalid:51820?peer=192.0.2.1\n",
+        "masque://example.invalid:443\n",
+        "masque://example.invalid:443?warp=1"
+    );
+    let error = prepare_import(
+        &empty_snapshot(),
+        input.as_bytes(),
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        error,
+        ParseError::BatchRejected(ref errors)
+            if errors.iter().map(|error| error.line).collect::<Vec<_>>() == [2, 3, 4, 5]
+                && errors.iter().all(|error| error.code == "unsupported_capability"
+                    && error.hint == Some("Use the advanced configuration entry"))
+    ));
+    assert!(store.staged.is_empty());
+}
+
+#[test]
+fn masque_basic_credentials_are_distinct_and_cancel_together() {
+    let mut store = TestStore::new();
+    let first = prepare_masque_credentials(&mut store, "ab", "c").unwrap();
+    let mut input = b"pcryoxy/masque-basic/v1".to_vec();
+    input.extend_from_slice(&2_u32.to_be_bytes());
+    input.extend_from_slice(b"ab");
+    input.extend_from_slice(&1_u32.to_be_bytes());
+    input.extend_from_slice(b"c");
+    assert_eq!(
+        first.credential_id().as_bytes(),
+        &<[u8; 32]>::from(Sha256::digest(input))
+    );
+    assert_ne!(first.user().0, first.pass().0);
+    let second = prepare_masque_credentials(&mut store, "a", "bc").unwrap();
+    assert_ne!(
+        first.credential_id().as_bytes(),
+        second.credential_id().as_bytes()
+    );
+    cancel_masque_credentials(first, &mut store).unwrap();
+    cancel_masque_credentials(second, &mut store).unwrap();
+    assert!(store.staged.is_empty());
+}
+
+#[test]
+fn masque_basic_staging_failure_rolls_back_first_secret() {
+    for failed_write in [1, 2] {
+        let mut store = TestStore::new();
+        store.fail_put_at = Some(failed_write);
+        assert!(matches!(
+            prepare_masque_credentials(&mut store, "user", "pass"),
+            Err(ParseError::Storage)
+        ));
+        assert!(store.staged.is_empty());
+    }
+    let mut store = TestStore::new();
+    assert!(matches!(
+        prepare_masque_credentials(&mut store, "invalid:user", "pass"),
+        Err(ParseError::InvalidField("masque-user"))
+    ));
+    assert!(store.staged.is_empty());
 }
 
 #[test]

@@ -6,11 +6,12 @@ mod validated;
 pub use group::{GroupId, Member, ProxyGroup, Strategy};
 pub use node::{
     CanonicalNodeKey, CongestionControl, CredentialId, DisplayName, Endpoint, FinalMaskOption,
-    Fingerprint, Hysteria2Options, InputFieldError, LinkOptions, MasqueOptions, Node, NodeId,
-    NodeState, Protocol, ProtocolOptions, RealityOptions, SecretRef, Security, SecurityOptions,
-    ShadowsocksCipher, ShadowsocksOptions, TlsOptions, Transport, TransportOptions,
-    VlessEncryption, VlessFlow, VlessOptions, VmessCipher, VmessOptions, WireGuardOptions,
-    XHttpMode,
+    Fingerprint, FragmentPackets, Hysteria2Options, InputFieldError, LinkOptions, MaskRange,
+    MasqueAuthentication, MasqueOptions, Node, NodeId, NodeState, NoiseItem, NoisePacket,
+    NoiseSegment, Protocol, ProtocolOptions, RealityOptions, SecretRef, Security, SecurityOptions,
+    ShadowsocksCipher, ShadowsocksOptions, SudokuAscii, SudokuMask, TlsOptions, Transport,
+    TransportOptions, VlessEncryption, VlessFlow, VlessOptions, VmessCipher, VmessOptions,
+    WireGuardConfig, WireGuardOptions, WireGuardPeer, XHttpMode, XmcProfile,
 };
 pub use routing::{
     Action, DomainMatch, IpCidr, IpMatch, Match, Network, PortRange, RoutingRule, RuleId,
