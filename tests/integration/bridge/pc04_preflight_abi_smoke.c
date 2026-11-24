@@ -38,6 +38,25 @@ static size_t append_app(size_t offset, const char *type) {
     return offset + nested_len;
 }
 
+static size_t append_default_reject(size_t offset) {
+    static const char tag[] = "sys/reject";
+    static const char type[] = "xray.proxy.blackhole.Config";
+    const size_t tag_len = sizeof(tag) - 1;
+    const size_t type_len = sizeof(type) - 1;
+    config[offset++] = 0x12;
+    config[offset++] = (uint8_t)(2 + tag_len + 2 + 2 + type_len);
+    config[offset++] = 0x0a;
+    config[offset++] = (uint8_t)tag_len;
+    memcpy(config + offset, tag, tag_len);
+    offset += tag_len;
+    config[offset++] = 0x1a;
+    config[offset++] = (uint8_t)(2 + type_len);
+    config[offset++] = 0x0a;
+    config[offset++] = (uint8_t)type_len;
+    memcpy(config + offset, type, type_len);
+    return offset + type_len;
+}
+
 static void *check_valid_profile(void *unused) {
     (void)unused;
     for (int i = 0; i < CALLS_PER_WORKER; i++) {
@@ -59,6 +78,7 @@ int main(void) {
     config_len = append_app(config_len, "xray.app.dns.Config");
     config_len = append_app(config_len, "xray.app.dispatcher.Config");
     config_len = append_app(config_len, "xray.app.proxyman.OutboundConfig");
+    config_len = append_default_reject(config_len);
     if (PC04ABI_v1_version() != PC04_PREFLIGHT_ABI_VERSION) {
         return 1;
     }

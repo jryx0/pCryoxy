@@ -25,7 +25,7 @@ func TestRegisterRuntimeRejectsTUNInboundWithoutMutation(t *testing.T) {
 		}),
 		ProxySettings: &serial.TypedMessage{Type: profileInboundTUN},
 	}}
-	config.Outbound = []*core.OutboundHandlerConfig{{Tag: "direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{})}}
+	config.Outbound = []*core.OutboundHandlerConfig{profileTestReject(), {Tag: "direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{})}}
 
 	server := grpc.NewServer()
 	defer server.Stop()

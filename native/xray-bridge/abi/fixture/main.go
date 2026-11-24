@@ -15,6 +15,9 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/proxy/blackhole"
+	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/transport/internet"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -61,6 +64,9 @@ func main() {
 			Address: &xnet.Endpoint{Address: &xnet.IPOrDomain{Address: &xnet.IPOrDomain_Domain{Domain: "localhost"}}},
 		}}}),
 		serial.ToTypedMessage(&router.Config{}),
+	}, Outbound: []*core.OutboundHandlerConfig{
+		{Tag: "sys/reject", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+		{Tag: "sys/direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{DomainStrategy: internet.DomainStrategy_AS_IS})},
 	}}
 	configBytes, err := proto.Marshal(config)
 	if err != nil {

@@ -1,7 +1,9 @@
 package bridge
 
 import (
+	"fmt"
 	"io/fs"
+	"math"
 	stdnet "net"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/proxy/blackhole"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/proxy/freedom"
 	httpproxy "github.com/xtls/xray-core/proxy/http"
@@ -37,11 +40,12 @@ import (
 )
 
 const (
-	profileInboundSocks = "xray.proxy.socks.ServerConfig"
-	profileInboundHTTP  = "xray.proxy.http.ServerConfig"
-	profileInboundTUN   = "xray.proxy.tun.Config"
-	profileOutboundFree = "xray.proxy.freedom.Config"
-	profileOutboundDNS  = "xray.proxy.dns.Config"
+	profileInboundSocks   = "xray.proxy.socks.ServerConfig"
+	profileInboundHTTP    = "xray.proxy.http.ServerConfig"
+	profileInboundTUN     = "xray.proxy.tun.Config"
+	profileOutboundFree   = "xray.proxy.freedom.Config"
+	profileOutboundDNS    = "xray.proxy.dns.Config"
+	profileOutboundReject = "xray.proxy.blackhole.Config"
 
 	finalMaskTCPFragment = "xray.transport.internet.finalmask.fragment.Config"
 	finalMaskTCPSudoku   = "xray.transport.internet.finalmask.sudoku.Config"
@@ -307,6 +311,10 @@ func isLoopbackListenAddress(address interface {
 }
 
 func validateProfileOutbounds(configs []*core.OutboundHandlerConfig) error {
+	if len(configs) == 0 || configs[0] == nil || configs[0].GetTag() != "sys/reject" ||
+		configs[0].GetProxySettings() == nil || configs[0].GetProxySettings().GetType() != profileOutboundReject {
+		return status.Error(codes.FailedPrecondition, "first outbound must be sys/reject blackhole")
+	}
 	tags := make(map[string]bool, len(configs))
 	for _, cfg := range configs {
 		if cfg == nil || cfg.GetTag() == "" || tags[cfg.GetTag()] {
@@ -321,7 +329,7 @@ func validateProfileOutbounds(configs []*core.OutboundHandlerConfig) error {
 		}
 		proxyType := cfg.GetProxySettings().GetType()
 		switch proxyType {
-		case profileOutboundFree, profileOutboundDNS:
+		case profileOutboundFree, profileOutboundDNS, profileOutboundReject:
 		default:
 			return status.Error(codes.FailedPrecondition, "unsupported outbound proxy type")
 		}
@@ -333,6 +341,12 @@ func validateProfileOutbounds(configs []*core.OutboundHandlerConfig) error {
 			return status.Error(codes.FailedPrecondition, "unknown outbound proxy field")
 		}
 		switch settings := proxySettings.(type) {
+		case *blackhole.Config:
+			if proxyType != profileOutboundReject ||
+				(settings.GetResponse() != nil && (settings.GetResponse().GetType() != "" && settings.GetResponse().GetType() != "none" ||
+					len(settings.GetResponse().GetCustomResponseData()) != 0)) {
+				return status.Error(codes.FailedPrecondition, "blackhole supports only none response")
+			}
 		case *freedom.Config:
 			if proxyType != profileOutboundFree || settings.DomainStrategy != internet.DomainStrategy_AS_IS ||
 				settings.DestinationOverride != nil || settings.Fragment != nil || settings.ProxyProtocol != 0 ||
@@ -424,12 +438,37 @@ func validateFinalMask(raw *serial.TypedMessage, tcp bool) error {
 	if !knownGeoFields(config.ProtoReflect()) {
 		return status.Error(codes.FailedPrecondition, "unknown FinalMask field")
 	}
+	if fragmentConfig, ok := config.(*fragment.Config); ok {
+		if err := validateFragmentRanges("lengths", fragmentConfig.GetLengthsMin(), fragmentConfig.GetLengthsMax(), 1); err != nil {
+			return err
+		}
+		if err := validateFragmentRanges("delays", fragmentConfig.GetDelaysMin(), fragmentConfig.GetDelaysMax(), 0); err != nil {
+			return err
+		}
+	}
 	if tcp {
 		if _, ok := config.(finalmask.TCPMask); !ok {
 			return status.Error(codes.FailedPrecondition, "FinalMask type does not implement TCP masking")
 		}
 	} else if _, ok := config.(finalmask.UDPMask); !ok {
 		return status.Error(codes.FailedPrecondition, "FinalMask type does not implement UDP masking")
+	}
+	return nil
+}
+
+func validateFragmentRanges(field string, mins, maxs []int64, lower int64) error {
+	if len(mins) == 0 || len(maxs) == 0 || len(mins) != len(maxs) {
+		index := len(mins)
+		if len(maxs) < index {
+			index = len(maxs)
+		}
+		return status.Errorf(codes.InvalidArgument, "fragment %s_min/%s_max at index %d: min=%v max=%v (non-empty equal-length arrays required)", field, field, index, mins, maxs)
+	}
+	for i, min := range mins {
+		max := maxs[i]
+		if min < lower || min > max || max > math.MaxInt32 {
+			return status.Error(codes.InvalidArgument, fmt.Sprintf("fragment %s_min/%s_max at index %d: min=%d max=%d", field, field, i, min, max))
+		}
 	}
 	return nil
 }
