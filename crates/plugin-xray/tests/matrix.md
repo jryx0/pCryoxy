@@ -15,8 +15,13 @@
 `hysteria2_none_security_is_rejected`、`hysteria2_reality_security_is_rejected`、
 `masque_requires_tls_and_rejects_finalmask`；并非经桥测试。
 核心的 REALITY 限制见固定核心 `infra/conf/transport_internet.go:117-120`。
-两种 native 协议必须为 `Native`（含 transport options），其他传输在生成时拒绝，
-因核心实际使用原生传输而不读取其他传输设置。
+Hysteria2 与 MASQUE 强制传输为 `Native`（含 transport options），依据是核心
+不消费 `TransportSettings` 中的 tcp 传输块（ws/xhttp/httpupgrade/grpc）：
+`transport/internet/hysteria/dialer.go:327-376` 强制 `dest.Network=UDP`，
+`transport/internet/masque/dialer.go:43` 同样强制 UDP。
+`finalmask` 对象（FinalMask 与 quicParams）是两者的真实承载点，走 finalmask
+而非 `TransportSettings`：见 hysteria `dialer.go:122-123`、masque
+`dialer.go:52-73,84-92,163-166` 与 `hub.go:92,122,168`，P0 裁剪说明见下文。
 
 | 协议 | 传输 | none | tls | reality |
 |---|---|---|---|---|
@@ -108,6 +113,18 @@ SHA-256 为 `bbf6f768f4cd15e1888d239837fac88e992bacc35cdf73433b8908f375a25db5`�
 - WireGuard、MASQUE：解析为**高级入口（待 PC-14/15）**；分享链接被
   `wireguard_and_masque_links_are_rejected_before_staging` 明确拒绝。
 - FinalMask：**无输入入口**（高级入口待 PC-14/15），不得视为连接通过。
+- MASQUE FinalMask：**P0 裁剪：内核支持，本版不开放**。核心
+  `transport/internet/masque/dialer.go:52-73` 读取 quicParams、`:84-92`
+  读取 `FinalMask.DialUDP`、`:163-166`（h2 分支）读取 `DialTCP`；
+  `hub.go:92,122,168` 服务端同理，均为真实承载点。P0 不做 `usesHTTP2`
+  （`:150-152`）分支判断，无法确定 tcp mask 是否可达，故整体裁剪。
+  未开放：quicParams；UDP 的 UdpNoise、UdpMkcpAes128Gcm、UdpMkcpHeader、
+  UdpMkcpOriginal、UdpSalamander、UdpSalamanderGecko、UdpSudoku；
+  TCP 的 TcpFragment、TcpSudoku、TcpXmc。解禁条件：h2 分支判断落地，
+  或人类单独批准 quicParams + udp mask 子集。
+- Hysteria2 的 `final_mask = Some(vec![])` 生成 `finalmask` 中的空 `tcp`、`udp`
+  数组，而非省略该键；核心 `transport/internet/memory_settings.go:57` 按长度判断，
+  空数组不产生死字段。BBR 的 `quicParams` 仍在同一对象内。
 - Hysteria2 的 parser 仍接受 `type=ws` 等通用传输输入，但生成侧拒绝；
   MASQUE 链接入口整体拒绝。MASQUE 手工 IR 的 path 保留：非空须以 `/` 开头、
   1–2048 ASCII 可见字节且不含 `#`；缺省省略，由核心决定默认值。
@@ -115,7 +132,7 @@ SHA-256 为 `bbf6f768f4cd15e1888d239837fac88e992bacc35cdf73433b8908f375a25db5`�
 - `hy2` 的 `insecure=1`、VLESS/Trojan 的 `allowInsecure=1` 可在导入阶段
   接受，但生成阶段明确拒绝；`allow_insecure=false` 不输出 `allowInsecure`，
   不转换成证书固定。测试：`allow_insecure_is_rejected_without_rewriting`。
-- MASQUE 非空 FinalMask 明确拒绝；none 和 reality 分别报
+- MASQUE 非空 FinalMask 按 P0 裁剪并报 `masque-finalmask-unsupported`；none 和 reality 分别报
   `masque-none-security` 和 `masque-reality-unsupported`。None 由核心
   `proxy/masque/client.go:66-68` 明确拒绝；Reality 则先由
   `infra/conf/transport_internet.go:117-120` 限制传输而拒绝。
@@ -129,6 +146,7 @@ SHA-256 为 `bbf6f768f4cd15e1888d239837fac88e992bacc35cdf73433b8908f375a25db5`�
 | sniffing route-only | 无输入入口（构建上下文） | 通过：`tun_inbound_is_platform_gated_and_requires_route_only_sniffing` | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
 | freedom 显式直连 | 无输入入口（路由 IR） | 通过：`system_outbounds_place_blackhole_before_freedom` | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
 | 本地 DNS / DNS 出站 | 无输入入口（构建上下文） | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| MASQUE FinalMask（含 quicParams） | P0 裁剪 | P0 裁剪 | P0 裁剪 | P0 裁剪 | P0 裁剪 |
 | TCP fragment | 无输入入口 | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
 | TCP sudoku | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
 | TCP xmc | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |

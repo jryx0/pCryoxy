@@ -464,7 +464,7 @@ fn build_node_outbound<S: SecretStore>(node: &Node, secrets: &S) -> Result<Value
                 .as_ref()
                 .is_some_and(|masks| !masks.is_empty())
             {
-                return Err(BuildError::node(node, "masque-finalmask"));
+                return Err(BuildError::node(node, "masque-finalmask-unsupported"));
             }
             if let Some(path) = node.link.path_or_service_name.as_deref()
                 && !path.is_empty()
@@ -1654,6 +1654,23 @@ mod tests {
     }
 
     #[test]
+    fn hysteria2_final_mask_is_preserved() {
+        let mut node = hysteria_node(CongestionControl::Bbr, None);
+        node.link.final_mask = Some(vec![FinalMaskOption::TcpFragment {
+            packets: FragmentPackets::All,
+            length: core_ir::MaskRange { from: 1, to: 2 },
+            delay: core_ir::MaskRange { from: 0, to: 0 },
+            max_split: core_ir::MaskRange { from: 1, to: 1 },
+        }]);
+        let outbound = build_node_outbound(&node, &DummySecrets).unwrap();
+        let masks = outbound["streamSettings"]["finalmask"]["tcp"]
+            .as_array()
+            .unwrap();
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0]["type"], "fragment");
+    }
+
+    #[test]
     fn hysteria2_rejects_unmapped_congestion_and_hop_fields() {
         for (congestion, hop, field) in [
             (CongestionControl::Cubic, None, "congestion_control"),
@@ -1834,8 +1851,12 @@ mod tests {
         let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
         assert!(matches!(
             error,
-            BuildError::UnsupportedConfiguration(NodeId(9), "masque-finalmask")
+            BuildError::UnsupportedConfiguration(NodeId(9), "masque-finalmask-unsupported")
         ));
+        assert_eq!(
+            error.to_string(),
+            "node 9: unsupported field masque-finalmask-unsupported"
+        );
     }
 
     #[test]
