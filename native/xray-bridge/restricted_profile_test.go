@@ -114,6 +114,46 @@ func TestRegisterRuntimeRepeatsPrepareBeforeAssetPreflight(t *testing.T) {
 	}
 }
 
+func TestValidateRestrictedProfileRejectsSocketSettings(t *testing.T) {
+	tests := []struct {
+		name   string
+		socket *internet.SocketConfig
+	}{
+		{name: "nil-regression"},
+		{name: "dialer-proxy", socket: &internet.SocketConfig{DialerProxy: "other"}},
+		{name: "domain-strategy", socket: &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_USE_IP}},
+		{name: "address-port-strategy", socket: &internet.SocketConfig{AddressPortStrategy: internet.AddressPortStrategy_SrvAddressOnly}},
+		{name: "custom-sockopt", socket: &internet.SocketConfig{CustomSockopt: []*internet.CustomSockopt{{System: "linux", Network: "tcp", Level: "SOL_SOCKET", Opt: "SO_MARK", Value: "1", Type: "int"}}}},
+		{name: "interface-mark-tproxy-happy-eyeballs", socket: &internet.SocketConfig{
+			Interface: "lo", Mark: 1, Tproxy: internet.SocketConfig_TProxy,
+			Penetrate: true, HappyEyeballs: &internet.HappyEyeballsConfig{TryDelayMs: 1, MaxConcurrentTry: 2},
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := profileTestConfig()
+			config.Outbound = append(config.Outbound, &core.OutboundHandlerConfig{
+				Tag: "direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+				SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+					StreamSettings: &internet.StreamConfig{SocketSettings: test.socket},
+				}),
+			})
+			before := proto.Clone(config)
+			err := ValidateRestrictedProfile(config, testGeoRoot(t))
+			if test.socket == nil {
+				if err != nil {
+					t.Fatalf("nil socket settings should remain supported: %v", err)
+				}
+			} else if status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("socket settings were not rejected during prepare: %v", err)
+			}
+			if !proto.Equal(config, before) {
+				t.Fatal("prepare mutated the caller's protobuf configuration")
+			}
+		})
+	}
+}
+
 func TestValidateRestrictedProfileRejectsAmbiguousGeoMetadata(t *testing.T) {
 	config := &core.Config{App: []*serial.TypedMessage{
 		serial.ToTypedMessage(&router.Config{}),

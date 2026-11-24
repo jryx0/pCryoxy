@@ -406,6 +406,9 @@ func validateSenderSettings(raw *serial.TypedMessage) error {
 	if stream == nil {
 		return nil
 	}
+	if stream.GetSocketSettings() != nil {
+		return status.Error(codes.FailedPrecondition, "outbound socket settings are unsupported in P0")
+	}
 	for _, mask := range stream.GetTcpmasks() {
 		if err := validateFinalMask(mask, true); err != nil {
 			return err
