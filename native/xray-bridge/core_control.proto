@@ -3,10 +3,12 @@ syntax = "proto3";
 package pcryoxy.bridge.v1;
 
 import "common/serial/typed_message.proto";
+import "core/config.proto";
 
 service Control {
   rpc QueryState(QueryStateRequest) returns (QueryStateResponse);
   rpc ReplaceRoutes(ReplaceRoutesRequest) returns (CommitReceipt);
+  rpc ReplaceRoutingAndOutbounds(ReplaceRoutingAndOutboundsRequest) returns (CommitReceipt);
   rpc ReloadGeo(ReloadGeoRequest) returns (CommitReceipt);
   rpc Rollback(RollbackRequest) returns (CommitReceipt);
   rpc QueryOperation(QueryOperationRequest) returns (QueryOperationResponse);
@@ -43,6 +45,13 @@ message ReplaceRoutesRequest {
   OpHeader header = 1;
   xray.common.serial.TypedMessage router_config = 2;
   repeated Override desired_overrides = 3;
+}
+
+message ReplaceRoutingAndOutboundsRequest {
+  OpHeader header = 1;
+  repeated xray.core.OutboundHandlerConfig outbounds = 2;
+  xray.common.serial.TypedMessage router_config = 3;
+  repeated Override desired_overrides = 4;
 }
 
 message ReloadGeoRequest {

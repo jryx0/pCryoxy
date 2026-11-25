@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/features/outbound"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -20,13 +21,18 @@ func (s *Runtime) QueryState(ctx context.Context, req *QueryStateRequest) (*Quer
 	if id := req.GetInstanceId(); id != "" && id != s.instance {
 		return nil, status.Error(codes.Aborted, "instance conflict; resync without instance_id")
 	}
-	epoch, revision, geo, live := s.router.RouteGeoState()
-	if !live {
-		return nil, status.Error(codes.Unavailable, "router closed")
-	}
+	var epoch, revision uint64
+	var geo string
 	var tags []string
-	for _, handler := range s.outbounds.ListHandlers(ctx) {
-		tags = append(tags, handler.Tag())
+	if err := s.router.WithRouteSnapshot(func(viewEpoch, viewRevision uint64, viewGeo string, handlers []outbound.Handler) error {
+		epoch, revision, geo = viewEpoch, viewRevision, viewGeo
+		tags = make([]string, 0, len(handlers))
+		for _, handler := range handlers {
+			tags = append(tags, handler.Tag())
+		}
+		return nil
+	}); err != nil {
+		return nil, status.Error(codes.Unavailable, "router closed")
 	}
 	sort.Strings(tags)
 	digest := sha256.New()
@@ -35,7 +41,7 @@ func (s *Runtime) QueryState(ctx context.Context, req *QueryStateRequest) (*Quer
 		_, _ = digest.Write([]byte(tag))
 	}
 
-	caps := []string{"replace_routes", "route_rollback", "query_operation"}
+	caps := []string{"replace_routes", "replace_routing_and_outbounds", "route_rollback", "query_operation"}
 	if s.geo != nil {
 		caps = append(caps, "reload_geo")
 	}
@@ -46,6 +52,6 @@ func (s *Runtime) QueryState(ctx context.Context, req *QueryStateRequest) (*Quer
 
 func (s *Runtime) receipt(epoch, revision uint64, geo string, point *router.RetainedRoutes, effect ApplyEffect) *CommitReceipt {
 	id := rand.Text()
-	s.points[id] = point
+	s.points[id] = &rollbackPoint{routes: point}
 	return &CommitReceipt{InstanceId: s.instance, Epoch: epoch, Revision: revision, GeoVersion: geo, RetainedVersionId: id, Effect: effect}
 }

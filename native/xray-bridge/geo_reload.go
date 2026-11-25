@@ -42,6 +42,12 @@ func RegisterRuntime(server grpc.ServiceRegistrar, config *core.Config, initial 
 	if err := ValidateRestrictedProfile(config, initial); err != nil {
 		return nil, nil, newRuntimeStartError(RuntimeStartStageProfile, err)
 	}
+	preparedOutbounds, err := prepareProfileOutbounds(config.Outbound)
+	if err != nil {
+		return nil, nil, newRuntimeStartError(RuntimeStartStageProfile, err)
+	}
+	config.Outbound = preparedOutbounds
+	systemOutbounds := systemOutboundBaseline(preparedOutbounds)
 	var g *RegisteredGeo
 	var x *core.Instance
 	var registered *Runtime
@@ -84,7 +90,6 @@ func RegisterRuntime(server grpc.ServiceRegistrar, config *core.Config, initial 
 	if err := g.Register(context.Background(), initial.ID, initial.Directory, initial.SHA256); err != nil {
 		return nil, nil, fail(RuntimeStartStageGeo, err)
 	}
-	var err error
 	x, err = core.New(config)
 	if err != nil {
 		return nil, nil, fail(RuntimeStartStageCoreCreate, status.Error(codes.FailedPrecondition, "isolated Geo profile failed to initialize"))
@@ -103,7 +108,7 @@ func RegisterRuntime(server grpc.ServiceRegistrar, config *core.Config, initial 
 		return nil, nil, fail(RuntimeStartStageInitialPublish, err)
 	}
 	point.Close()
-	s, err := registerRuntime(server, x, authorize, available, g)
+	s, err := registerRuntime(server, x, authorize, available, g, systemOutbounds)
 	if err != nil {
 		return nil, nil, fail(RuntimeStartStageServiceRegister, err)
 	}

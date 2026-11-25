@@ -8,6 +8,7 @@ package bridge
 
 import (
 	serial "github.com/xtls/xray-core/common/serial"
+	core "github.com/xtls/xray-core/core"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -451,6 +452,74 @@ func (x *ReplaceRoutesRequest) GetDesiredOverrides() []*Override {
 	return nil
 }
 
+type ReplaceRoutingAndOutboundsRequest struct {
+	state            protoimpl.MessageState        `protogen:"open.v1"`
+	Header           *OpHeader                     `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
+	Outbounds        []*core.OutboundHandlerConfig `protobuf:"bytes,2,rep,name=outbounds,proto3" json:"outbounds,omitempty"`
+	RouterConfig     *serial.TypedMessage          `protobuf:"bytes,3,opt,name=router_config,json=routerConfig,proto3" json:"router_config,omitempty"`
+	DesiredOverrides []*Override                   `protobuf:"bytes,4,rep,name=desired_overrides,json=desiredOverrides,proto3" json:"desired_overrides,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ReplaceRoutingAndOutboundsRequest) Reset() {
+	*x = ReplaceRoutingAndOutboundsRequest{}
+	mi := &file_core_control_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReplaceRoutingAndOutboundsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReplaceRoutingAndOutboundsRequest) ProtoMessage() {}
+
+func (x *ReplaceRoutingAndOutboundsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_core_control_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReplaceRoutingAndOutboundsRequest.ProtoReflect.Descriptor instead.
+func (*ReplaceRoutingAndOutboundsRequest) Descriptor() ([]byte, []int) {
+	return file_core_control_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ReplaceRoutingAndOutboundsRequest) GetHeader() *OpHeader {
+	if x != nil {
+		return x.Header
+	}
+	return nil
+}
+
+func (x *ReplaceRoutingAndOutboundsRequest) GetOutbounds() []*core.OutboundHandlerConfig {
+	if x != nil {
+		return x.Outbounds
+	}
+	return nil
+}
+
+func (x *ReplaceRoutingAndOutboundsRequest) GetRouterConfig() *serial.TypedMessage {
+	if x != nil {
+		return x.RouterConfig
+	}
+	return nil
+}
+
+func (x *ReplaceRoutingAndOutboundsRequest) GetDesiredOverrides() []*Override {
+	if x != nil {
+		return x.DesiredOverrides
+	}
+	return nil
+}
+
 type ReloadGeoRequest struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	Header           *OpHeader              `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
@@ -462,7 +531,7 @@ type ReloadGeoRequest struct {
 
 func (x *ReloadGeoRequest) Reset() {
 	*x = ReloadGeoRequest{}
-	mi := &file_core_control_proto_msgTypes[5]
+	mi := &file_core_control_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -474,7 +543,7 @@ func (x *ReloadGeoRequest) String() string {
 func (*ReloadGeoRequest) ProtoMessage() {}
 
 func (x *ReloadGeoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_core_control_proto_msgTypes[5]
+	mi := &file_core_control_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -487,7 +556,7 @@ func (x *ReloadGeoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReloadGeoRequest.ProtoReflect.Descriptor instead.
 func (*ReloadGeoRequest) Descriptor() ([]byte, []int) {
-	return file_core_control_proto_rawDescGZIP(), []int{5}
+	return file_core_control_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ReloadGeoRequest) GetHeader() *OpHeader {
@@ -521,7 +590,7 @@ type RollbackRequest struct {
 
 func (x *RollbackRequest) Reset() {
 	*x = RollbackRequest{}
-	mi := &file_core_control_proto_msgTypes[6]
+	mi := &file_core_control_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -533,7 +602,7 @@ func (x *RollbackRequest) String() string {
 func (*RollbackRequest) ProtoMessage() {}
 
 func (x *RollbackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_core_control_proto_msgTypes[6]
+	mi := &file_core_control_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -546,7 +615,7 @@ func (x *RollbackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RollbackRequest.ProtoReflect.Descriptor instead.
 func (*RollbackRequest) Descriptor() ([]byte, []int) {
-	return file_core_control_proto_rawDescGZIP(), []int{6}
+	return file_core_control_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *RollbackRequest) GetHeader() *OpHeader {
@@ -577,7 +646,7 @@ type CommitReceipt struct {
 
 func (x *CommitReceipt) Reset() {
 	*x = CommitReceipt{}
-	mi := &file_core_control_proto_msgTypes[7]
+	mi := &file_core_control_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -589,7 +658,7 @@ func (x *CommitReceipt) String() string {
 func (*CommitReceipt) ProtoMessage() {}
 
 func (x *CommitReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_core_control_proto_msgTypes[7]
+	mi := &file_core_control_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -602,7 +671,7 @@ func (x *CommitReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitReceipt.ProtoReflect.Descriptor instead.
 func (*CommitReceipt) Descriptor() ([]byte, []int) {
-	return file_core_control_proto_rawDescGZIP(), []int{7}
+	return file_core_control_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CommitReceipt) GetInstanceId() string {
@@ -656,7 +725,7 @@ type QueryOperationRequest struct {
 
 func (x *QueryOperationRequest) Reset() {
 	*x = QueryOperationRequest{}
-	mi := &file_core_control_proto_msgTypes[8]
+	mi := &file_core_control_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -668,7 +737,7 @@ func (x *QueryOperationRequest) String() string {
 func (*QueryOperationRequest) ProtoMessage() {}
 
 func (x *QueryOperationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_core_control_proto_msgTypes[8]
+	mi := &file_core_control_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -681,7 +750,7 @@ func (x *QueryOperationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryOperationRequest.ProtoReflect.Descriptor instead.
 func (*QueryOperationRequest) Descriptor() ([]byte, []int) {
-	return file_core_control_proto_rawDescGZIP(), []int{8}
+	return file_core_control_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *QueryOperationRequest) GetOperationId() string {
@@ -701,7 +770,7 @@ type QueryOperationResponse struct {
 
 func (x *QueryOperationResponse) Reset() {
 	*x = QueryOperationResponse{}
-	mi := &file_core_control_proto_msgTypes[9]
+	mi := &file_core_control_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -713,7 +782,7 @@ func (x *QueryOperationResponse) String() string {
 func (*QueryOperationResponse) ProtoMessage() {}
 
 func (x *QueryOperationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_core_control_proto_msgTypes[9]
+	mi := &file_core_control_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -726,7 +795,7 @@ func (x *QueryOperationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryOperationResponse.ProtoReflect.Descriptor instead.
 func (*QueryOperationResponse) Descriptor() ([]byte, []int) {
-	return file_core_control_proto_rawDescGZIP(), []int{9}
+	return file_core_control_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *QueryOperationResponse) GetState() OperationState {
@@ -752,7 +821,7 @@ type ReleaseRollbackPointRequest struct {
 
 func (x *ReleaseRollbackPointRequest) Reset() {
 	*x = ReleaseRollbackPointRequest{}
-	mi := &file_core_control_proto_msgTypes[10]
+	mi := &file_core_control_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -764,7 +833,7 @@ func (x *ReleaseRollbackPointRequest) String() string {
 func (*ReleaseRollbackPointRequest) ProtoMessage() {}
 
 func (x *ReleaseRollbackPointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_core_control_proto_msgTypes[10]
+	mi := &file_core_control_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -777,7 +846,7 @@ func (x *ReleaseRollbackPointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseRollbackPointRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseRollbackPointRequest) Descriptor() ([]byte, []int) {
-	return file_core_control_proto_rawDescGZIP(), []int{10}
+	return file_core_control_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ReleaseRollbackPointRequest) GetRetainedVersionId() string {
@@ -795,7 +864,7 @@ type ReleaseRollbackPointResponse struct {
 
 func (x *ReleaseRollbackPointResponse) Reset() {
 	*x = ReleaseRollbackPointResponse{}
-	mi := &file_core_control_proto_msgTypes[11]
+	mi := &file_core_control_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -807,7 +876,7 @@ func (x *ReleaseRollbackPointResponse) String() string {
 func (*ReleaseRollbackPointResponse) ProtoMessage() {}
 
 func (x *ReleaseRollbackPointResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_core_control_proto_msgTypes[11]
+	mi := &file_core_control_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -820,14 +889,14 @@ func (x *ReleaseRollbackPointResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseRollbackPointResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseRollbackPointResponse) Descriptor() ([]byte, []int) {
-	return file_core_control_proto_rawDescGZIP(), []int{11}
+	return file_core_control_proto_rawDescGZIP(), []int{12}
 }
 
 var File_core_control_proto protoreflect.FileDescriptor
 
 const file_core_control_proto_rawDesc = "" +
 	"\n" +
-	"\x12core_control.proto\x12\x11pcryoxy.bridge.v1\x1a!common/serial/typed_message.proto\"u\n" +
+	"\x12core_control.proto\x12\x11pcryoxy.bridge.v1\x1a!common/serial/typed_message.proto\x1a\x11core/config.proto\"u\n" +
 	"\bOpHeader\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
@@ -854,7 +923,12 @@ const file_core_control_proto_rawDesc = "" +
 	"\x14ReplaceRoutesRequest\x123\n" +
 	"\x06header\x18\x01 \x01(\v2\x1b.pcryoxy.bridge.v1.OpHeaderR\x06header\x12E\n" +
 	"\rrouter_config\x18\x02 \x01(\v2 .xray.common.serial.TypedMessageR\frouterConfig\x12H\n" +
-	"\x11desired_overrides\x18\x03 \x03(\v2\x1b.pcryoxy.bridge.v1.OverrideR\x10desiredOverrides\"\x9e\x01\n" +
+	"\x11desired_overrides\x18\x03 \x03(\v2\x1b.pcryoxy.bridge.v1.OverrideR\x10desiredOverrides\"\xa9\x02\n" +
+	"!ReplaceRoutingAndOutboundsRequest\x123\n" +
+	"\x06header\x18\x01 \x01(\v2\x1b.pcryoxy.bridge.v1.OpHeaderR\x06header\x12>\n" +
+	"\toutbounds\x18\x02 \x03(\v2 .xray.core.OutboundHandlerConfigR\toutbounds\x12E\n" +
+	"\rrouter_config\x18\x03 \x01(\v2 .xray.common.serial.TypedMessageR\frouterConfig\x12H\n" +
+	"\x11desired_overrides\x18\x04 \x03(\v2\x1b.pcryoxy.bridge.v1.OverrideR\x10desiredOverrides\"\x9e\x01\n" +
 	"\x10ReloadGeoRequest\x123\n" +
 	"\x06header\x18\x01 \x01(\v2\x1b.pcryoxy.bridge.v1.OpHeaderR\x06header\x12(\n" +
 	"\x10asset_version_id\x18\x02 \x01(\tR\x0eassetVersionId\x12+\n" +
@@ -894,11 +968,12 @@ const file_core_control_proto_rawDesc = "" +
 	"\n" +
 	"\x06FAILED\x10\x04\x12\x19\n" +
 	"\x15OPERATION_ROLLED_BACK\x10\x05\x12\v\n" +
-	"\aUNKNOWN\x10\x062\xc6\x04\n" +
+	"\aUNKNOWN\x10\x062\xbc\x05\n" +
 	"\aControl\x12Y\n" +
 	"\n" +
 	"QueryState\x12$.pcryoxy.bridge.v1.QueryStateRequest\x1a%.pcryoxy.bridge.v1.QueryStateResponse\x12Z\n" +
-	"\rReplaceRoutes\x12'.pcryoxy.bridge.v1.ReplaceRoutesRequest\x1a .pcryoxy.bridge.v1.CommitReceipt\x12R\n" +
+	"\rReplaceRoutes\x12'.pcryoxy.bridge.v1.ReplaceRoutesRequest\x1a .pcryoxy.bridge.v1.CommitReceipt\x12t\n" +
+	"\x1aReplaceRoutingAndOutbounds\x124.pcryoxy.bridge.v1.ReplaceRoutingAndOutboundsRequest\x1a .pcryoxy.bridge.v1.CommitReceipt\x12R\n" +
 	"\tReloadGeo\x12#.pcryoxy.bridge.v1.ReloadGeoRequest\x1a .pcryoxy.bridge.v1.CommitReceipt\x12P\n" +
 	"\bRollback\x12\".pcryoxy.bridge.v1.RollbackRequest\x1a .pcryoxy.bridge.v1.CommitReceipt\x12e\n" +
 	"\x0eQueryOperation\x12(.pcryoxy.bridge.v1.QueryOperationRequest\x1a).pcryoxy.bridge.v1.QueryOperationResponse\x12w\n" +
@@ -917,50 +992,58 @@ func file_core_control_proto_rawDescGZIP() []byte {
 }
 
 var file_core_control_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_core_control_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_core_control_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_core_control_proto_goTypes = []any{
-	(ApplyEffect)(0),                     // 0: pcryoxy.bridge.v1.ApplyEffect
-	(OperationState)(0),                  // 1: pcryoxy.bridge.v1.OperationState
-	(*OpHeader)(nil),                     // 2: pcryoxy.bridge.v1.OpHeader
-	(*QueryStateRequest)(nil),            // 3: pcryoxy.bridge.v1.QueryStateRequest
-	(*QueryStateResponse)(nil),           // 4: pcryoxy.bridge.v1.QueryStateResponse
-	(*Override)(nil),                     // 5: pcryoxy.bridge.v1.Override
-	(*ReplaceRoutesRequest)(nil),         // 6: pcryoxy.bridge.v1.ReplaceRoutesRequest
-	(*ReloadGeoRequest)(nil),             // 7: pcryoxy.bridge.v1.ReloadGeoRequest
-	(*RollbackRequest)(nil),              // 8: pcryoxy.bridge.v1.RollbackRequest
-	(*CommitReceipt)(nil),                // 9: pcryoxy.bridge.v1.CommitReceipt
-	(*QueryOperationRequest)(nil),        // 10: pcryoxy.bridge.v1.QueryOperationRequest
-	(*QueryOperationResponse)(nil),       // 11: pcryoxy.bridge.v1.QueryOperationResponse
-	(*ReleaseRollbackPointRequest)(nil),  // 12: pcryoxy.bridge.v1.ReleaseRollbackPointRequest
-	(*ReleaseRollbackPointResponse)(nil), // 13: pcryoxy.bridge.v1.ReleaseRollbackPointResponse
-	(*serial.TypedMessage)(nil),          // 14: xray.common.serial.TypedMessage
+	(ApplyEffect)(0),                          // 0: pcryoxy.bridge.v1.ApplyEffect
+	(OperationState)(0),                       // 1: pcryoxy.bridge.v1.OperationState
+	(*OpHeader)(nil),                          // 2: pcryoxy.bridge.v1.OpHeader
+	(*QueryStateRequest)(nil),                 // 3: pcryoxy.bridge.v1.QueryStateRequest
+	(*QueryStateResponse)(nil),                // 4: pcryoxy.bridge.v1.QueryStateResponse
+	(*Override)(nil),                          // 5: pcryoxy.bridge.v1.Override
+	(*ReplaceRoutesRequest)(nil),              // 6: pcryoxy.bridge.v1.ReplaceRoutesRequest
+	(*ReplaceRoutingAndOutboundsRequest)(nil), // 7: pcryoxy.bridge.v1.ReplaceRoutingAndOutboundsRequest
+	(*ReloadGeoRequest)(nil),                  // 8: pcryoxy.bridge.v1.ReloadGeoRequest
+	(*RollbackRequest)(nil),                   // 9: pcryoxy.bridge.v1.RollbackRequest
+	(*CommitReceipt)(nil),                     // 10: pcryoxy.bridge.v1.CommitReceipt
+	(*QueryOperationRequest)(nil),             // 11: pcryoxy.bridge.v1.QueryOperationRequest
+	(*QueryOperationResponse)(nil),            // 12: pcryoxy.bridge.v1.QueryOperationResponse
+	(*ReleaseRollbackPointRequest)(nil),       // 13: pcryoxy.bridge.v1.ReleaseRollbackPointRequest
+	(*ReleaseRollbackPointResponse)(nil),      // 14: pcryoxy.bridge.v1.ReleaseRollbackPointResponse
+	(*serial.TypedMessage)(nil),               // 15: xray.common.serial.TypedMessage
+	(*core.OutboundHandlerConfig)(nil),        // 16: xray.core.OutboundHandlerConfig
 }
 var file_core_control_proto_depIdxs = []int32{
 	2,  // 0: pcryoxy.bridge.v1.ReplaceRoutesRequest.header:type_name -> pcryoxy.bridge.v1.OpHeader
-	14, // 1: pcryoxy.bridge.v1.ReplaceRoutesRequest.router_config:type_name -> xray.common.serial.TypedMessage
+	15, // 1: pcryoxy.bridge.v1.ReplaceRoutesRequest.router_config:type_name -> xray.common.serial.TypedMessage
 	5,  // 2: pcryoxy.bridge.v1.ReplaceRoutesRequest.desired_overrides:type_name -> pcryoxy.bridge.v1.Override
-	2,  // 3: pcryoxy.bridge.v1.ReloadGeoRequest.header:type_name -> pcryoxy.bridge.v1.OpHeader
-	2,  // 4: pcryoxy.bridge.v1.RollbackRequest.header:type_name -> pcryoxy.bridge.v1.OpHeader
-	0,  // 5: pcryoxy.bridge.v1.CommitReceipt.effect:type_name -> pcryoxy.bridge.v1.ApplyEffect
-	1,  // 6: pcryoxy.bridge.v1.QueryOperationResponse.state:type_name -> pcryoxy.bridge.v1.OperationState
-	9,  // 7: pcryoxy.bridge.v1.QueryOperationResponse.receipt:type_name -> pcryoxy.bridge.v1.CommitReceipt
-	3,  // 8: pcryoxy.bridge.v1.Control.QueryState:input_type -> pcryoxy.bridge.v1.QueryStateRequest
-	6,  // 9: pcryoxy.bridge.v1.Control.ReplaceRoutes:input_type -> pcryoxy.bridge.v1.ReplaceRoutesRequest
-	7,  // 10: pcryoxy.bridge.v1.Control.ReloadGeo:input_type -> pcryoxy.bridge.v1.ReloadGeoRequest
-	8,  // 11: pcryoxy.bridge.v1.Control.Rollback:input_type -> pcryoxy.bridge.v1.RollbackRequest
-	10, // 12: pcryoxy.bridge.v1.Control.QueryOperation:input_type -> pcryoxy.bridge.v1.QueryOperationRequest
-	12, // 13: pcryoxy.bridge.v1.Control.ReleaseRollbackPoint:input_type -> pcryoxy.bridge.v1.ReleaseRollbackPointRequest
-	4,  // 14: pcryoxy.bridge.v1.Control.QueryState:output_type -> pcryoxy.bridge.v1.QueryStateResponse
-	9,  // 15: pcryoxy.bridge.v1.Control.ReplaceRoutes:output_type -> pcryoxy.bridge.v1.CommitReceipt
-	9,  // 16: pcryoxy.bridge.v1.Control.ReloadGeo:output_type -> pcryoxy.bridge.v1.CommitReceipt
-	9,  // 17: pcryoxy.bridge.v1.Control.Rollback:output_type -> pcryoxy.bridge.v1.CommitReceipt
-	11, // 18: pcryoxy.bridge.v1.Control.QueryOperation:output_type -> pcryoxy.bridge.v1.QueryOperationResponse
-	13, // 19: pcryoxy.bridge.v1.Control.ReleaseRollbackPoint:output_type -> pcryoxy.bridge.v1.ReleaseRollbackPointResponse
-	14, // [14:20] is the sub-list for method output_type
-	8,  // [8:14] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	2,  // 3: pcryoxy.bridge.v1.ReplaceRoutingAndOutboundsRequest.header:type_name -> pcryoxy.bridge.v1.OpHeader
+	16, // 4: pcryoxy.bridge.v1.ReplaceRoutingAndOutboundsRequest.outbounds:type_name -> xray.core.OutboundHandlerConfig
+	15, // 5: pcryoxy.bridge.v1.ReplaceRoutingAndOutboundsRequest.router_config:type_name -> xray.common.serial.TypedMessage
+	5,  // 6: pcryoxy.bridge.v1.ReplaceRoutingAndOutboundsRequest.desired_overrides:type_name -> pcryoxy.bridge.v1.Override
+	2,  // 7: pcryoxy.bridge.v1.ReloadGeoRequest.header:type_name -> pcryoxy.bridge.v1.OpHeader
+	2,  // 8: pcryoxy.bridge.v1.RollbackRequest.header:type_name -> pcryoxy.bridge.v1.OpHeader
+	0,  // 9: pcryoxy.bridge.v1.CommitReceipt.effect:type_name -> pcryoxy.bridge.v1.ApplyEffect
+	1,  // 10: pcryoxy.bridge.v1.QueryOperationResponse.state:type_name -> pcryoxy.bridge.v1.OperationState
+	10, // 11: pcryoxy.bridge.v1.QueryOperationResponse.receipt:type_name -> pcryoxy.bridge.v1.CommitReceipt
+	3,  // 12: pcryoxy.bridge.v1.Control.QueryState:input_type -> pcryoxy.bridge.v1.QueryStateRequest
+	6,  // 13: pcryoxy.bridge.v1.Control.ReplaceRoutes:input_type -> pcryoxy.bridge.v1.ReplaceRoutesRequest
+	7,  // 14: pcryoxy.bridge.v1.Control.ReplaceRoutingAndOutbounds:input_type -> pcryoxy.bridge.v1.ReplaceRoutingAndOutboundsRequest
+	8,  // 15: pcryoxy.bridge.v1.Control.ReloadGeo:input_type -> pcryoxy.bridge.v1.ReloadGeoRequest
+	9,  // 16: pcryoxy.bridge.v1.Control.Rollback:input_type -> pcryoxy.bridge.v1.RollbackRequest
+	11, // 17: pcryoxy.bridge.v1.Control.QueryOperation:input_type -> pcryoxy.bridge.v1.QueryOperationRequest
+	13, // 18: pcryoxy.bridge.v1.Control.ReleaseRollbackPoint:input_type -> pcryoxy.bridge.v1.ReleaseRollbackPointRequest
+	4,  // 19: pcryoxy.bridge.v1.Control.QueryState:output_type -> pcryoxy.bridge.v1.QueryStateResponse
+	10, // 20: pcryoxy.bridge.v1.Control.ReplaceRoutes:output_type -> pcryoxy.bridge.v1.CommitReceipt
+	10, // 21: pcryoxy.bridge.v1.Control.ReplaceRoutingAndOutbounds:output_type -> pcryoxy.bridge.v1.CommitReceipt
+	10, // 22: pcryoxy.bridge.v1.Control.ReloadGeo:output_type -> pcryoxy.bridge.v1.CommitReceipt
+	10, // 23: pcryoxy.bridge.v1.Control.Rollback:output_type -> pcryoxy.bridge.v1.CommitReceipt
+	12, // 24: pcryoxy.bridge.v1.Control.QueryOperation:output_type -> pcryoxy.bridge.v1.QueryOperationResponse
+	14, // 25: pcryoxy.bridge.v1.Control.ReleaseRollbackPoint:output_type -> pcryoxy.bridge.v1.ReleaseRollbackPointResponse
+	19, // [19:26] is the sub-list for method output_type
+	12, // [12:19] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_core_control_proto_init() }
@@ -969,14 +1052,14 @@ func file_core_control_proto_init() {
 		return
 	}
 	file_core_control_proto_msgTypes[1].OneofWrappers = []any{}
-	file_core_control_proto_msgTypes[9].OneofWrappers = []any{}
+	file_core_control_proto_msgTypes[10].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_core_control_proto_rawDesc), len(file_core_control_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   12,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

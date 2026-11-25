@@ -28,6 +28,8 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/proxy/blackhole"
+	"github.com/xtls/xray-core/proxy/freedom"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -167,7 +169,7 @@ func profileRoot(t *testing.T, id string) bridge.GeoRoot {
 
 func TestPC04ProfileGeoRPC(t *testing.T) {
 	old, next := profileRoot(t, "before"), profileRoot(t, "after")
-	cfg := &core.Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{}), serial.ToTypedMessage(&dispatcher.Config{}), serial.ToTypedMessage(&appdns.Config{}), serial.ToTypedMessage(&router.Config{})}}
+	cfg := &core.Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{}), serial.ToTypedMessage(&dispatcher.Config{}), serial.ToTypedMessage(&appdns.Config{}), serial.ToTypedMessage(&router.Config{})}, Outbound: []*core.OutboundHandlerConfig{{Tag: "sys/reject", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})}}}
 	s := grpc.NewServer()
 	defer s.Stop()
 	for _, name := range []string{"sniffing", "proxy/dns", "freedom", "finalmask", "cron", "routing bootstrap", "DNS bootstrap", "unknown", "unknown core field", "extension",
@@ -179,7 +181,7 @@ func TestPC04ProfileGeoRPC(t *testing.T) {
 			case "sniffing", "finalmask":
 				rejected.Inbound = []*core.InboundHandlerConfig{{Tag: name}}
 			case "proxy/dns", "freedom":
-				rejected.Outbound = []*core.OutboundHandlerConfig{{Tag: name}}
+				rejected.Outbound = append(rejected.Outbound, &core.OutboundHandlerConfig{Tag: name})
 			case "cron":
 				rejected.App = append(rejected.App, &serial.TypedMessage{Type: "xray.app.geodata.Config",
 					Value: protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), "@every 1m")})
@@ -322,10 +324,13 @@ func TestPC04ProfileGeoRPC(t *testing.T) {
 
 func TestPC04ControlUnix(t *testing.T) {
 	cfg := func(tag string) *router.Config {
-		return &router.Config{Rule: []*router.RoutingRule{{RuleTag: tag, Networks: []xnet.Network{xnet.Network_TCP}, TargetTag: &router.RoutingRule_Tag{Tag: tag}}},
-			BalancingRule: []*router.BalancingRule{{Tag: "pool", Strategy: "roundrobin", OutboundSelector: []string{"direct"}}}}
+		return &router.Config{Rule: []*router.RoutingRule{{RuleTag: tag, Networks: []xnet.Network{xnet.Network_TCP}, TargetTag: &router.RoutingRule_Tag{Tag: "sys/reject"}}},
+			BalancingRule: []*router.BalancingRule{{Tag: "pool", Strategy: "roundrobin", OutboundSelector: []string{"sys/direct"}}}}
 	}
-	config := &core.Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{}), serial.ToTypedMessage(&dispatcher.Config{}), serial.ToTypedMessage(cfg("before")), serial.ToTypedMessage(&appdns.Config{})}}
+	config := &core.Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{}), serial.ToTypedMessage(&dispatcher.Config{}), serial.ToTypedMessage(cfg("before")), serial.ToTypedMessage(&appdns.Config{})}, Outbound: []*core.OutboundHandlerConfig{
+		{Tag: "sys/reject", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+		{Tag: "sys/direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
+	}}
 	// Linux socket path is limited to 108 bytes; run from the Linux test cwd.
 	path := "@pc04-" + rand.Text()
 	var dir string
@@ -597,7 +602,7 @@ func TestPC04ControlUnix(t *testing.T) {
 	_, err = official.OverrideBalancerTarget(md("missing-group"), &command.OverrideBalancerTargetRequest{BalancerTag: "missing"})
 	assertCode(err, codes.InvalidArgument)
 	query("missing-group", bridge.OperationState_FAILED)
-	_, err = official.OverrideBalancerTarget(md("override"), &command.OverrideBalancerTargetRequest{BalancerTag: "pool", Target: "direct"})
+	_, err = official.OverrideBalancerTarget(md("override"), &command.OverrideBalancerTargetRequest{BalancerTag: "pool", Target: "sys/direct"})
 	assertCode(err, codes.OK)
 	override := query("override", bridge.OperationState_OPERATION_APPLIED)
 	if override.GetEpoch() != officialReceipt.GetEpoch()+1 || override.GetRevision() != officialReceipt.GetRevision() {
