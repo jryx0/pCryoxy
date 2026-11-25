@@ -22,6 +22,10 @@ type operation struct {
 	err     error
 }
 
+type rollbackPoint struct {
+	routes *router.RetainedRoutes
+}
+
 func (s *Runtime) QueryOperation(ctx context.Context, req *QueryOperationRequest) (*QueryOperationResponse, error) {
 	if err := s.check(ctx); err != nil {
 		return nil, err
@@ -124,6 +128,9 @@ func routeError(err error) error {
 	}
 	if errors.Is(err, router.ErrRouteConflict) {
 		return status.Error(codes.Aborted, "epoch conflict; resync")
+	}
+	if errors.Is(err, router.ErrOutboundSetLimit) {
+		return status.Error(codes.ResourceExhausted, "outbound handler set limit reached")
 	}
 	return status.Error(codes.InvalidArgument, "route candidate rejected; not committed")
 }

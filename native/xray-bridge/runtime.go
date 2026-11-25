@@ -20,22 +20,24 @@ import (
 
 type Runtime struct {
 	UnimplementedControlServer
-	router     *router.Router
-	outbounds  outbound.Manager
-	instance   string
-	authorize  func(context.Context) bool
-	available  func() bool
-	writes     sync.Mutex
-	points     map[string]*router.RetainedRoutes
-	mu         sync.Mutex
-	operations map[string]*operation
-	history    []string
-	evicted    bool
-	closed     bool
-	geo        *RegisteredGeo
+	router          *router.Router
+	outbounds       outbound.Manager
+	coreInstance    *core.Instance
+	systemOutbounds map[string]*core.OutboundHandlerConfig
+	instance        string
+	authorize       func(context.Context) bool
+	available       func() bool
+	writes          sync.Mutex
+	points          map[string]*rollbackPoint
+	mu              sync.Mutex
+	operations      map[string]*operation
+	history         []string
+	evicted         bool
+	closed          bool
+	geo             *RegisteredGeo
 }
 
-func registerRuntime(server grpc.ServiceRegistrar, instance *core.Instance, authorize func(context.Context) bool, available func() bool, geo *RegisteredGeo) (*Runtime, error) {
+func registerRuntime(server grpc.ServiceRegistrar, instance *core.Instance, authorize func(context.Context) bool, available func() bool, geo *RegisteredGeo, systemOutbounds map[string]*core.OutboundHandlerConfig) (*Runtime, error) {
 	if server == nil || instance == nil || authorize == nil {
 		return nil, status.Error(codes.InvalidArgument, "registrar, core and authorization required")
 	}
@@ -47,8 +49,9 @@ func registerRuntime(server grpc.ServiceRegistrar, instance *core.Instance, auth
 	if instance.GetFeature((*commander.Commander)(nil)) != nil {
 		return nil, status.Error(codes.FailedPrecondition, "disable the independent Xray commander before registering Control")
 	}
-	s := &Runtime{router: r, outbounds: o, instance: rand.Text(), authorize: authorize, available: available, geo: geo,
-		points: make(map[string]*router.RetainedRoutes), operations: make(map[string]*operation)}
+	s := &Runtime{router: r, outbounds: o, coreInstance: instance, systemOutbounds: systemOutbounds,
+		instance: rand.Text(), authorize: authorize, available: available, geo: geo,
+		points: make(map[string]*rollbackPoint), operations: make(map[string]*operation)}
 	checked := &checkedServiceRegistrar{delegate: server}
 	RegisterControlServer(checked, s)
 	rs := &runtimeRouting{Runtime: s, RoutingServiceServer: command.NewRoutingServer(r, nil)}
@@ -184,7 +187,7 @@ func (s *Runtime) Close() error {
 	var errs []error
 	for id, point := range s.points {
 		errs = append(errs, callCleanup("rollback point", func() error {
-			point.Close()
+			point.routes.Close()
 			return nil
 		}))
 		delete(s.points, id)

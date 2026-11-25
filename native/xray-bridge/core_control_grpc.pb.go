@@ -19,12 +19,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Control_QueryState_FullMethodName           = "/pcryoxy.bridge.v1.Control/QueryState"
-	Control_ReplaceRoutes_FullMethodName        = "/pcryoxy.bridge.v1.Control/ReplaceRoutes"
-	Control_ReloadGeo_FullMethodName            = "/pcryoxy.bridge.v1.Control/ReloadGeo"
-	Control_Rollback_FullMethodName             = "/pcryoxy.bridge.v1.Control/Rollback"
-	Control_QueryOperation_FullMethodName       = "/pcryoxy.bridge.v1.Control/QueryOperation"
-	Control_ReleaseRollbackPoint_FullMethodName = "/pcryoxy.bridge.v1.Control/ReleaseRollbackPoint"
+	Control_QueryState_FullMethodName                 = "/pcryoxy.bridge.v1.Control/QueryState"
+	Control_ReplaceRoutes_FullMethodName              = "/pcryoxy.bridge.v1.Control/ReplaceRoutes"
+	Control_ReplaceRoutingAndOutbounds_FullMethodName = "/pcryoxy.bridge.v1.Control/ReplaceRoutingAndOutbounds"
+	Control_ReloadGeo_FullMethodName                  = "/pcryoxy.bridge.v1.Control/ReloadGeo"
+	Control_Rollback_FullMethodName                   = "/pcryoxy.bridge.v1.Control/Rollback"
+	Control_QueryOperation_FullMethodName             = "/pcryoxy.bridge.v1.Control/QueryOperation"
+	Control_ReleaseRollbackPoint_FullMethodName       = "/pcryoxy.bridge.v1.Control/ReleaseRollbackPoint"
 )
 
 // ControlClient is the client API for Control service.
@@ -33,6 +34,7 @@ const (
 type ControlClient interface {
 	QueryState(ctx context.Context, in *QueryStateRequest, opts ...grpc.CallOption) (*QueryStateResponse, error)
 	ReplaceRoutes(ctx context.Context, in *ReplaceRoutesRequest, opts ...grpc.CallOption) (*CommitReceipt, error)
+	ReplaceRoutingAndOutbounds(ctx context.Context, in *ReplaceRoutingAndOutboundsRequest, opts ...grpc.CallOption) (*CommitReceipt, error)
 	ReloadGeo(ctx context.Context, in *ReloadGeoRequest, opts ...grpc.CallOption) (*CommitReceipt, error)
 	Rollback(ctx context.Context, in *RollbackRequest, opts ...grpc.CallOption) (*CommitReceipt, error)
 	QueryOperation(ctx context.Context, in *QueryOperationRequest, opts ...grpc.CallOption) (*QueryOperationResponse, error)
@@ -61,6 +63,16 @@ func (c *controlClient) ReplaceRoutes(ctx context.Context, in *ReplaceRoutesRequ
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CommitReceipt)
 	err := c.cc.Invoke(ctx, Control_ReplaceRoutes_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlClient) ReplaceRoutingAndOutbounds(ctx context.Context, in *ReplaceRoutingAndOutboundsRequest, opts ...grpc.CallOption) (*CommitReceipt, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CommitReceipt)
+	err := c.cc.Invoke(ctx, Control_ReplaceRoutingAndOutbounds_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +125,7 @@ func (c *controlClient) ReleaseRollbackPoint(ctx context.Context, in *ReleaseRol
 type ControlServer interface {
 	QueryState(context.Context, *QueryStateRequest) (*QueryStateResponse, error)
 	ReplaceRoutes(context.Context, *ReplaceRoutesRequest) (*CommitReceipt, error)
+	ReplaceRoutingAndOutbounds(context.Context, *ReplaceRoutingAndOutboundsRequest) (*CommitReceipt, error)
 	ReloadGeo(context.Context, *ReloadGeoRequest) (*CommitReceipt, error)
 	Rollback(context.Context, *RollbackRequest) (*CommitReceipt, error)
 	QueryOperation(context.Context, *QueryOperationRequest) (*QueryOperationResponse, error)
@@ -132,6 +145,9 @@ func (UnimplementedControlServer) QueryState(context.Context, *QueryStateRequest
 }
 func (UnimplementedControlServer) ReplaceRoutes(context.Context, *ReplaceRoutesRequest) (*CommitReceipt, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReplaceRoutes not implemented")
+}
+func (UnimplementedControlServer) ReplaceRoutingAndOutbounds(context.Context, *ReplaceRoutingAndOutboundsRequest) (*CommitReceipt, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReplaceRoutingAndOutbounds not implemented")
 }
 func (UnimplementedControlServer) ReloadGeo(context.Context, *ReloadGeoRequest) (*CommitReceipt, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReloadGeo not implemented")
@@ -198,6 +214,24 @@ func _Control_ReplaceRoutes_Handler(srv interface{}, ctx context.Context, dec fu
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ControlServer).ReplaceRoutes(ctx, req.(*ReplaceRoutesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Control_ReplaceRoutingAndOutbounds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplaceRoutingAndOutboundsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).ReplaceRoutingAndOutbounds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_ReplaceRoutingAndOutbounds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).ReplaceRoutingAndOutbounds(ctx, req.(*ReplaceRoutingAndOutboundsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -288,6 +322,10 @@ var Control_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReplaceRoutes",
 			Handler:    _Control_ReplaceRoutes_Handler,
+		},
+		{
+			MethodName: "ReplaceRoutingAndOutbounds",
+			Handler:    _Control_ReplaceRoutingAndOutbounds_Handler,
 		},
 		{
 			MethodName: "ReloadGeo",

@@ -31,6 +31,7 @@ func TestValidateRestrictedProfileAllowsWhitelistedInboundsAndRouteOutbounds(t *
 		{Tag: "tun", ReceiverSettings: receiver(nil), ProxySettings: serial.ToTypedMessage(&tun.Config{})},
 	}
 	config.Outbound = []*core.OutboundHandlerConfig{
+		profileTestReject(),
 		{Tag: "direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
 		{
 			Tag: "dns",
@@ -86,10 +87,10 @@ func TestValidateRestrictedProfileSniffingRequirements(t *testing.T) {
 				ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{Listen: listen, SniffingSettings: test.sniffing}),
 				ProxySettings:    proxySettings,
 			}}
-			config.Outbound = []*core.OutboundHandlerConfig{{
+			config.Outbound = append([]*core.OutboundHandlerConfig{profileTestReject()}, &core.OutboundHandlerConfig{
 				Tag:           "direct",
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
-			}}
+			})
 
 			err := ValidateRestrictedProfile(config, testGeoRoot(t))
 			if test.wantFailure {
