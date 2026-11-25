@@ -1,9 +1,11 @@
-# PC-07 支持矩阵（预验，未结卡）
+# PC-07 支持矩阵（桥出站范围待人类裁决）
 
 固定核心：Xray 26.11.9，`676eaf66f8f05d4d558ee7a74b4736623d3feeb9`，
 二进制 SHA-256 `5517dabd65eb2ef3ae829584813b0bad26c88b3ec31a15efc12896d69b455e7d`。
 所有核心实跑证据仅来自 Linux WSL；Windows、Android 的核心连接均未取证。
-经桥 prepare 和经桥连接均为**待 PC-04c**，不可从核心直跑推断。
+经桥 prepare 对节点协议一律拒绝（桥只接受 freedom/DNS/blackhole，见
+`native/xray-bridge/restricted_profile.go:358-362`）；经桥连接无取证路径。
+桥对系统出站及其 FinalMask 的验证与节点出站准入分别取证，不能推断节点可连接。
 
 ## 三维组合
 
@@ -83,14 +85,14 @@ Hysteria2 与 MASQUE 强制传输为 `Native`（含 transport options），依�
 
 | 格 | 解析 | 生成 | 核心 run -test | 桥 prepare | 实际连接 / 平台 |
 |---|---|---|---|---|---|
-| V-R / V-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 待 PC-04c | 核心直跑预验：`vless_raw` / `vless_websocket`；Linux |
-| M-R / M-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 待 PC-04c | 核心直跑预验：`vmess_raw` / `vmess_websocket`；Linux |
-| T-R / T-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 待 PC-04c | 核心直跑预验：`trojan_raw` / `trojan_websocket`；Linux |
-| S-R / S-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 待 PC-04c | 核心直跑预验：`shadowsocks_raw` / `shadowsocks_websocket`，chacha20-poly1305；Linux |
-| H | `hy2://` 有解析测试；该组合未逐项取证 | `hysteria2_tls_security_is_preserved` | 核心直跑预验（当前完整启动配置） | 待 PC-04c | 未通过／缺夹具：原始生成配置使用内建 CA，不能信任临时证书；Linux |
-| U | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；Linux、Windows、Android |
-| R | 未通过／缺夹具（该组合未逐项取证） | 通过（拒绝，见上列测试） | 不适用：生成拒绝 | 待 PC-04c | 未通过／缺夹具（生成拒绝）；所有平台 |
-| D | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（核心明确拒绝） | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| V-R / V-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 拒绝：unsupported outbound proxy type | 核心直跑预验：`vless_raw` / `vless_websocket`；Linux |
+| M-R / M-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 拒绝：unsupported outbound proxy type | 核心直跑预验：`vmess_raw` / `vmess_websocket`；Linux |
+| T-R / T-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 拒绝：unsupported outbound proxy type | 核心直跑预验：`trojan_raw` / `trojan_websocket`；Linux |
+| S-R / S-W | 未通过／缺夹具（本夹具手工 IR；未测对应链接） | 核心直跑预验 | 核心直跑预验 | 拒绝：unsupported outbound proxy type | 核心直跑预验：`shadowsocks_raw` / `shadowsocks_websocket`，chacha20-poly1305；Linux |
+| H | `hy2://` 有解析测试；该组合未逐项取证 | `hysteria2_tls_security_is_preserved` | 核心直跑预验（当前完整启动配置） | 拒绝：unsupported outbound proxy type | 未通过／缺夹具：原始生成配置使用内建 CA，不能信任临时证书；Linux |
+| U | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具 | 节点出站：拒绝，unsupported outbound proxy type；其他组合：缺逐项 prepare 夹具 | 未通过／缺夹具；Linux、Windows、Android |
+| R | 未通过／缺夹具（该组合未逐项取证） | 通过（拒绝，见上列测试） | 不适用：生成拒绝 | 不适用：生成阶段已拒绝，未到达桥 | 未通过／缺夹具（生成拒绝）；所有平台 |
+| D | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（该组合未逐项取证） | 未通过／缺夹具（核心明确拒绝） | 不适用：核心配置阶段拒绝 | 未通过／缺夹具；所有平台 |
 
 `hysteria2_tls_with_fixture_trust_override` 是另行诊断：夹具在客户端生成配置
 的 TLS 设置中加入 `useSystemCA=true` 并用临时公有证书配置该进程的
@@ -137,27 +139,27 @@ SHA-256 为 `bbf6f768f4cd15e1888d239837fac88e992bacc35cdf73433b8908f375a25db5`�
   `proxy/masque/client.go:66-68` 明确拒绝；Reality 则先由
   `infra/conf/transport_internet.go:117-120` 限制传输而拒绝。
 - WireGuard 尚未实现受控服务端密钥、地址和路由夹具；MASQUE 尚未实现受控
-  CONNECT-IP 服务端和地址路由夹具。两者不以「待 PC-04c」代替缺夹具。
+  CONNECT-IP 服务端和地址路由夹具。
 
 ## 其他能力
 
 | 能力 | 解析 / 输入 | 生成 | 核心 run -test | 桥 prepare | 实际连接 / 平台 |
 |---|---|---|---|---|---|
-| sniffing route-only | 无输入入口（构建上下文） | 通过：`tun_inbound_is_platform_gated_and_requires_route_only_sniffing` | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| freedom 显式直连 | 无输入入口（路由 IR） | 通过：`system_outbounds_place_blackhole_before_freedom` | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| 本地 DNS / DNS 出站 | 无输入入口（构建上下文） | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
+| sniffing route-only | 无输入入口（构建上下文） | 通过：`tun_inbound_is_platform_gated_and_requires_route_only_sniffing` | 未通过／缺夹具 | 通过：`TestValidateRestrictedProfileLoopbackSniffingRequirements` | 未通过／缺夹具；所有平台 |
+| freedom 显式直连 | 无输入入口（路由 IR） | 通过：`system_outbounds_place_blackhole_before_freedom` | 未通过／缺夹具 | 通过：`TestValidateRestrictedProfileDefaultReject`、`TestDefaultRejectDoesNotDialUnmatchedDestination` | 未通过／缺夹具；所有平台 |
+| 本地 DNS / DNS 出站 | 无输入入口（构建上下文） | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | DNS 出站通过：`TestValidateRestrictedProfileAllowsLoopbackInboundsAndRouteOutbounds`；localhost DNS 未逐项取证 | 未通过／缺夹具；所有平台 |
 | MASQUE FinalMask（含 quicParams） | P0 裁剪 | P0 裁剪 | P0 裁剪 | P0 裁剪 | P0 裁剪 |
-| TCP fragment | 无输入入口 | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| TCP sudoku | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| TCP xmc | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| UDP mkcp aes128gcm | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| UDP mkcp header | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| UDP mkcp original | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| UDP noise | 无输入入口 | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| UDP salamander | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| UDP salamander Gecko | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| UDP sudoku | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 待 PC-04c | 未通过／缺夹具；所有平台 |
-| Windows TUN | 无输入入口 | 通过（拒绝）：`tun_inbound_is_platform_gated_and_requires_route_only_sniffing` | 不适用 | 待 PC-04c | 未通过／缺夹具；P0 Windows 使用系统代理 |
+| TCP fragment | 无输入入口 | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileFragmentRanges` | 未通过／缺夹具；所有平台 |
+| TCP sudoku | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes` | 未通过／缺夹具；所有平台 |
+| TCP xmc | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 通过（freedom 出站）：`TestPrepareProfileOutboundsDerivesXMCKeysWithoutMutatingInput`、`TestStartupAndTransactionOutboundPreparationAreEquivalent` | 未通过／缺夹具；所有平台 |
+| UDP mkcp aes128gcm | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes` | 未通过／缺夹具；所有平台 |
+| UDP mkcp header | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes` | 未通过／缺夹具；所有平台 |
+| UDP mkcp original | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes` | 未通过／缺夹具；所有平台 |
+| UDP noise | 无输入入口 | 未通过／缺夹具（未逐项取证） | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes` | 未通过／缺夹具；所有平台 |
+| UDP salamander | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes` | 未通过／缺夹具；所有平台 |
+| UDP salamander Gecko | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes` | 未通过／缺夹具；所有平台 |
+| UDP sudoku | 无输入入口 | 未通过／缺夹具 | 未通过／缺夹具 | 通过（freedom 出站）：`TestValidateRestrictedProfileAllowsExplicitFinalMaskTypes` | 未通过／缺夹具；所有平台 |
+| Windows TUN | 无输入入口 | 通过（拒绝）：`tun_inbound_is_platform_gated_and_requires_route_only_sniffing` | 不适用 | 拒绝：`TestRegisterRuntimeRejectsTUNInboundWithoutMutation` | 未通过／缺夹具；P0 Windows 使用系统代理 |
 
 `待接口` 指未批准或未实施的 IR 契约；此版本相关 IR 已批准且已实施，不能将缺夹具写成待接口。
 
@@ -183,3 +185,14 @@ SHA-256 为 `bbf6f768f4cd15e1888d239837fac88e992bacc35cdf73433b8908f375a25db5`�
   不安装系统包。Windows 修正验证日志位于
   `~/.agent-tools/run/pc07/logs/correction-win-{fmt,clippy-verified,test}.log`；
   先前验证日志位于 `~/.agent-tools/run/pc07/logs/native-*`。
+- 合并 PC-04c 后，Windows 原生全工作区 `cargo fmt --all --check`、
+  `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`
+  均退出 0；测试 107 passed、0 failed、13 ignored，范围与忽略原因同上。
+  日志为 `~/.agent-tools/run/pc07/logs/closeout-merged-win-{fmt,clippy,test}.log`。
+- 桥侧使用固定核心重放 0001–0014（0011 用 `--unidiff-zero`），
+  对隔离副本运行 Linux Go 受限 profile、出站、默认拒绝和未纳管 mask
+  专项测试，均退出 0；Windows 原生 Go 的 TUN 拒绝测试退出 0。
+  VLESS 拒绝另由隔离副本中的临时探针在 Linux 和 Windows 验证；其余节点
+  协议的拒绝依据同一桥白名单源码，不代表逐协议运行过探针。
+  日志为 `~/.agent-tools/run/pc07/logs/closeout-pc04c-linux-{profile,outbounds,default-reject,mask-reject}.log`
+  与 `closeout-pc04c-windows-{tun,vless}.log`。这些验证不等于节点互通。
