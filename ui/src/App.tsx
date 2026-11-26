@@ -41,9 +41,11 @@ export function App() {
       </div>
 
       <OperationBar />
-      <ConfirmModal />
       <ConflictModal />
       <DemoSwitcher />
+      {/* ConfirmModal must render last: it can be opened from inside other overlays
+          (e.g. ConflictModal "replace_confirmed") and shares their z-index. */}
+      <ConfirmModal />
     </div>
   );
 }
