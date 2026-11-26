@@ -21,12 +21,14 @@
       "--descriptor_set_out=crates/plugin-xray/proto/descriptor.pb",
       "crates/plugin-xray/proto/app/proxyman/command/command.proto",
       "crates/plugin-xray/proto/app/router/command/command.proto",
+      "crates/plugin-xray/proto/app/stats/command/command.proto",
       "native/xray-bridge/core_control.proto"
     ]
   },
   "files": [
     { "path": "crates/plugin-xray/proto/app/proxyman/command/command.proto", "sha256": "4b3e4e9ad1488af54429ef6a3948fc4d527033a526280d708e389883e264e7b0" },
     { "path": "crates/plugin-xray/proto/app/router/command/command.proto", "sha256": "5fc67f46a676e0c3cbfe451fdcf73b8ecf3181aab435bd5f2c6914402a4684ae" },
+    { "path": "crates/plugin-xray/proto/app/stats/command/command.proto", "sha256": "aadeb6b30e2bd13782896fa7addba101f522ea99438f9511aa4d8f1d62dcf58a" },
     { "path": "crates/plugin-xray/proto/common/serial/typed_message.proto", "sha256": "e0d8b7fdc4557eae7c628130d909ad648e89f2f7bab68f44bdf8ddae08e1c711" },
     { "path": "crates/plugin-xray/proto/common/protocol/user.proto", "sha256": "33e5c5ea3cbf330e7c526c6b0c93bc8f07a3f8b4cad579bf50698e3c544270e5" },
     { "path": "crates/plugin-xray/proto/core/config.proto", "sha256": "312ef0a4a9add73bbc044eab8864025fd8452ede49e7687fe75cccb17a749394" },
@@ -36,7 +38,7 @@
   ],
   "descriptor": {
     "path": "crates/plugin-xray/proto/descriptor.pb",
-    "sha256": "ab75bace425517b416b98c1af6bcaa546a7beed28da9fec008130164f58b02d0"
+    "sha256": "a02a7df6f04d35aa8a35ff401e4b7e44765b5262692f07ac05116fbb9f9c4767"
   },
   "goBindings": {
     "service": "pcryoxy.bridge.v1.Control",
@@ -45,7 +47,7 @@
     "inputSizes": {
       "native/xray-bridge/core_control.proto": 2470,
       "crates/plugin-xray/proto/common/serial/typed_message.proto": 473,
-      "crates/plugin-xray/proto/descriptor.pb": 10044
+      "crates/plugin-xray/proto/descriptor.pb": 12364
     },
     "protocVersionOutput": "libprotoc 29.5",
     "plugins": [
@@ -113,6 +115,13 @@
     "/xray.app.router.command.RoutingService/AddRule",
     "/xray.app.router.command.RoutingService/RemoveRule",
     "/xray.app.router.command.RoutingService/ListRule",
+    "/xray.app.stats.command.StatsService/GetStats",
+    "/xray.app.stats.command.StatsService/GetStatsOnline",
+    "/xray.app.stats.command.StatsService/QueryStats",
+    "/xray.app.stats.command.StatsService/GetSysStats",
+    "/xray.app.stats.command.StatsService/GetStatsOnlineIpList",
+    "/xray.app.stats.command.StatsService/GetAllOnlineUsers",
+    "/xray.app.stats.command.StatsService/GetUsersStats",
     "/pcryoxy.bridge.v1.Control/QueryState",
     "/pcryoxy.bridge.v1.Control/ReplaceRoutes",
     "/pcryoxy.bridge.v1.Control/ReplaceRoutingAndOutbounds",

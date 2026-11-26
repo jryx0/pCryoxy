@@ -31,7 +31,12 @@
       "abi": "none",
       "filename": "Xray-windows-64.zip",
       "size": 16697596,
-      "sha256": "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d"
+      "sha256": "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d",
+      "executable": {
+        "path": "xray.exe",
+        "size": 34864640,
+        "sha256": "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185"
+      }
     },
     {
       "platform": "android",
