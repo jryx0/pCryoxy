@@ -1,3 +1,860 @@
+//! Xray core adapter: supervises one pinned core process and drives it
+//! through the official loopback gRPC control services.
+
 pub mod capabilities;
 pub mod config;
 pub mod protocols;
+pub mod replay;
+pub mod rpc;
+pub mod supervisor;
+
+use std::collections::BTreeSet;
+use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use core_ir::{GroupId, NodeId, Snapshot, ValidatedSnapshot, validate_snapshot};
+use plugin_sdk::error::CoreError;
+use plugin_sdk::plan::{
+    ApplyEffect, ApplyReceipt, OutboundDelta, ReloadMode, RoutePlan, VersionStamp,
+};
+use plugin_sdk::{ProxyCorePlugin, SecretStore, Target, Traffic};
+use serde_json::{Value, json};
+use tokio::task::spawn_blocking;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::config::{BuildContext, InboundSpec, ProbeSpec, SchedulingInput, build_startup_config};
+use crate::replay::{Desired, GroupTarget, InstanceStamp, Ledger, RoutingStep, View, plan, shape};
+use crate::rpc::{
+    BalancerInfo, ControlClient, ConvertedConfig, EncodedOutbound, RpcError, is_managed_tag,
+};
+use crate::supervisor::{
+    Supervised, VerifiedCore, check_config, convert_to_protobuf, free_loopback_port, random_id,
+    spawn_core,
+};
+
+const READY_POLL: Duration = Duration::from_millis(25);
+const READY_PROBE: Duration = Duration::from_millis(500);
+
+/// Growable byte buffer for plaintext secrets. Growth copies into a fresh
+/// allocation and erases the old one, so no stale copy outlives a reallocation.
+pub(crate) struct SecretBuf(Zeroizing<Vec<u8>>);
+
+impl SecretBuf {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Zeroizing::new(Vec::with_capacity(capacity)))
+    }
+
+    pub(crate) fn extend(&mut self, bytes: &[u8]) {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut grown = Vec::with_capacity(needed.max(self.0.capacity() * 2));
+            grown.extend_from_slice(&self.0);
+            self.0.zeroize();
+            *self.0 = grown;
+        }
+        self.0.extend_from_slice(bytes);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub(crate) fn into_inner(self) -> Zeroizing<Vec<u8>> {
+        self.0
+    }
+}
+
+impl std::io::Write for SecretBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Generated configuration holding plaintext credentials; every string in
+/// it is erased when the value is dropped.
+struct SecretJson(Value);
+
+fn erase(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(erase),
+        Value::Object(fields) => fields.values_mut().for_each(erase),
+        _ => {}
+    }
+}
+
+impl Drop for SecretJson {
+    fn drop(&mut self) {
+        erase(&mut self.0);
+    }
+}
+
+impl Deref for SecretJson {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl DerefMut for SecretJson {
+    fn deref_mut(&mut self) -> &mut Value {
+        &mut self.0
+    }
+}
+
+impl SecretJson {
+    fn serialize(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let mut document = SecretBuf::with_capacity(4096);
+        serde_json::to_writer(&mut document, &self.0).map_err(|_| CoreError::InvalidConfig)?;
+        Ok(document.into_inner())
+    }
+}
+
+pub struct AdapterOptions {
+    /// Core executable; it must match the pin in `contracts/core-lock.json`.
+    pub core_path: PathBuf,
+    /// Directory holding the Geo data files, when not next to the executable.
+    pub asset_dir: Option<PathBuf>,
+    /// Loopback port for the private API listener; `None` picks a free one per start.
+    pub api_port: Option<u16>,
+    pub rpc_deadline: Duration,
+    pub startup_deadline: Duration,
+}
+
+impl AdapterOptions {
+    pub fn new(core_path: impl Into<PathBuf>) -> Self {
+        Self {
+            core_path: core_path.into(),
+            asset_dir: None,
+            api_port: None,
+            rpc_deadline: Duration::from_secs(5),
+            startup_deadline: Duration::from_secs(20),
+        }
+    }
+}
+
+enum Routing {
+    Keep,
+    Replace,
+    Append,
+}
+
+struct Built {
+    config: SecretJson,
+    view: View,
+}
+
+// Fields drop in order: the control connection closes before the process is
+// killed and reaped, and the executable stays locked until both are gone.
+struct Instance {
+    client: ControlClient,
+    process: Supervised,
+    core: Arc<VerifiedCore>,
+    api_port: u16,
+    ledger: Ledger,
+    view: View,
+}
+
+impl Instance {
+    fn version(&self) -> VersionStamp {
+        let stamp = self.ledger.stamp();
+        VersionStamp {
+            instance_id: stamp.instance_id.clone(),
+            epoch: stamp.epoch,
+            config_revision: self.ledger.revision,
+        }
+    }
+
+    /// Settles a write that did not return a clean success by reading the
+    /// core's state back. Nothing is ever re-sent on an unknown outcome.
+    fn settle(
+        &mut self,
+        error: RpcError,
+        applied: Result<bool, RpcError>,
+    ) -> Result<(), CoreError> {
+        match (error, applied) {
+            (_, Ok(true)) => Ok(()),
+            (RpcError::Rejected(_) | RpcError::Forbidden, Ok(false)) => Err(CoreError::Rejected),
+            _ => {
+                self.ledger.uncertain = true;
+                Err(CoreError::DeadlineUnknown)
+            }
+        }
+    }
+
+    async fn add(&mut self, outbound: &EncodedOutbound) -> Result<(), CoreError> {
+        match self.client.add_outbound(outbound).await {
+            Ok(()) => {}
+            Err(RpcError::Unavailable) => return Err(CoreError::Unavailable),
+            Err(error) => {
+                let present = self
+                    .client
+                    .list_outbound_tags()
+                    .await
+                    .map(|tags| tags.contains(outbound.tag()));
+                self.settle(error, present)?;
+            }
+        }
+        self.ledger.tags.insert(outbound.tag().to_owned());
+        Ok(())
+    }
+
+    async fn remove(&mut self, tag: &str) -> Result<(), CoreError> {
+        match self.client.remove_outbound(tag).await {
+            Ok(()) => {}
+            Err(RpcError::Unavailable) => return Err(CoreError::Unavailable),
+            Err(error) => {
+                let absent = self
+                    .client
+                    .list_outbound_tags()
+                    .await
+                    .map(|tags| !tags.contains(tag));
+                self.settle(error, absent)?;
+            }
+        }
+        self.ledger.tags.remove(tag);
+        Ok(())
+    }
+
+    /// Moves an override and confirms it with `GetBalancerInfo`.
+    async fn set_override(&mut self, balancer: &str, target: &str) -> Result<(), CoreError> {
+        match self.client.override_balancer_target(balancer, target).await {
+            Ok(()) | Err(RpcError::Unknown) => {}
+            Err(RpcError::Unavailable) => return Err(CoreError::Unavailable),
+            Err(error) => return Err(error.into()),
+        }
+        match self.client.get_balancer_info(balancer).await {
+            Ok(info) if info.override_target == target => {
+                self.ledger
+                    .overrides
+                    .insert(balancer.to_owned(), target.to_owned());
+                Ok(())
+            }
+            _ => {
+                self.ledger.uncertain = true;
+                Err(CoreError::DeadlineUnknown)
+            }
+        }
+    }
+
+    /// Submits a router configuration and confirms the resulting rule tags.
+    async fn route(
+        &mut self,
+        router: &crate::protocols::TypedMessage,
+        append: bool,
+        expected: &[String],
+    ) -> Result<(), CoreError> {
+        match self.client.add_rule(router, append).await {
+            Ok(()) | Err(RpcError::Unknown) => {}
+            Err(RpcError::Unavailable) => return Err(CoreError::Unavailable),
+            Err(error) => return Err(error.into()),
+        }
+        match self.rule_tags().await {
+            Ok(tags) if tags == expected => Ok(()),
+            _ => {
+                self.ledger.uncertain = true;
+                self.ledger.routing_unknown = true;
+                Err(CoreError::DeadlineUnknown)
+            }
+        }
+    }
+
+    async fn rule_tags(&mut self) -> Result<Vec<String>, RpcError> {
+        let rules = self.client.list_rule().await?;
+        Ok(rules.into_iter().map(|rule| rule.rule_tag).collect())
+    }
+
+    /// Rebuilds the ledger from what the core reports after an unknown outcome.
+    async fn resync(&mut self, deadline: Duration) -> Result<(), CoreError> {
+        self.client = ControlClient::connect(self.api_port, deadline).await?;
+        let tags = self.client.list_outbound_tags().await?;
+        self.ledger.tags = tags.into_iter().filter(|tag| is_managed_tag(tag)).collect();
+        let balancers: Vec<String> = self.ledger.balancer_tags().map(str::to_owned).collect();
+        for balancer in balancers {
+            let info = self.client.get_balancer_info(&balancer).await?;
+            self.ledger.overrides.insert(balancer, info.override_target);
+        }
+        if self.rule_tags().await? != self.ledger.rule_tags {
+            self.ledger.routing_unknown = true;
+        }
+        self.ledger.uncertain = false;
+        Ok(())
+    }
+}
+
+/// `ProxyCorePlugin` for a fixed-version Xray core run as a private child process.
+///
+/// Every method must be awaited inside a Tokio runtime with the I/O and time
+/// drivers enabled. Operations are serialized by `&mut self`.
+pub struct XrayCoreAdapter<S> {
+    options: AdapterOptions,
+    context: BuildContext,
+    secrets: S,
+    desired: Option<Desired>,
+    instance: Option<Instance>,
+    /// The core exited on its own and the desired state has not been replayed yet.
+    replay_due: bool,
+    epoch: u64,
+}
+
+fn probe_outbound<S: SecretStore>(
+    context: &BuildContext,
+    secrets: &S,
+    snapshot: &Snapshot,
+    node: NodeId,
+) -> Result<SecretJson, CoreError> {
+    let inbound = context
+        .inbounds
+        .iter()
+        .find(|inbound| inbound.probe_only)
+        .ok_or(CoreError::UnsupportedCapability)?;
+    let node = snapshot
+        .nodes
+        .iter()
+        .find(|entry| entry.id == node)
+        .ok_or(CoreError::InvalidConfig)?;
+    let single = validate_snapshot(Snapshot {
+        revision: snapshot.revision,
+        nodes: vec![node.clone()],
+        groups: Vec::new(),
+        rules: Vec::new(),
+    })
+    .map_err(|_| CoreError::InvalidConfig)?;
+    let probe = BuildContext {
+        platform: context.platform,
+        inbounds: vec![InboundSpec {
+            tag: inbound.tag.clone(),
+            listen: inbound.listen,
+            port: inbound.port,
+            protocol: inbound.protocol,
+            sniffing: inbound.sniffing,
+            probe_only: true,
+            probe_credentials: inbound.probe_credentials,
+        }],
+        probe: Some(ProbeSpec {
+            inbound_tag: inbound.tag.clone(),
+            node_id: node.id,
+        }),
+        geo_labels: BTreeSet::new(),
+        scheduling: SchedulingInput::default(),
+    };
+    let mut config = SecretJson(
+        build_startup_config(&single, &probe, secrets).map_err(|_| CoreError::InvalidConfig)?,
+    );
+    let outbound = config["outbounds"]
+        .as_array_mut()
+        .and_then(|outbounds| {
+            let index = outbounds.iter().position(|outbound| {
+                outbound["tag"]
+                    .as_str()
+                    .is_some_and(|tag| tag.starts_with("probe/"))
+            })?;
+            Some(outbounds.swap_remove(index))
+        })
+        .ok_or(CoreError::InvalidConfig)?;
+    Ok(SecretJson(outbound))
+}
+
+impl<S: SecretStore> XrayCoreAdapter<S> {
+    /// `context.scheduling` is ignored: targets are set through `set_target`
+    /// and `set_round_robin_members`, and every group rejects until then.
+    pub fn new(options: AdapterOptions, context: BuildContext, secrets: S) -> Self {
+        Self {
+            options,
+            context,
+            secrets,
+            desired: None,
+            instance: None,
+            replay_due: false,
+            epoch: 0,
+        }
+    }
+
+    /// Stamp of the running instance, if any.
+    pub fn stamp(&self) -> Option<VersionStamp> {
+        self.instance.as_ref().map(Instance::version)
+    }
+
+    /// Whether `stamp` was issued by the instance that is running now. A
+    /// receipt from an earlier instance must be discarded by its holder.
+    pub fn is_current(&self, stamp: &VersionStamp) -> bool {
+        self.instance.as_ref().is_some_and(|instance| {
+            let current = instance.ledger.stamp();
+            current.instance_id == stamp.instance_id && current.epoch == stamp.epoch
+        })
+    }
+
+    /// Operating-system identifier of the core process. It is not the
+    /// instance identity and is only meant for diagnostics.
+    pub fn core_process_id(&self) -> Option<u32> {
+        self.instance.as_ref().map(|instance| instance.process.id())
+    }
+
+    pub fn set_rpc_deadline(&mut self, deadline: Duration) {
+        self.options.rpc_deadline = deadline;
+        if let Some(instance) = &mut self.instance {
+            instance.client.set_deadline(deadline);
+        }
+    }
+
+    fn running(&mut self) -> Result<&mut Instance, CoreError> {
+        self.instance.as_mut().ok_or(CoreError::Unavailable)
+    }
+
+    /// Destroys the instance of a core that exited on its own, so its
+    /// identity is never reported again. Returns whether a replay is due.
+    fn reap_exited(&mut self) -> bool {
+        let exited = self
+            .instance
+            .as_mut()
+            .is_some_and(|instance| instance.process.has_exited());
+        if exited {
+            self.instance = None;
+            self.replay_due = true;
+        }
+        self.replay_due
+    }
+
+    /// Managed and system outbound tags the core reports.
+    pub async fn outbound_tags(&mut self) -> Result<BTreeSet<String>, CoreError> {
+        Ok(self.running()?.client.list_outbound_tags().await?)
+    }
+
+    /// Override and candidates the core reports for a group's balancer.
+    pub async fn balancer_info(&mut self, group: GroupId) -> Result<BalancerInfo, CoreError> {
+        let instance = self.running()?;
+        let balancer = instance
+            .view
+            .group_balancers
+            .get(&group)
+            .ok_or(CoreError::InvalidConfig)?
+            .clone();
+        Ok(instance.client.get_balancer_info(&balancer).await?)
+    }
+
+    /// Rule tags the core reports, in evaluation order.
+    pub async fn rule_tags(&mut self) -> Result<Vec<String>, CoreError> {
+        Ok(self.running()?.rule_tags().await?)
+    }
+
+    fn build(&mut self) -> Result<Built, CoreError> {
+        let desired = self.desired.as_ref().ok_or(CoreError::Unavailable)?;
+        let (scheduling, rejecting) = desired.scheduling();
+        self.context.scheduling = scheduling;
+        let mut config = SecretJson(
+            build_startup_config(&desired.snapshot, &self.context, &self.secrets)
+                .map_err(|_| CoreError::InvalidConfig)?,
+        );
+        for node in &desired.probes {
+            let mut probe = probe_outbound(
+                &self.context,
+                &self.secrets,
+                desired.snapshot.as_snapshot(),
+                *node,
+            )?;
+            let outbounds = config["outbounds"]
+                .as_array_mut()
+                .ok_or(CoreError::InvalidConfig)?;
+            if !outbounds
+                .iter()
+                .any(|outbound| outbound["tag"] == probe["tag"])
+            {
+                outbounds.push(probe.take());
+            }
+        }
+        let view = shape(&mut config, desired, &rejecting)?;
+        Ok(Built { config, view })
+    }
+
+    /// Changes the desired state and proves it can still be generated. A
+    /// change that cannot be generated is rolled back, so the adapter never
+    /// keeps a goal it cannot reach.
+    fn desire(
+        &mut self,
+        change: impl FnOnce(&mut Desired) -> Result<(), CoreError>,
+    ) -> Result<Built, CoreError> {
+        let previous = self.desired.clone();
+        let changed = match &mut self.desired {
+            Some(desired) => change(desired),
+            None => Err(CoreError::Unavailable),
+        };
+        let built = changed.and_then(|()| self.build());
+        if built.is_err() {
+            self.desired = previous;
+        }
+        built
+    }
+
+    /// Starts a new core instance from the desired state: a safe base whose
+    /// first outbound rejects, then the desired outbounds, rules and overrides.
+    async fn launch(&mut self, built: Built) -> Result<VersionStamp, CoreError> {
+        self.instance = None;
+        let Built { mut config, view } = built;
+        let api_port = match self.options.api_port {
+            Some(port) => port,
+            None => free_loopback_port()?,
+        };
+        config["api"] = json!({
+            "tag": "sys/api",
+            "listen": format!("127.0.0.1:{api_port}"),
+            "services": capabilities::CONTROL_SERVICES
+        });
+        config["stats"] = json!({});
+        config["policy"] = json!({
+            "system": { "statsInboundUplink": true, "statsInboundDownlink": true }
+        });
+        config["log"] = json!({ "access": "none", "loglevel": "none" });
+        let document = config.serialize()?;
+        drop(config);
+
+        let path = self.options.core_path.clone();
+        let assets = self.options.asset_dir.clone();
+        let deadline = self.options.startup_deadline;
+        let (core, mut process) = spawn_blocking(move || {
+            let core = VerifiedCore::verify(&path, assets.as_deref())?;
+            check_config(&core, &document, deadline)?;
+            let process = spawn_core(&core, &document)?;
+            Ok::<_, CoreError>((Arc::new(core), process))
+        })
+        .await
+        .map_err(|_| CoreError::Unavailable)??;
+
+        self.epoch += 1;
+        let stamp = InstanceStamp {
+            instance_id: random_id()?,
+            epoch: self.epoch,
+        };
+        // Ready means the core answered a control call. An open port alone
+        // proves nothing: another listener may hold it while the core exits.
+        let started = Instant::now();
+        let (client, tags) = loop {
+            if process.has_exited() {
+                return Err(CoreError::Unavailable);
+            }
+            if let Ok(mut client) = ControlClient::connect(api_port, READY_PROBE).await
+                && let Ok(tags) = client.list_outbound_tags().await
+            {
+                client.set_deadline(self.options.rpc_deadline);
+                break (client, tags);
+            }
+            if started.elapsed() >= deadline {
+                return Err(CoreError::Unavailable);
+            }
+            tokio::time::sleep(READY_POLL).await;
+        };
+        let mut instance = Instance {
+            client,
+            process,
+            core,
+            api_port,
+            ledger: Ledger::started(stamp, &view),
+            view,
+        };
+
+        let rules = instance.rule_tags().await?;
+        if !instance.view.tags.is_subset(&tags) || rules != instance.view.rule_tags {
+            return Err(CoreError::Unavailable);
+        }
+        let known = instance.ledger.balancer_tags().map(str::to_owned).collect();
+        for (balancer, target) in plan(&instance.ledger, &instance.view, &known, false).overrides {
+            instance.set_override(&balancer, &target).await?;
+        }
+        let version = instance.version();
+        self.instance = Some(instance);
+        self.replay_due = false;
+        Ok(version)
+    }
+
+    /// Moves the running instance to the desired state without restarting it.
+    async fn reconcile(
+        &mut self,
+        routing: Routing,
+        built: Built,
+    ) -> Result<ApplyEffect, CoreError> {
+        let Built { mut config, view } = built;
+        let deadline = self.options.rpc_deadline;
+        let convert_deadline = self.options.startup_deadline;
+        let instance = self.running()?;
+        let ticket = instance.ledger.ticket();
+        if instance.ledger.uncertain {
+            instance.resync(deadline).await?;
+        }
+        let step = match routing {
+            Routing::Keep if !instance.ledger.routing_unknown => RoutingStep::Keep,
+            Routing::Keep | Routing::Replace => instance.ledger.routing_step(&view, false)?,
+            Routing::Append => instance.ledger.routing_step(&view, true)?,
+        };
+        let known: BTreeSet<String> = match step {
+            RoutingStep::Keep => instance.ledger.balancer_tags().map(str::to_owned).collect(),
+            _ => view.overrides.keys().cloned().collect(),
+        };
+        let steps = plan(
+            &instance.ledger,
+            &view,
+            &known,
+            matches!(step, RoutingStep::Replace),
+        );
+        if steps.is_empty() && matches!(step, RoutingStep::Keep) {
+            instance.ledger.revision = view.revision;
+            instance.view = view;
+            return Ok(ApplyEffect::Unchanged);
+        }
+
+        let mut request = SecretJson(json!({}));
+        if !steps.add.is_empty() {
+            let outbounds = config["outbounds"]
+                .as_array_mut()
+                .ok_or(CoreError::InvalidConfig)?;
+            let wanted: Vec<Value> = outbounds
+                .iter_mut()
+                .filter(|outbound| {
+                    outbound["tag"]
+                        .as_str()
+                        .is_some_and(|tag| steps.add.iter().any(|add| add == tag))
+                })
+                .map(Value::take)
+                .collect();
+            request["outbounds"] = Value::Array(wanted);
+        }
+        match &step {
+            RoutingStep::Keep => {}
+            RoutingStep::Replace => request["routing"] = config["routing"].take(),
+            RoutingStep::Append {
+                first_rule,
+                balancers,
+            } => {
+                let rules = config["routing"]["rules"]
+                    .as_array_mut()
+                    .ok_or(CoreError::InvalidConfig)?
+                    .split_off(*first_rule);
+                request["routing"] = json!({ "rules": rules, "balancers": balancers });
+            }
+        }
+        drop(config);
+        // Moving overrides or removing outbounds needs nothing converted.
+        let converted = if steps.add.is_empty() && matches!(step, RoutingStep::Keep) {
+            ConvertedConfig {
+                outbounds: Vec::new(),
+                router: None,
+            }
+        } else {
+            let document = request.serialize()?;
+            let core = Arc::clone(&instance.core);
+            let protobuf =
+                spawn_blocking(move || convert_to_protobuf(&core, &document, convert_deadline))
+                    .await
+                    .map_err(|_| CoreError::Unavailable)??;
+            ConvertedConfig::parse(&protobuf)?
+        };
+        drop(request);
+
+        for tag in &steps.add {
+            let outbound = converted
+                .outbounds
+                .iter()
+                .find(|outbound| outbound.tag() == tag)
+                .ok_or(CoreError::InvalidConfig)?;
+            instance.add(outbound).await?;
+        }
+        if !matches!(step, RoutingStep::Keep) {
+            let router = converted.router.as_ref().ok_or(CoreError::InvalidConfig)?;
+            let expected = instance.ledger.expected_rule_tags(&view, &step);
+            let append = matches!(step, RoutingStep::Append { .. });
+            instance.route(router, append, &expected).await?;
+            if append {
+                instance.ledger.routing_appended(&view, expected);
+            } else {
+                instance.ledger.routing_replaced(&view);
+            }
+        }
+        for (balancer, target) in &steps.overrides {
+            instance.set_override(balancer, target).await?;
+        }
+        for tag in &steps.remove {
+            instance.remove(tag).await?;
+        }
+        instance.ledger.accept(&ticket)?;
+        instance.ledger.revision = view.revision;
+        instance.view = view;
+        Ok(ApplyEffect::Applied)
+    }
+
+    /// Applies the desired state. If the core is found dead, a new instance
+    /// is started and the whole desired state is replayed into it.
+    async fn apply(&mut self, routing: Routing, built: Built) -> Result<ApplyReceipt, CoreError> {
+        let effect = if self.reap_exited() {
+            self.launch(built).await?;
+            ApplyEffect::Applied
+        } else {
+            match self.reconcile(routing, built).await {
+                Err(_) if self.reap_exited() => {
+                    let built = self.build()?;
+                    self.launch(built).await?;
+                    ApplyEffect::Applied
+                }
+                other => other?,
+            }
+        };
+        Ok(ApplyReceipt {
+            stamp: self.running()?.version(),
+            effect,
+        })
+    }
+
+    /// Restarts and replays the desired state if the core exited on its own.
+    pub async fn recover(&mut self) -> Result<VersionStamp, CoreError> {
+        if self.reap_exited() {
+            let built = self.build()?;
+            return self.launch(built).await;
+        }
+        Ok(self.running()?.version())
+    }
+
+    /// Sets the healthy members of a round-robin group. The override stays
+    /// empty; an empty set leaves the pool empty, which the core rejects.
+    pub async fn set_round_robin_members(
+        &mut self,
+        group: GroupId,
+        members: impl IntoIterator<Item = NodeId>,
+    ) -> Result<(), CoreError> {
+        let target = GroupTarget::RoundRobin(members.into_iter().collect());
+        let built = self.desire(|desired| desired.set_target(group, target))?;
+        self.apply(Routing::Keep, built).await.map(|_| ())
+    }
+
+    /// Sets the nodes that keep a `probe/<node>/<revision>` outbound. The
+    /// build context must contain a probe-only inbound.
+    pub async fn set_probe_nodes(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+    ) -> Result<(), CoreError> {
+        let nodes = nodes.into_iter().collect();
+        let built = self.desire(|desired| {
+            desired.probes = nodes;
+            Ok(())
+        })?;
+        self.apply(Routing::Keep, built).await.map(|_| ())
+    }
+}
+
+impl<S: SecretStore + Send> ProxyCorePlugin for XrayCoreAdapter<S> {
+    async fn start(&mut self, snapshot: &ValidatedSnapshot) -> Result<VersionStamp, CoreError> {
+        if self.desired.is_none() {
+            self.desired = Some(Desired::new(snapshot.clone()));
+        }
+        let built = self.desire(|desired| {
+            desired.snapshot = snapshot.clone();
+            Ok(())
+        })?;
+        self.launch(built).await
+    }
+
+    async fn stop(&mut self) -> Result<(), CoreError> {
+        self.instance = None;
+        self.replay_due = false;
+        Ok(())
+    }
+
+    async fn hot_reload(&mut self, plan: RoutePlan) -> Result<ApplyReceipt, CoreError> {
+        let routing = match plan.mode() {
+            ReloadMode::Append => Routing::Append,
+            ReloadMode::Replace => Routing::Replace,
+        };
+        let built = self.desire(|desired| {
+            desired.snapshot = plan.snapshot().clone();
+            Ok(())
+        })?;
+        self.apply(routing, built).await
+    }
+
+    /// Reconciles outbounds to the delta's snapshot. Core tags are derived
+    /// from the generated configuration, not from the delta's tag strings.
+    async fn sync_outbounds(&mut self, delta: OutboundDelta) -> Result<ApplyReceipt, CoreError> {
+        let built = self.desire(|desired| {
+            desired.snapshot = delta.snapshot().clone();
+            Ok(())
+        })?;
+        self.apply(Routing::Keep, built).await
+    }
+
+    async fn set_target(&mut self, group: GroupId, target: Target) -> Result<(), CoreError> {
+        let built = self.desire(|desired| {
+            let target = match target {
+                Target::Node(node) => GroupTarget::Winner(node),
+                Target::Reject => GroupTarget::Reject,
+                Target::NativeRoundRobin => {
+                    GroupTarget::RoundRobin(desired.round_robin_members(group))
+                }
+            };
+            desired.set_target(group, target)
+        })?;
+        self.apply(Routing::Keep, built).await.map(|_| ())
+    }
+
+    /// Bytes counted by the running instance since it started. The counters
+    /// restart from zero with every new instance; compare `stamp()` to tell.
+    async fn get_traffic_stats(&mut self) -> Result<Traffic, CoreError> {
+        let user_inbounds: Vec<String> = self
+            .context
+            .inbounds
+            .iter()
+            .filter(|inbound| !inbound.probe_only)
+            .map(|inbound| inbound.tag.clone())
+            .collect();
+        let counters = self.running()?.client.query_stats("inbound>>>").await?;
+        let total = |direction: &str| {
+            user_inbounds
+                .iter()
+                .map(|tag| format!("inbound>>>{tag}>>>traffic>>>{direction}"))
+                .filter_map(|name| counters.iter().find(|counter| counter.name == name))
+                .map(|counter| u64::try_from(counter.value).unwrap_or(0))
+                .sum()
+        };
+        Ok(Traffic {
+            uplink_bytes: total("uplink"),
+            downlink_bytes: total("downlink"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn secret_buffer_keeps_its_content_across_growth() {
+        let mut buffer = SecretBuf::with_capacity(2);
+        buffer.extend(b"ab");
+        buffer.extend(b"cdef");
+        write!(buffer, "{}", 7).unwrap();
+        assert_eq!(buffer.len(), 7);
+        assert_eq!(buffer.as_slice(), b"abcdef7");
+        assert_eq!(*buffer.into_inner(), *b"abcdef7");
+    }
+
+    #[test]
+    fn erasing_a_configuration_clears_every_string_value() {
+        let mut config = json!({
+            "outbounds": [{ "tag": "pool/1/7/1", "settings": { "password": "fixture-password" } }],
+            "port": 443
+        });
+        erase(&mut config);
+        assert_eq!(config["outbounds"][0]["settings"]["password"], "");
+        assert_eq!(config["outbounds"][0]["tag"], "");
+        assert_eq!(config["port"], 443);
+        assert!(!config.to_string().contains("fixture-password"));
+    }
+}
