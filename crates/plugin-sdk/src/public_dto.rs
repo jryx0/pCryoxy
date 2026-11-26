@@ -332,19 +332,75 @@ dto! {
 dto! {
     pub struct RuntimeRequest { pub action: RuntimeAction, pub mode: ConnectionMode }
 }
+pub struct SecretString(zeroize::Zeroizing<String>);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(zeroize::Zeroizing::new(value.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for SecretString {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
+
 input! {
     #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
     pub enum SecretInput {
-        ShareLinks { text: String },
-        SubscriptionCreate { url: String },
-        SubscriptionUrlReplace { subscription_id: Id, url: String },
-        NodeCredentials { node_id: Id, value: String },
+        ShareLinks {
+            #[cfg_attr(feature = "typescript", ts(type = "string"))]
+            text: SecretString,
+        },
+        SubscriptionCreate {
+            #[cfg_attr(feature = "typescript", ts(type = "string"))]
+            url: SecretString,
+        },
+        SubscriptionUrlReplace {
+            subscription_id: Id,
+            #[cfg_attr(feature = "typescript", ts(type = "string"))]
+            url: SecretString,
+        },
+        NodeCredentials {
+            node_id: Id,
+            #[cfg_attr(feature = "typescript", ts(type = "string"))]
+            value: SecretString,
+        },
     }
 }
 input! { pub struct ImportRequest { pub input: SecretInput } }
 input! {
     #[serde(rename_all = "camelCase")]
-    pub struct SecretReplaceRequest { pub node_id: Id, pub value: String }
+    pub struct SecretReplaceRequest {
+        pub node_id: Id,
+        #[cfg_attr(feature = "typescript", ts(type = "string"))]
+        pub value: SecretString,
+    }
 }
 dto! {
     #[serde(rename_all = "camelCase")]
@@ -875,10 +931,17 @@ mod tests {
     fn secret_request_is_input_only_and_public_error_has_fixed_message() {
         let request = r#"{"input":{"kind":"subscription_create","url":"https://example.invalid/?token=test-secret"}}"#;
         let parsed: ImportRequest = serde_json::from_str(request).expect("valid input");
-        assert!(matches!(
-            parsed.input,
-            SecretInput::SubscriptionCreate { .. }
-        ));
+        match &parsed.input {
+            SecretInput::SubscriptionCreate { url } => {
+                assert_eq!(url.as_str(), "https://example.invalid/?token=test-secret");
+            }
+            _ => panic!("unexpected secret input variant"),
+        }
+        let replace = r#"{"nodeId":"9","value":"trojan-secret-value"}"#;
+        let parsed_replace: SecretReplaceRequest =
+            serde_json::from_str(replace).expect("valid replace request");
+        assert_eq!(parsed_replace.node_id, "9");
+        assert_eq!(&*parsed_replace.value, "trojan-secret-value");
         let error = ApiError::new(ErrorCode::InternalError, None, None);
         let output = serde_json::to_string(&error).expect("safe error");
         assert!(!output.contains("test-secret"));

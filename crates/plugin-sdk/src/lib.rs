@@ -60,3 +60,8 @@ pub trait SecretStore {
     fn put(&mut self, value: &[u8]) -> Result<SecretRef, Self::Error>;
     fn with_secret<T>(&self, id: SecretRef, f: impl FnOnce(&[u8]) -> T) -> Result<T, Self::Error>;
 }
+
+pub trait StagingSecretStore: SecretStore {
+    fn credential_id(&self, value: &[u8]) -> Result<core_ir::CredentialId, Self::Error>;
+    fn delete_staged(&mut self, id: SecretRef) -> Result<(), Self::Error>;
+}

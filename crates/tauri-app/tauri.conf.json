@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "identifier": "com.pcryoxy.app",
   "build": {
-    "beforeDevCommand": "npm --prefix .. run dev",
-    "beforeBuildCommand": "npm --prefix .. run build",
+    "beforeDevCommand": "pnpm --dir .. run dev",
+    "beforeBuildCommand": "pnpm --dir .. run build",
     "devUrl": "http://127.0.0.1:5173",
     "frontendDist": "../../ui/dist"
   },

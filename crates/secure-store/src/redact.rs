@@ -39,13 +39,28 @@ impl SafeEvent {
     pub fn write_log(&self, sink: &mut impl std::io::Write) -> std::io::Result<()> {
         let name = match self.code {
             ErrorCode::InvalidInput => "invalid_input",
-            ErrorCode::CoreUnavailable => "core_unavailable",
-            ErrorCode::PermissionDenied => "permission_denied",
             ErrorCode::UnsupportedCapability => "unsupported_capability",
+            ErrorCode::NestedGroupNotSupported => "nested_group_not_supported",
+            ErrorCode::FingerprintConflict => "fingerprint_conflict",
+            ErrorCode::Referenced => "referenced",
+            ErrorCode::RevisionConflict => "revision_conflict",
+            ErrorCode::RequestIdConflict => "request_id_conflict",
+            ErrorCode::PermissionDenied => "permission_denied",
+            ErrorCode::ConfirmationRequired => "confirmation_required",
+            ErrorCode::Cancelled => "cancelled",
+            ErrorCode::CannotCancel => "cannot_cancel",
             ErrorCode::SecretUnavailable => "secret_unavailable",
-            ErrorCode::IntegrityFailed => "integrity_failed",
+            ErrorCode::CoreUnavailable => "core_unavailable",
             ErrorCode::DeadlineUnknown => "deadline_unknown",
-            _ => "internal_error",
+            ErrorCode::PreflightFailed => "preflight_failed",
+            ErrorCode::GeoTagMissing => "geo_tag_missing",
+            ErrorCode::IntegrityFailed => "integrity_failed",
+            ErrorCode::IncompatibleVersion => "incompatible_version",
+            ErrorCode::ProtectFailed => "protect_failed",
+            ErrorCode::RepairRequired => "repair_required",
+            ErrorCode::DiskMemoryDiverged => "disk_memory_diverged",
+            ErrorCode::OperationNotFound => "operation_not_found",
+            ErrorCode::InternalError => "internal_error",
         };
         writeln!(sink, "{name}")
     }

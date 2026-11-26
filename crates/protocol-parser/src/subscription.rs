@@ -59,9 +59,11 @@ pub fn prepare_subscription_with_limits<S: StagingSecretStore, F: SubscriptionFe
     if limits.max_bytes == 0 || limits.max_bytes > MAX_INPUT_BYTES || limits.timeout.is_zero() {
         return Err(ParseError::SubscriptionFetchLimits);
     }
-    let body = fetcher
-        .fetch(limits)
-        .map_err(|_| ParseError::SubscriptionFetch)?;
+    let body = zeroize::Zeroizing::new(
+        fetcher
+            .fetch(limits)
+            .map_err(|_| ParseError::SubscriptionFetch)?,
+    );
     if body.len() > limits.max_bytes {
         return Err(ParseError::InputTooLarge);
     }

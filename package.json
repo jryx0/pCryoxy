@@ -6,6 +6,7 @@
   "packageManager": "pnpm@12.21.0",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri"
   },

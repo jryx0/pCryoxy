@@ -1,14 +1,20 @@
 $ErrorActionPreference = "Stop"
 
 $agentTools = Join-Path $HOME ".agent-tools"
-$env:CARGO_HOME = Join-Path $agentTools "runtimes\rust\cargo"
-$env:RUSTUP_HOME = Join-Path $agentTools "runtimes\rust\rustup"
-$env:JAVA_HOME = Join-Path $agentTools "runtimes\jdk-21"
-$env:ANDROID_HOME = Join-Path $agentTools "android-sdk"
-$env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
-$env:ANDROID_NDK_HOME = Join-Path $env:ANDROID_HOME "ndk\29.0.14206865"
-$env:NDK_HOME = $env:ANDROID_NDK_HOME
-$env:PATH = "$env:CARGO_HOME\bin;$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:PATH"
+if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $agentTools "runtimes\rust\cargo" }
+if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $agentTools "runtimes\rust\rustup" }
+if (-not $env:JAVA_HOME) { $env:JAVA_HOME = Join-Path $agentTools "runtimes\jdk-21" }
+if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME = Join-Path $agentTools "android-sdk" }
+if (-not $env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME }
+if (-not $env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME = Join-Path $env:ANDROID_HOME "ndk\29.0.14206865" }
+if (-not $env:NDK_HOME) { $env:NDK_HOME = $env:ANDROID_NDK_HOME }
+$env:RUSTUP_AUTO_INSTALL = "0"
+
+foreach ($required in @($env:CARGO_HOME, $env:RUSTUP_HOME, $env:JAVA_HOME, $env:ANDROID_HOME, $env:ANDROID_NDK_HOME)) {
+  if (-not (Test-Path $required)) {
+    throw "Required Android/Rust toolchain directory missing: $required"
+  }
+}
 
 if ($env:HTTPS_PROXY) {
   $proxy = [Uri]$env:HTTPS_PROXY
@@ -17,13 +23,27 @@ if ($env:HTTPS_PROXY) {
   }
 }
 
-$repo = Join-Path $PSScriptRoot ".."
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$localBin = Join-Path $repo "node_modules\.bin"
+$env:PATH = "$localBin;$env:CARGO_HOME\bin;$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:PATH"
+
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+  $wbNodes = Join-Path $HOME ".workbuddy\binaries\node\versions"
+  if (Test-Path $wbNodes) {
+    $latestWb = Get-ChildItem -Path $wbNodes -Directory | Sort-Object Name -Descending | Select-Object -First 1
+    if ($latestWb -and (Test-Path (Join-Path $latestWb.FullName "node.exe"))) {
+      $env:PATH = "$($latestWb.FullName);$env:PATH"
+    }
+  }
+}
+
 Push-Location $repo
 try {
-  if (Test-Path ".\node_modules\.bin\pnpm.cmd") {
-    & ".\node_modules\.bin\pnpm.cmd" install --frozen-lockfile
+  $pnpmCmd = Join-Path $localBin "pnpm.cmd"
+  if (Test-Path $pnpmCmd) {
+    & $pnpmCmd install --frozen-lockfile --prefer-offline
   } else {
-    corepack pnpm install --frozen-lockfile
+    corepack pnpm install --frozen-lockfile --prefer-offline
   }
   if ($LASTEXITCODE -ne 0) { throw "pnpm install failed: $LASTEXITCODE" }
 
@@ -43,7 +63,7 @@ try {
     )
 
     foreach ($target in $targets) {
-      $output = & "..\..\node_modules\.bin\tauri.cmd" android build --apk --ci --target $target.Tauri --split-per-abi 2>&1
+      $output = & (Join-Path $localBin "tauri.cmd") android build --apk --ci --target $target.Tauri --split-per-abi 2>&1
       $exitCode = $LASTEXITCODE
       $output
 

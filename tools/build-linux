@@ -2,8 +2,11 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-target=x86_64-unknown-linux-gnu
-version=1.100.0
+target=${CARGO_BUILD_TARGET:-x86_64-unknown-linux-gnu}
+export RUSTUP_AUTO_INSTALL=0
+
+version=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$root/rust-toolchain.toml" | head -n 1)
+[ -n "$version" ] || version=1.100.0
 
 fail() {
     printf '%s\n' "$2" >&2
@@ -15,7 +18,13 @@ fail() {
 command -v sha256sum >/dev/null 2>&1 || fail 10 "missing tool: sha256sum"
 command -v cc >/dev/null 2>&1 || fail 10 "missing tool: cc (host build linker)"
 
-if command -v rustup >/dev/null 2>&1; then
+if [ -n "${CARGO_HOME:-}" ] && [ -x "$CARGO_HOME/bin/rustc" ] && [ -x "$CARGO_HOME/bin/cargo" ]; then
+    run_rust() {
+        cmd=$1
+        shift
+        "$CARGO_HOME/bin/$cmd" "$@"
+    }
+elif command -v rustup >/dev/null 2>&1; then
     run_rust() { rustup run "$version" "$@"; }
 else
     command -v rustc >/dev/null 2>&1 || fail 10 "missing tool: rustc"
@@ -34,17 +43,24 @@ target_libdir=$(run_rust rustc --print target-libdir --target "$target") ||
 [ -d "$target_libdir" ] || fail 10 "Rust target $target is not installed"
 
 cd "$root"
-printf 'Building core-ir and plugin-sdk: target=%s mode=release offline\n' "$target"
+printf 'Building headless workspace crates: target=%s mode=release offline\n' "$target"
 run_rust cargo build --locked --offline --release --target "$target" \
-    --target-dir "$root/target" -p core-ir -p plugin-sdk ||
-    fail 20 "Linux library build failed"
+    --target-dir "$root/target" \
+    -p core-ir -p plugin-sdk -p secure-store -p protocol-parser -p plugin-xray ||
+    fail 20 "Linux headless library build failed"
 
-core="target/$target/release/libcore_ir.rlib"
-sdk="target/$target/release/libplugin_sdk.rlib"
-[ -f "$core" ] && [ -f "$sdk" ] || fail 30 "expected library artifacts are missing"
-sha256sum "$core" "$sdk" > "target/$target/release/SHA256SUMS-pcryoxy-libraries" ||
-    fail 30 "artifact checksum generation failed"
-sha256sum -c "target/$target/release/SHA256SUMS-pcryoxy-libraries" ||
-    fail 30 "artifact checksum verification failed"
-cat "target/$target/release/SHA256SUMS-pcryoxy-libraries" ||
-    fail 30 "artifact checksum output failed"
+set -- \
+    "target/$target/release/libcore_ir.rlib" \
+    "target/$target/release/libplugin_sdk.rlib" \
+    "target/$target/release/libsecure_store.rlib" \
+    "target/$target/release/libprotocol_parser.rlib" \
+    "target/$target/release/libplugin_xray.rlib"
+
+for artifact in "$@"; do
+    [ -f "$artifact" ] || fail 30 "expected library artifact is missing: $artifact"
+done
+
+sums="target/$target/release/SHA256SUMS-pcryoxy-libraries"
+sha256sum "$@" > "$sums" || fail 30 "artifact checksum generation failed"
+sha256sum -c "$sums" || fail 30 "artifact checksum verification failed"
+cat "$sums" || fail 30 "artifact checksum output failed"

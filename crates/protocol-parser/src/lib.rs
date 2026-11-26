@@ -5,8 +5,7 @@ mod validate;
 use std::num::NonZeroU64;
 
 use core_ir::{CredentialId, SecretRef, Snapshot, ValidatedChange};
-use plugin_sdk::SecretStore;
-use secure_store::Vault;
+pub use plugin_sdk::StagingSecretStore;
 use zeroize::Zeroizing;
 
 use validate::{ParsedBatch, parse_batch};
@@ -74,11 +73,6 @@ impl PreparedImport {
     pub fn skipped_lines(&self) -> &[LineError] {
         &self.skipped
     }
-}
-
-pub trait StagingSecretStore: SecretStore {
-    fn credential_id(&self, value: &[u8]) -> Result<core_ir::CredentialId, Self::Error>;
-    fn delete_staged(&mut self, id: core_ir::SecretRef) -> Result<(), Self::Error>;
 }
 
 pub struct PreparedMasqueCredentials {
@@ -153,19 +147,6 @@ pub fn cancel_masque_credentials<S: StagingSecretStore>(
         Ok(())
     } else {
         Err(ParseError::StagingCleanup)
-    }
-}
-
-impl StagingSecretStore for Vault {
-    fn credential_id(
-        &self,
-        value: &[u8],
-    ) -> Result<core_ir::CredentialId, secure_store::StoreError> {
-        self.credential_id(value)
-    }
-
-    fn delete_staged(&mut self, id: core_ir::SecretRef) -> Result<(), secure_store::StoreError> {
-        self.delete_staged(id)
     }
 }
 

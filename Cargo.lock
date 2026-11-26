@@ -2503,6 +2503,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+ "zeroize",
 ]
 
 [[package]]

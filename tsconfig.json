@@ -13,5 +13,5 @@
     "strict": true,
     "skipLibCheck": true
   },
-  "include": ["ui/src", "vite.config.ts"]
+  "include": ["ui/src", "tests/contracts", "vite.config.ts"]
 }

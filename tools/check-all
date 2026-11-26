@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export RUSTUP_AUTO_INSTALL=0
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        if command -v pwsh >/dev/null 2>&1; then
+            exec pwsh -NoProfile -File "$root/tools/check-all.ps1" "$@"
+        fi
+        ;;
+esac
+
+cd "$root"
+
+echo "[1/6] Checking Rust formatting..."
+cargo fmt --all -- --check
+
+echo "[2/6] Running Clippy on headless workspace crates..."
+cargo clippy --workspace --exclude pcryoxy-app --all-targets --all-features --locked --offline -- -D warnings
+
+echo "[3/6] Verifying protocol-parser decoupling & running headless workspace tests..."
+if cargo tree -p protocol-parser -e normal --locked --offline | grep -q "secure-store"; then
+    echo "Boundary violation: protocol-parser normal dependencies still include secure-store" >&2
+    exit 1
+fi
+cargo test --workspace --exclude pcryoxy-app --locked --offline
+
+echo "[4/6] Verifying generated TypeScript DTO contract (zero drift)..."
+cargo run --locked --offline -p plugin-sdk --example generate_types --features typescript -- --check ui/src/api/generated.ts
+
+if [ -x "$root/node_modules/.bin/pnpm" ]; then
+    echo "[5/6] Running frontend typecheck and Vite build..."
+    "$root/node_modules/.bin/pnpm" run build
+fi
+
+if [ -n "${PROTOC:-}" ] && [ -x "${PROTOC}" ]; then
+    echo "[6/6] Verifying Protobuf descriptor and RPC lock..."
+    node "$root/tools/check-proto.mjs" "$PROTOC"
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git --pre-commit --no-banner "$root"
+    gitleaks git --staged --no-banner "$root"
+    gitleaks git --no-banner "$root"
+fi
+
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+    "$root/tools/build-linux"
+fi
+
+echo "ALL CHECKS PASSED (exit 0)."

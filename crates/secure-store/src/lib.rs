@@ -313,6 +313,15 @@ impl plugin_sdk::SecretStore for Vault {
     }
 }
 
+impl plugin_sdk::StagingSecretStore for Vault {
+    fn credential_id(&self, value: &[u8]) -> Result<CredentialId, Self::Error> {
+        self.credential_id(value)
+    }
+    fn delete_staged(&mut self, id: SecretRef) -> Result<(), Self::Error> {
+        self.delete_staged(id)
+    }
+}
+
 fn record_aad(id: u64) -> Vec<u8> {
     [RECORD_DOMAIN, &id.to_be_bytes()].concat()
 }
