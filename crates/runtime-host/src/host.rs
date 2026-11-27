@@ -25,8 +25,8 @@ use plugin_sdk::public_dto::{
 };
 use plugin_sdk::{ProxyCorePlugin, SecretStore, StagingSecretStore};
 use protocol_parser::{
-    BatchPolicy, MAX_INPUT_BYTES, PreparedImport, SubscriptionFetchLimits, prepare_import,
-    prepare_subscription_with_limits,
+    BatchPolicy, MAX_INPUT_BYTES, PreparedImport, SubscriptionFetchLimits, SubscriptionFetcher,
+    prepare_import,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -102,6 +102,65 @@ struct ConfirmationToken {
     expires: Instant,
 }
 
+pub struct PreparedConfirmation {
+    prompt: ConfirmationPrompt,
+    completion: ConfirmationCompletion,
+}
+
+pub struct ConfirmationCompletion {
+    original: serde_json::Value,
+    request_fingerprint: [u8; 32],
+    revision: u64,
+}
+
+enum SubscriptionDownloadAction {
+    Import {
+        replacement_id: Option<String>,
+        label: String,
+        enabled: bool,
+        interval_seconds: u32,
+        url: Zeroizing<String>,
+    },
+    Refresh {
+        id: String,
+    },
+}
+
+pub struct PendingSubscriptionDownload {
+    url: Zeroizing<String>,
+    completion: SubscriptionDownloadCompletion,
+}
+
+pub struct DownloadedSubscription {
+    body: Zeroizing<Vec<u8>>,
+    completion: SubscriptionDownloadCompletion,
+}
+
+pub struct SubscriptionDownloadCompletion {
+    original: serde_json::Value,
+    revision: u64,
+    action: SubscriptionDownloadAction,
+    command: Command,
+}
+
+impl PendingSubscriptionDownload {
+    pub async fn download(
+        self,
+    ) -> Result<DownloadedSubscription, Box<(SubscriptionDownloadCompletion, ErrorCode)>> {
+        let Self { url, completion } = self;
+        match fetch_subscription_body(url).await {
+            Ok(body) => Ok(DownloadedSubscription { body, completion }),
+            Err(code) => Err(Box::new((completion, code))),
+        }
+    }
+}
+
+impl PreparedConfirmation {
+    pub fn into_parts(self) -> (ConfirmationPrompt, ConfirmationCompletion) {
+        (self.prompt, self.completion)
+    }
+}
+
 pub type SharedHost<C, S, B, K> = Arc<Mutex<RuntimeHost<C, S, B, K>>>;
 
 pub struct RuntimeHost<C, S, B, K> {
@@ -153,6 +212,52 @@ fn decimal_id(value: &str, label: &str) -> Result<u64, ErrorCode> {
         .ok()
         .filter(|value| *value != 0 || label == "revision")
         .ok_or(ErrorCode::InvalidInput)
+}
+
+fn iso_utc_now() -> String {
+    fn civil_from_days(days: i64) -> (i64, u32, u32) {
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let day_of_era = z - era * 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let mut year = year_of_era + era * 400;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let month_prime = (5 * day_of_year + 2) / 153;
+        let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+        let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+        year += i64::from(month <= 2);
+        (year, month as u32, day as u32)
+    }
+
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seconds = millis / 1_000;
+    let days = (seconds / 86_400) as i64;
+    let day_seconds = (seconds % 86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        day_seconds / 3_600,
+        (day_seconds % 3_600) / 60,
+        day_seconds % 60,
+        millis % 1_000
+    )
+}
+
+async fn fetch_subscription_body(url: Zeroizing<String>) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
+    tokio::task::spawn_blocking(move || {
+        let mut fetcher = HttpSubscriptionFetcher::new(url);
+        fetcher.fetch(SubscriptionFetchLimits {
+            max_bytes: MAX_INPUT_BYTES,
+            timeout: Duration::from_secs(30),
+        })
+    })
+    .await
+    .map_err(|_| ErrorCode::InternalError)?
+    .map_err(|_| ErrorCode::InvalidInput)
 }
 
 fn fingerprint_json(value: &serde_json::Value) -> Result<[u8; 32], ErrorCode> {
@@ -280,10 +385,13 @@ where
     fn emit(&mut self, payload: EventPayload) {
         let stamp = self.stamp();
         if let Some(events) = &mut self.events {
-            let event = events.push(stamp, payload);
             if self.events_serialized.len() >= self.config.event_capacity {
-                self.events_serialized.pop_front();
+                self.events_serialized.clear();
+                let event = events.push(stamp, EventPayload::ResyncRequired);
+                self.events_serialized.push_back(event);
+                return;
             }
+            let event = events.push(stamp, payload);
             self.events_serialized.push_back(event);
         }
     }
@@ -293,11 +401,15 @@ where
     }
 
     pub async fn probe_tick(&mut self) -> Result<(), ErrorCode> {
-        let result = self
-            .scheduler
+        self.scheduler
             .probe_round()
             .await
             .map_err(|_| ErrorCode::CoreUnavailable)?;
+        self.emit_health_batch();
+        Ok(())
+    }
+
+    fn emit_health_batch(&mut self) {
         let items = self
             .scheduler
             .health_observations()
@@ -315,21 +427,19 @@ where
             })
             .collect();
         self.emit(EventPayload::NodeHealthBatch { items });
+    }
+
+    pub async fn traffic_tick(&mut self) {
+        if !matches!(self.status, HostStatus::Ready) {
+            return;
+        }
         if let Ok(traffic) = self.scheduler.core_mut().get_traffic_stats().await {
             self.emit(EventPayload::Traffic {
                 uplink_bytes: traffic.uplink_bytes.to_string(),
                 downlink_bytes: traffic.downlink_bytes.to_string(),
-                sample_at: format!(
-                    "{:020}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis()
-                ),
+                sample_at: iso_utc_now(),
             });
         }
-        let _ = result;
-        Ok(())
     }
 
     pub fn recover_proxy(&mut self) -> Result<(), ErrorCode> {
@@ -429,6 +539,17 @@ where
         } {
             return cached;
         }
+        if (command == Command::ImportSubmit
+            && matches!(
+                request
+                    .pointer("/payload/input/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("subscription_create" | "subscription_url_replace")
+            ))
+            || command == Command::SubscriptionRefresh
+        {
+            return self.dispatch_subscription_download(command, request).await;
+        }
         let result = match command {
             Command::AppSnapshot => self.app_snapshot(request).await,
             Command::NodesList => self.nodes_list(request).await,
@@ -440,7 +561,7 @@ where
             Command::NodesRemove => self.nodes_remove(request).await,
             Command::SubscriptionsList => self.subscriptions_list(request).await,
             Command::SubscriptionSettingsSet => self.subscription_settings_set(request).await,
-            Command::SubscriptionRefresh => self.subscription_refresh(request).await,
+            Command::SubscriptionRefresh => Err(ErrorCode::InternalError),
             Command::GroupsList => self.groups_list(request).await,
             Command::GroupUpsert => self.group_upsert(request).await,
             Command::GroupRemove => self.group_remove(request).await,
@@ -616,6 +737,9 @@ where
             .iter()
             .map(|node| {
                 let mut view = NodeViewDto::from_node(node);
+                if !node.display_name.as_str().is_empty() {
+                    view.label = node.display_name.as_str().to_owned();
+                }
                 if let Some(observed) = health.get(&node.id) {
                     view.health = match observed.state {
                         engine_scheduler::HealthState::Unknown => Health::Unknown,
@@ -909,11 +1033,270 @@ where
         let bytes = match &request.payload.input {
             SecretInput::ShareLinks { text } => Zeroizing::new(text.as_str().as_bytes().to_vec()),
             SecretInput::SubscriptionCreate { .. } | SecretInput::SubscriptionUrlReplace { .. } => {
-                return self.subscription_input(request.payload.input).await;
+                return Err(ErrorCode::InvalidInput);
             }
             SecretInput::NodeCredentials { .. } => return Err(ErrorCode::InvalidInput),
         };
         self.apply_import_bytes(bytes.as_slice()).await
+    }
+
+    pub fn prepare_subscription_download(
+        &mut self,
+        command: Command,
+        request: serde_json::Value,
+    ) -> Result<
+        (
+            Option<serde_json::Value>,
+            Option<PendingSubscriptionDownload>,
+        ),
+        serde_json::Value,
+    > {
+        if self.state_diverged {
+            return Err(api_err(ErrorCode::DiskMemoryDiverged, self.stamp()));
+        }
+        let original = request.clone();
+        match self.reply_from_cache(command, &original) {
+            Ok(Some(reply)) => return Ok((Some(reply), None)),
+            Ok(None) => {}
+            Err(code) => return Err(api_err(code, self.stamp())),
+        }
+        let revision = self.snapshot.as_snapshot().revision.get();
+        let (action, url) = match command {
+            Command::ImportSubmit => {
+                let request =
+                    match Self::decode_request::<ImportRequest>(Command::ImportSubmit, request) {
+                        Ok(request) => request,
+                        Err(code) => return Err(api_err(code, self.stamp())),
+                    };
+                if let Err(code) = self.check_revision(&request) {
+                    return Err(api_err(code, self.stamp()));
+                }
+                match request.payload.input {
+                    SecretInput::SubscriptionCreate { url } => (
+                        SubscriptionDownloadAction::Import {
+                            replacement_id: None,
+                            label: "subscription".to_owned(),
+                            enabled: true,
+                            interval_seconds: 86_400,
+                            url: Zeroizing::new(url.as_str().to_owned()),
+                        },
+                        Zeroizing::new(url.as_str().to_owned()),
+                    ),
+                    SecretInput::SubscriptionUrlReplace {
+                        subscription_id,
+                        url,
+                    } => {
+                        let existing = self
+                            .state
+                            .subscriptions
+                            .iter()
+                            .find(|item| item.id == subscription_id);
+                        let Some(existing) = existing else {
+                            return Err(api_err(ErrorCode::OperationNotFound, self.stamp()));
+                        };
+                        (
+                            SubscriptionDownloadAction::Import {
+                                replacement_id: Some(subscription_id),
+                                label: existing.label.clone(),
+                                enabled: existing.enabled,
+                                interval_seconds: existing.interval_seconds,
+                                url: Zeroizing::new(url.as_str().to_owned()),
+                            },
+                            Zeroizing::new(url.as_str().to_owned()),
+                        )
+                    }
+                    _ => return Err(api_err(ErrorCode::InvalidInput, self.stamp())),
+                }
+            }
+            Command::SubscriptionRefresh => {
+                let request = match Self::decode_request::<IdRequest>(
+                    Command::SubscriptionRefresh,
+                    request,
+                ) {
+                    Ok(request) => request,
+                    Err(code) => return Err(api_err(code, self.stamp())),
+                };
+                if let Err(code) = self.check_revision(&request) {
+                    return Err(api_err(code, self.stamp()));
+                }
+                let Some(item) = self
+                    .state
+                    .subscriptions
+                    .iter()
+                    .find(|item| item.id == request.payload.id)
+                else {
+                    return Err(api_err(ErrorCode::InvalidInput, self.stamp()));
+                };
+                if !item.enabled {
+                    return Err(api_err(ErrorCode::UnsupportedCapability, self.stamp()));
+                }
+                let url = match self.store.with_secret(SecretRef(item.url_ref), |bytes| {
+                    std::str::from_utf8(bytes)
+                        .map(|value| Zeroizing::new(value.to_owned()))
+                        .map_err(|_| ErrorCode::InvalidInput)
+                }) {
+                    Ok(Ok(url)) => url,
+                    Ok(Err(code)) => return Err(api_err(code, self.stamp())),
+                    Err(_) => return Err(api_err(ErrorCode::SecretUnavailable, self.stamp())),
+                };
+                (
+                    SubscriptionDownloadAction::Refresh {
+                        id: request.payload.id,
+                    },
+                    url,
+                )
+            }
+            _ => return Err(api_err(ErrorCode::InvalidInput, self.stamp())),
+        };
+        Ok((
+            None,
+            Some(PendingSubscriptionDownload {
+                url,
+                completion: SubscriptionDownloadCompletion {
+                    original,
+                    revision,
+                    action,
+                    command,
+                },
+            }),
+        ))
+    }
+
+    async fn dispatch_subscription_download(
+        &mut self,
+        command: Command,
+        request: serde_json::Value,
+    ) -> serde_json::Value {
+        let (cached, pending) = match self.prepare_subscription_download(command, request) {
+            Ok(prepared) => prepared,
+            Err(reply) => return reply,
+        };
+        if let Some(reply) = cached {
+            return reply;
+        }
+        let Some(pending) = pending else {
+            return api_err(ErrorCode::InternalError, self.stamp());
+        };
+        match pending.download().await {
+            Ok(downloaded) => self.complete_subscription_download(downloaded).await,
+            Err(failure) => {
+                let (completion, code) = *failure;
+                self.complete_subscription_error(completion, code)
+            }
+        }
+    }
+
+    pub async fn complete_subscription_download(
+        &mut self,
+        downloaded: DownloadedSubscription,
+    ) -> serde_json::Value {
+        let DownloadedSubscription { body, completion } = downloaded;
+        let result = self.complete_subscription_inner(&body, &completion).await;
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(code) => api_err(code, self.stamp()),
+        };
+        let _ = self.remember_reply(&completion.original, reply.clone());
+        reply
+    }
+
+    pub fn complete_subscription_error(
+        &mut self,
+        completion: SubscriptionDownloadCompletion,
+        code: ErrorCode,
+    ) -> serde_json::Value {
+        let code = if self.state_diverged {
+            ErrorCode::DiskMemoryDiverged
+        } else if self.snapshot.as_snapshot().revision.get() != completion.revision {
+            ErrorCode::RevisionConflict
+        } else {
+            code
+        };
+        let reply = api_err(code, self.stamp());
+        let _ = self.remember_reply(&completion.original, reply.clone());
+        reply
+    }
+
+    async fn complete_subscription_inner(
+        &mut self,
+        body: &[u8],
+        completion: &SubscriptionDownloadCompletion,
+    ) -> Result<serde_json::Value, ErrorCode> {
+        if self.state_diverged {
+            return Err(ErrorCode::DiskMemoryDiverged);
+        }
+        if self.snapshot.as_snapshot().revision.get() != completion.revision {
+            return Err(ErrorCode::RevisionConflict);
+        }
+        let staged_url = match &completion.action {
+            SubscriptionDownloadAction::Import { url, .. } => Some(
+                self.store
+                    .with_mut(|store| store.put(url.as_bytes()).map_err(|_| "store".to_owned()))
+                    .map_err(|_| ErrorCode::SecretUnavailable)?,
+            ),
+            SubscriptionDownloadAction::Refresh { .. } => None,
+        };
+        let current = self.snapshot.as_snapshot().clone();
+        let prepared = match self.store.with_mut(|store| {
+            prepare_import(&current, body, store, BatchPolicy::Atomic)
+                .map_err(|_| "subscription".to_owned())
+        }) {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                if let Some(url_ref) = staged_url {
+                    let mut store = self.store.clone();
+                    let _ = store.delete_staged(url_ref);
+                }
+                return Err(ErrorCode::InvalidInput);
+            }
+        };
+        let count = prepared.staged_count() as u32;
+        let change = prepared.into_change();
+        match &completion.action {
+            SubscriptionDownloadAction::Import {
+                replacement_id,
+                label,
+                enabled,
+                interval_seconds,
+                url: _,
+            } => {
+                let url_ref = staged_url.ok_or(ErrorCode::InternalError)?;
+                let id = replacement_id
+                    .clone()
+                    .unwrap_or(identifier("subscription/").map_err(|_| ErrorCode::InternalError)?);
+                let subscription = PersistedSubscription {
+                    id: id.clone(),
+                    label: label.clone(),
+                    enabled: *enabled,
+                    interval_seconds: *interval_seconds,
+                    last_refresh_at: Some(iso_utc_now()),
+                    node_count: count,
+                    url_ref: url_ref.0,
+                };
+                self.commit_change_with(change, move |state| {
+                    state.subscriptions.retain(|item| item.id != id);
+                    state.subscriptions.push(subscription);
+                })
+                .await?;
+                self.finish_operation(OperationKind::Import)
+            }
+            SubscriptionDownloadAction::Refresh { id } => {
+                let id = id.clone();
+                self.commit_change_with(change, move |state| {
+                    if let Some(subscription) =
+                        state.subscriptions.iter_mut().find(|item| item.id == id)
+                    {
+                        subscription.node_count = count;
+                        subscription.last_refresh_at = Some(iso_utc_now());
+                    }
+                })
+                .await?;
+                self.finish_operation(match completion.command {
+                    Command::SubscriptionRefresh => OperationKind::SubscriptionRefresh,
+                    _ => OperationKind::Import,
+                })
+            }
+        }
     }
 
     async fn apply_import_bytes(&mut self, bytes: &[u8]) -> Result<serde_json::Value, ErrorCode> {
@@ -947,8 +1330,12 @@ where
     }
 
     fn finish_import_operation(&mut self) -> Result<serde_json::Value, ErrorCode> {
+        self.finish_operation(OperationKind::Import)
+    }
+
+    fn finish_operation(&mut self, kind: OperationKind) -> Result<serde_json::Value, ErrorCode> {
         let operation = self
-            .operation(OperationKind::Import, OperationState::Applied)
+            .operation(kind, OperationState::Applied)
             .map_err(|_| ErrorCode::InternalError)?;
         self.emit(EventPayload::OperationChanged { operation });
         let operation = self
@@ -963,83 +1350,6 @@ where
             },
             stamp,
         )
-    }
-
-    async fn subscription_input(
-        &mut self,
-        input: SecretInput,
-    ) -> Result<serde_json::Value, ErrorCode> {
-        let (replacement_id, label, enabled, interval, url) = match input {
-            SecretInput::SubscriptionCreate { url } => {
-                (None, "subscription".to_owned(), true, 86_400, url)
-            }
-            SecretInput::SubscriptionUrlReplace {
-                subscription_id,
-                url,
-            } => {
-                let old = self
-                    .state
-                    .subscriptions
-                    .iter()
-                    .find(|item| item.id == subscription_id)
-                    .ok_or(ErrorCode::OperationNotFound)?;
-                (
-                    Some(subscription_id),
-                    old.label.clone(),
-                    old.enabled,
-                    old.interval_seconds,
-                    url,
-                )
-            }
-            _ => return Err(ErrorCode::InvalidInput),
-        };
-        let mut url = Zeroizing::new(url.as_str().to_owned());
-        let url_ref = self
-            .store
-            .with_mut(|store| store.put(url.as_bytes()).map_err(|_| "store".to_owned()))
-            .map_err(|_| ErrorCode::SecretUnavailable)?;
-        let mut fetcher = HttpSubscriptionFetcher::new(url.clone());
-        let current = self.snapshot.as_snapshot().clone();
-        let prepared = self.store.with_mut(|store| {
-            prepare_subscription_with_limits(
-                &current,
-                &mut fetcher,
-                store,
-                SubscriptionFetchLimits {
-                    max_bytes: MAX_INPUT_BYTES,
-                    timeout: Duration::from_secs(30),
-                },
-            )
-            .map_err(|_| "subscription".to_owned())
-        });
-        url.zeroize();
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(_) => {
-                let mut store = self.store.clone();
-                let _ = store.delete_staged(url_ref);
-                return Err(ErrorCode::InvalidInput);
-            }
-        };
-        let id = replacement_id
-            .unwrap_or(identifier("subscription/").map_err(|_| ErrorCode::InternalError)?);
-        let subscription = PersistedSubscription {
-            id,
-            label,
-            enabled,
-            interval_seconds: interval,
-            last_refresh_at: None,
-            node_count: prepared.staged_count() as u32,
-            url_ref: url_ref.0,
-        };
-        let change = prepared.into_change();
-        let id = subscription.id.clone();
-        self.commit_change_with(change, move |state| {
-            state.subscriptions.retain(|item| item.id != id);
-            state.subscriptions.push(subscription);
-        })
-        .await?;
-        self.finish_import_operation()
     }
 
     async fn import_from_file(
@@ -1361,6 +1671,7 @@ where
             .probe_round_for(nodes)
             .await
             .map_err(|_| ErrorCode::CoreUnavailable)?;
+        self.emit_health_batch();
         let operation = self
             .operation(OperationKind::Probe, OperationState::Applied)
             .map_err(|_| ErrorCode::InternalError)?;
@@ -1401,11 +1712,17 @@ where
                     None
                 };
                 self.status = HostStatus::Starting;
+                self.emit(EventPayload::RuntimeChanged {
+                    runtime: self.runtime_dto(),
+                });
                 let start = self.scheduler.start(self.snapshot.clone()).await;
                 let stamp = match start {
                     Ok(stamp) => stamp,
                     Err(_) => {
                         self.status = HostStatus::Failed;
+                        self.emit(EventPayload::RuntimeChanged {
+                            runtime: self.runtime_dto(),
+                        });
                         return Err(ErrorCode::CoreUnavailable);
                     }
                 };
@@ -1413,6 +1730,9 @@ where
                     let expected = ProxySettings::system_proxy(self.config.socks_port);
                     if self.proxy.write(&expected).is_err() {
                         self.status = HostStatus::Failed;
+                        self.emit(EventPayload::RuntimeChanged {
+                            runtime: self.runtime_dto(),
+                        });
                         let _ = self.scheduler.stop().await;
                         return Err(ErrorCode::PermissionDenied);
                     }
@@ -1425,8 +1745,14 @@ where
                     let _ = self.scheduler.stop().await;
                     self.state.connection_mode = ConnectionMode::LocalProxy;
                     self.status = HostStatus::Failed;
+                    self.emit(EventPayload::RuntimeChanged {
+                        runtime: self.runtime_dto(),
+                    });
                     return Err(ErrorCode::DiskMemoryDiverged);
                 }
+                self.emit(EventPayload::RuntimeChanged {
+                    runtime: self.runtime_dto(),
+                });
                 let _ = stamp;
             }
             RuntimeAction::Stop => {
@@ -1439,12 +1765,22 @@ where
                 self.status = HostStatus::Stopped;
                 write_pointer(&self.config.paths, &self.state)
                     .map_err(|_| ErrorCode::DiskMemoryDiverged)?;
+                self.emit(EventPayload::RuntimeChanged {
+                    runtime: self.runtime_dto(),
+                });
                 restored?;
             }
         }
         let operation = self
             .operation(OperationKind::Runtime, OperationState::Applied)
             .map_err(|_| ErrorCode::InternalError)?;
+        let operation_event: OperationDto = serde_json::from_value(
+            serde_json::to_value(&operation).map_err(|_| ErrorCode::InternalError)?,
+        )
+        .map_err(|_| ErrorCode::InternalError)?;
+        self.emit(EventPayload::OperationChanged {
+            operation: operation_event,
+        });
         let stamp = self.stamp();
         api_ok(
             Accepted {
@@ -1477,9 +1813,45 @@ where
         &mut self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorCode> {
+        let (cached, pending) = match self.prepare_confirmation(request) {
+            Ok(prepared) => prepared,
+            Err(reply) => return Ok(reply),
+        };
+        if let Some(reply) = cached {
+            return Ok(reply);
+        }
+        let prepared = pending.ok_or(ErrorCode::InternalError)?;
+        let (prompt, completion) = prepared.into_parts();
+        let backend = Arc::clone(&self.confirmation);
+        let accepted = tokio::task::spawn_blocking(move || backend.confirm(prompt))
+            .await
+            .map_err(|_| ErrorCode::InternalError)?;
+        Ok(self.complete_confirmation(completion, accepted))
+    }
+
+    pub fn prepare_confirmation(
+        &mut self,
+        request: serde_json::Value,
+    ) -> Result<(Option<serde_json::Value>, Option<PreparedConfirmation>), serde_json::Value> {
+        if self.state_diverged {
+            return Err(api_err(ErrorCode::DiskMemoryDiverged, self.stamp()));
+        }
+        let original = request.clone();
+        match self.reply_from_cache(Command::ConfirmationOpen, &original) {
+            Ok(Some(reply)) => return Ok((Some(reply), None)),
+            Ok(None) => {}
+            Err(code) => return Err(api_err(code, self.stamp())),
+        }
         let request =
-            Self::decode_request::<ConfirmationRequest>(Command::ConfirmationOpen, request)?;
-        let (title, summary, targets, fingerprint) = self.confirmation_summary(&request.payload)?;
+            match Self::decode_request::<ConfirmationRequest>(Command::ConfirmationOpen, request) {
+                Ok(request) => request,
+                Err(code) => return Err(api_err(code, self.stamp())),
+            };
+        let (title, summary, targets, fingerprint) =
+            match self.confirmation_summary(&request.payload) {
+                Ok(summary) => summary,
+                Err(code) => return Err(api_err(code, self.stamp())),
+            };
         let prompt = ConfirmationPrompt {
             request: request.payload,
             title,
@@ -1487,10 +1859,46 @@ where
             targets,
             config_revision: self.snapshot.as_snapshot().revision.get(),
         };
-        let backend = Arc::clone(&self.confirmation);
-        let accepted = tokio::task::spawn_blocking(move || backend.confirm(prompt))
-            .await
-            .map_err(|_| ErrorCode::InternalError)?;
+        Ok((
+            None,
+            Some(PreparedConfirmation {
+                prompt,
+                completion: ConfirmationCompletion {
+                    original,
+                    request_fingerprint: fingerprint,
+                    revision: self.snapshot.as_snapshot().revision.get(),
+                },
+            }),
+        ))
+    }
+
+    pub fn complete_confirmation(
+        &mut self,
+        completion: ConfirmationCompletion,
+        accepted: bool,
+    ) -> serde_json::Value {
+        let result = (|| {
+            if self.state_diverged {
+                return Err(ErrorCode::DiskMemoryDiverged);
+            }
+            if self.snapshot.as_snapshot().revision.get() != completion.revision {
+                return Err(ErrorCode::RevisionConflict);
+            }
+            self.complete_confirmation_unchecked(&completion, accepted)
+        })();
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(code) => api_err(code, self.stamp()),
+        };
+        let _ = self.remember_reply(&completion.original, reply.clone());
+        reply
+    }
+
+    fn complete_confirmation_unchecked(
+        &mut self,
+        completion: &ConfirmationCompletion,
+        accepted: bool,
+    ) -> Result<serde_json::Value, ErrorCode> {
         if !accepted {
             let stamp = self.stamp();
             return api_ok(
@@ -1504,8 +1912,8 @@ where
         self.confirmations.insert(
             id.clone(),
             ConfirmationToken {
-                request_fingerprint: fingerprint,
-                revision: self.snapshot.as_snapshot().revision.get(),
+                request_fingerprint: completion.request_fingerprint,
+                revision: completion.revision,
                 expires: Instant::now() + CONFIRMATION_TIMEOUT,
             },
         );
@@ -1646,50 +2054,6 @@ where
         })
         .await?;
         self.apply_operation_json(OperationKind::SubscriptionRefresh, OperationState::Applied)
-    }
-
-    async fn subscription_refresh(
-        &mut self,
-        request: serde_json::Value,
-    ) -> Result<serde_json::Value, ErrorCode> {
-        let request = Self::decode_request::<IdRequest>(Command::SubscriptionRefresh, request)?;
-        self.check_revision(&request)?;
-        let item = self
-            .state
-            .subscriptions
-            .iter()
-            .find(|item| item.id == request.payload.id)
-            .ok_or(ErrorCode::InvalidInput)?;
-        if !item.enabled {
-            return Err(ErrorCode::UnsupportedCapability);
-        }
-        let url_ref = SecretRef(item.url_ref);
-        let url = self
-            .store
-            .with_secret(url_ref, |bytes| {
-                std::str::from_utf8(bytes)
-                    .map(|value| Zeroizing::new(value.to_owned()))
-                    .map_err(|_| ErrorCode::InvalidInput)
-            })
-            .map_err(|_| ErrorCode::SecretUnavailable)??;
-        let mut fetcher = HttpSubscriptionFetcher::new(url);
-        let current = self.snapshot.as_snapshot().clone();
-        let prepared = self
-            .store
-            .with_mut(|store| {
-                prepare_subscription_with_limits(
-                    &current,
-                    &mut fetcher,
-                    store,
-                    SubscriptionFetchLimits {
-                        max_bytes: MAX_INPUT_BYTES,
-                        timeout: Duration::from_secs(30),
-                    },
-                )
-                .map_err(|_| "subscription".to_owned())
-            })
-            .map_err(|_| ErrorCode::InvalidInput)?;
-        self.finish_import(prepared).await
     }
 
     fn apply_operation_json(
@@ -1892,7 +2256,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    use core_ir::{CredentialId, Snapshot};
+    use core_ir::{CredentialId, DisplayName, Snapshot};
     use plugin_sdk::plan::{ApplyEffect, ApplyReceipt};
     use plugin_sdk::{Target, Traffic};
     use plugin_xray::ProbeRoute;
@@ -2132,9 +2496,18 @@ mod tests {
         payload: serde_json::Value,
         revision: Option<&str>,
     ) -> serde_json::Value {
+        let request_key = command
+            .name()
+            .bytes()
+            .fold(0xcbf29ce484222325u64, |hash, byte| {
+                (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+            });
         serde_json::json!({
             "apiVersion": 1,
-            "requestId": format!("00000000-0000-4000-8000-{:012}", command.name().len()),
+            "requestId": format!(
+                "00000000-0000-4000-8000-{:012x}",
+                request_key & 0xffff_ffff_ffff
+            ),
             "expectedRevision": revision,
             "payload": payload
         })
@@ -2226,5 +2599,234 @@ mod tests {
         ));
         assert!(host.proxy.read().is_ok_and(|value| value == external));
         assert!(host.state.proxy_recovery.is_none());
+    }
+
+    #[test]
+    fn runtime_and_probe_emit_immediate_events() {
+        let mut host = host(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .enable_io()
+            .build()
+            .unwrap();
+        let open = request(Command::EventsOpen, serde_json::json!({}), None);
+        runtime.block_on(host.dispatch(Command::EventsOpen, open));
+        let start = request(
+            Command::RuntimeSet,
+            serde_json::json!({"action": "start", "mode": "local_proxy"}),
+            Some("1"),
+        );
+        let reply = runtime.block_on(host.dispatch(Command::RuntimeSet, start));
+        assert!(reply["ok"].as_bool().unwrap(), "{reply}");
+        let start_events = host.drain_events();
+        assert!(
+            start_events
+                .iter()
+                .any(|event| matches!(&event.payload, EventPayload::RuntimeChanged { .. }))
+        );
+        assert!(
+            start_events
+                .iter()
+                .any(|event| matches!(&event.payload, EventPayload::OperationChanged { .. }))
+        );
+
+        let probe = request(
+            Command::ProbeStart,
+            serde_json::json!({"nodeIds": []}),
+            Some("1"),
+        );
+        let reply = runtime.block_on(host.dispatch(Command::ProbeStart, probe));
+        assert!(reply["ok"].as_bool().unwrap());
+        assert!(
+            host.drain_events()
+                .iter()
+                .any(|event| matches!(&event.payload, EventPayload::NodeHealthBatch { .. }))
+        );
+
+        let mut stop = request(
+            Command::RuntimeSet,
+            serde_json::json!({"action": "stop", "mode": "local_proxy"}),
+            Some("1"),
+        );
+        stop["requestId"] = serde_json::json!("00000000-0000-4000-8000-000000000099");
+        let reply = runtime.block_on(host.dispatch(Command::RuntimeSet, stop));
+        assert!(reply["ok"].as_bool().unwrap(), "{reply}");
+        assert!(host.drain_events().iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::RuntimeChanged {
+                runtime: RuntimeDto {
+                    phase: RuntimePhase::Stopped,
+                    ..
+                }
+            }
+        )));
+    }
+
+    #[test]
+    fn event_backlog_overflow_requests_resync() {
+        let mut host = host(true);
+        host.config.event_capacity = 2;
+        host.events = Some(crate::events::EventReceiver::new(
+            "stream/test".to_owned(),
+            2,
+        ));
+        host.emit(EventPayload::ResyncRequired);
+        host.emit(EventPayload::ResyncRequired);
+        host.emit(EventPayload::ConfigurationChanged {
+            stamp: host.stamp(),
+        });
+        let events = host.drain_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0].payload, EventPayload::ResyncRequired));
+    }
+
+    #[test]
+    fn node_list_preserves_display_name() {
+        let mut host = host(true);
+        let current = host.snapshot.as_snapshot().clone();
+        let prepared = host
+            .store
+            .with_mut(|store| {
+                prepare_import(
+                    &current,
+                    b"vless://secret@valid.example:443?security=tls&sni=valid.example#fixture",
+                    store,
+                    BatchPolicy::Atomic,
+                )
+                .map_err(|_| "parse".to_owned())
+            })
+            .ok()
+            .unwrap();
+        let mut snapshot = prepared.change().snapshot().as_snapshot().clone();
+        snapshot.nodes[0].display_name = DisplayName::new("Friendly node").unwrap();
+        host.snapshot = core_ir::validate_snapshot(snapshot).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let reply = runtime.block_on(host.dispatch(
+            Command::NodesList,
+            request(
+                Command::NodesList,
+                serde_json::json!({"cursor": null, "limit": 20}),
+                None,
+            ),
+        ));
+        assert_eq!(reply["value"]["items"][0]["label"], "Friendly node");
+    }
+
+    #[test]
+    fn traffic_tick_emits_iso_timestamp_only_when_ready() {
+        let mut host = host(true);
+        host.events = Some(crate::events::EventReceiver::new(
+            "stream/test".to_owned(),
+            8,
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(host.traffic_tick());
+        assert!(host.drain_events().is_empty());
+        host.status = HostStatus::Ready;
+        runtime.block_on(host.traffic_tick());
+        let events = host.drain_events();
+        let traffic = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::Traffic { sample_at, .. } => Some(sample_at),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(traffic.len(), 24);
+        assert!(traffic.ends_with('Z'));
+        assert_eq!(&traffic[10..11], "T");
+    }
+
+    #[test]
+    fn confirmation_completion_rejects_revision_drift() {
+        let mut host = host(true);
+        let request = request(
+            Command::ConfirmationOpen,
+            serde_json::json!({
+                "action": "remove_group",
+                "groupId": "7"
+            }),
+            None,
+        );
+        let (_, pending) = host.prepare_confirmation(request).ok().unwrap();
+        let (_, completion) = pending.unwrap().into_parts();
+        let mut snapshot = host.snapshot.as_snapshot().clone();
+        snapshot.revision = std::num::NonZeroU64::new(2).unwrap();
+        host.snapshot = core_ir::validate_snapshot(snapshot).unwrap();
+        let reply = host.complete_confirmation(completion, true);
+        assert_eq!(reply["error"]["code"], "revision_conflict");
+    }
+
+    #[test]
+    fn downloaded_subscription_updates_persisted_metadata() {
+        let mut host = host(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let url = Zeroizing::new("https://fixture.invalid/subscription".to_owned());
+        let original = request(
+            Command::ImportSubmit,
+            serde_json::json!({
+                "input": {
+                    "kind": "subscription_create",
+                    "url": "redacted"
+                }
+            }),
+            Some("1"),
+        );
+        let completion = SubscriptionDownloadCompletion {
+            original: original.clone(),
+            revision: 1,
+            action: SubscriptionDownloadAction::Import {
+                replacement_id: None,
+                label: "fixture".to_owned(),
+                enabled: true,
+                interval_seconds: 900,
+                url,
+            },
+            command: Command::ImportSubmit,
+        };
+        let downloaded = DownloadedSubscription {
+            body: Zeroizing::new(
+                b"vless://secret@valid.example:443?security=tls&sni=valid.example#fixture".to_vec(),
+            ),
+            completion,
+        };
+        let reply = runtime.block_on(host.complete_subscription_download(downloaded));
+        assert!(reply["ok"].as_bool().unwrap(), "{reply}");
+        let subscription = host.state.subscriptions.first().unwrap();
+        let subscription_id = subscription.id.clone();
+        assert_eq!(subscription.node_count, 1);
+        assert!(subscription.last_refresh_at.is_some());
+        assert_eq!(host.snapshot.as_snapshot().revision.get(), 2);
+
+        let refresh_original = request(
+            Command::SubscriptionRefresh,
+            serde_json::json!({"id": subscription_id}),
+            Some("2"),
+        );
+        let refresh = DownloadedSubscription {
+            body: Zeroizing::new(
+                b"vless://secret@second.example:443?security=tls&sni=second.example#second"
+                    .to_vec(),
+            ),
+            completion: SubscriptionDownloadCompletion {
+                original: refresh_original,
+                revision: 2,
+                action: SubscriptionDownloadAction::Refresh {
+                    id: subscription_id,
+                },
+                command: Command::SubscriptionRefresh,
+            },
+        };
+        let reply = runtime.block_on(host.complete_subscription_download(refresh));
+        assert!(reply["ok"].as_bool().unwrap(), "{reply}");
+        assert_eq!(host.state.subscriptions[0].node_count, 1);
+        assert!(host.state.subscriptions[0].last_refresh_at.is_some());
+        assert_eq!(host.snapshot.as_snapshot().revision.get(), 3);
     }
 }

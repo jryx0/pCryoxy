@@ -23,8 +23,7 @@ pub struct WindowsMessageBoxConfirmation;
 impl ConfirmationBackend for WindowsMessageBoxConfirmation {
     fn confirm(&self, prompt: ConfirmationPrompt) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
-            MessageBoxW,
+            MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
         };
 
         let detail = format!(
@@ -50,8 +49,15 @@ impl ConfirmationBackend for WindowsMessageBoxConfirmation {
                 MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
             )
         };
-        result == IDYES
+        is_ok_cancel_accepted(result)
     }
+}
+
+#[cfg(windows)]
+const fn is_ok_cancel_accepted(result: i32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IDOK;
+
+    result == IDOK
 }
 
 #[cfg(test)]
@@ -67,6 +73,17 @@ impl ConfirmationBackend for TestConfirmation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn ok_cancel_accepts_only_idok() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDOK, IDYES};
+
+        assert!(is_ok_cancel_accepted(IDOK));
+        assert!(!is_ok_cancel_accepted(IDCANCEL));
+        assert!(!is_ok_cancel_accepted(IDYES));
+        assert!(!is_ok_cancel_accepted(0));
+    }
 
     #[test]
     fn non_interactive_confirmation_is_injected() {

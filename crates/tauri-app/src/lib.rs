@@ -4,7 +4,8 @@ mod desktop {
 
     use plugin_sdk::public_dto::{Command, EVENT_NAME};
     use runtime_host::{
-        HostConfig, HostPaths, WindowsMessageBoxConfirmation, WindowsRegistryProxy, open_windows,
+        ConfirmationBackend, HostConfig, HostPaths, WindowsMessageBoxConfirmation,
+        WindowsRegistryProxy, open_windows,
     };
     use serde_json::Value;
     use tauri::{AppHandle, Emitter, Manager, State};
@@ -18,26 +19,79 @@ mod desktop {
         host: Arc<Mutex<Host>>,
     }
 
+    fn emit_events(app: &AppHandle, events: Vec<plugin_sdk::public_dto::AppEvent>) {
+        for event in events {
+            if let Ok(event) = serde_json::to_value(event) {
+                let _ = app.emit(EVENT_NAME, event);
+            }
+        }
+    }
+
+    async fn dispatch_and_emit(
+        app: &AppHandle,
+        state: &State<'_, DesktopState>,
+        command: Command,
+        request: Value,
+    ) -> Value {
+        let (reply, events) = {
+            let mut host = state.host.lock().await;
+            let reply = host.dispatch(command, request).await;
+            (reply, host.drain_events())
+        };
+        emit_events(app, events);
+        reply
+    }
+
+    async fn dispatch_subscription_and_emit(
+        app: &AppHandle,
+        state: &State<'_, DesktopState>,
+        command: Command,
+        request: Value,
+    ) -> Value {
+        let prepared = {
+            let mut host = state.host.lock().await;
+            host.prepare_subscription_download(command, request)
+        };
+        let (cached, pending) = match prepared {
+            Ok(prepared) => prepared,
+            Err(reply) => return reply,
+        };
+        if let Some(reply) = cached {
+            return reply;
+        }
+        let pending =
+            pending.expect("subscription preparation must produce work or a cached reply");
+        let downloaded = pending.download().await;
+        let (reply, events) = {
+            let mut host = state.host.lock().await;
+            let reply = match downloaded {
+                Ok(downloaded) => host.complete_subscription_download(downloaded).await,
+                Err(failure) => {
+                    let (completion, code) = *failure;
+                    host.complete_subscription_error(completion, code)
+                }
+            };
+            (reply, host.drain_events())
+        };
+        emit_events(app, events);
+        reply
+    }
+
     macro_rules! public_command {
         ($function:ident, $command:ident) => {
             #[tauri::command]
             async fn $function(
+                app: AppHandle,
                 state: State<'_, DesktopState>,
                 request: Value,
             ) -> Result<Value, String> {
-                Ok(state
-                    .host
-                    .lock()
-                    .await
-                    .dispatch(Command::$command, request)
-                    .await)
+                Ok(dispatch_and_emit(&app, &state, Command::$command, request).await)
             }
         };
     }
 
     public_command!(app_snapshot, AppSnapshot);
     public_command!(nodes_list, NodesList);
-    public_command!(import_submit, ImportSubmit);
     public_command!(import_from_file, ImportFromFile);
     public_command!(conflicts_list, ConflictsList);
     public_command!(conflict_resolve, ConflictResolve);
@@ -45,7 +99,6 @@ mod desktop {
     public_command!(nodes_remove, NodesRemove);
     public_command!(subscriptions_list, SubscriptionsList);
     public_command!(subscription_settings_set, SubscriptionSettingsSet);
-    public_command!(subscription_refresh, SubscriptionRefresh);
     public_command!(groups_list, GroupsList);
     public_command!(group_upsert, GroupUpsert);
     public_command!(group_remove, GroupRemove);
@@ -59,9 +112,70 @@ mod desktop {
     public_command!(core_rollback, CoreRollback);
     public_command!(operation_get, OperationGet);
     public_command!(operation_cancel, OperationCancel);
-    public_command!(confirmation_open, ConfirmationOpen);
     public_command!(events_open, EventsOpen);
     public_command!(events_close, EventsClose);
+
+    #[tauri::command]
+    async fn import_submit(
+        app: AppHandle,
+        state: State<'_, DesktopState>,
+        request: Value,
+    ) -> Result<Value, String> {
+        if matches!(
+            request
+                .pointer("/payload/input/kind")
+                .and_then(Value::as_str),
+            Some("subscription_create" | "subscription_url_replace")
+        ) {
+            Ok(dispatch_subscription_and_emit(&app, &state, Command::ImportSubmit, request).await)
+        } else {
+            Ok(dispatch_and_emit(&app, &state, Command::ImportSubmit, request).await)
+        }
+    }
+
+    #[tauri::command]
+    async fn subscription_refresh(
+        app: AppHandle,
+        state: State<'_, DesktopState>,
+        request: Value,
+    ) -> Result<Value, String> {
+        Ok(
+            dispatch_subscription_and_emit(&app, &state, Command::SubscriptionRefresh, request)
+                .await,
+        )
+    }
+
+    #[tauri::command]
+    async fn confirmation_open(
+        app: AppHandle,
+        state: State<'_, DesktopState>,
+        request: Value,
+    ) -> Result<Value, String> {
+        let prepared = {
+            let mut host = state.host.lock().await;
+            host.prepare_confirmation(request)
+        };
+        let (cached, pending) = match prepared {
+            Ok(prepared) => prepared,
+            Err(reply) => return Ok(reply),
+        };
+        if let Some(reply) = cached {
+            return Ok(reply);
+        }
+        let pending = pending.ok_or_else(|| "confirmation_prepare_failed".to_owned())?;
+        let (prompt, completion) = pending.into_parts();
+        let accepted =
+            tokio::task::spawn_blocking(move || WindowsMessageBoxConfirmation.confirm(prompt))
+                .await
+                .map_err(|_| "confirmation_task_failed".to_owned())?;
+        let (reply, events) = {
+            let mut host = state.host.lock().await;
+            let reply = host.complete_confirmation(completion, accepted);
+            (reply, host.drain_events())
+        };
+        emit_events(&app, events);
+        Ok(reply)
+    }
 
     #[tauri::command]
     async fn __pcryoxy_import_stage_file(
@@ -93,19 +207,22 @@ mod desktop {
                 return;
             };
             let host = Arc::clone(&state.host);
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.tick().await;
+            let mut ticks = 0u8;
             loop {
                 interval.tick().await;
+                ticks = ticks.wrapping_add(1);
                 let events = {
                     let mut host = host.lock().await;
-                    let _ = host.probe_tick().await;
+                    host.traffic_tick().await;
+                    if ticks == 15 {
+                        ticks = 0;
+                        let _ = host.probe_tick().await;
+                    }
                     host.drain_events()
                 };
-                for event in events {
-                    if let Ok(event) = serde_json::to_value(event) {
-                        let _ = app.emit(EVENT_NAME, event);
-                    }
-                }
+                emit_events(&app, events);
             }
         });
     }
