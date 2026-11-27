@@ -463,6 +463,7 @@ name = "core-ir"
 version = "0.1.0"
 dependencies = [
  "idna",
+ "zeroize",
 ]
 
 [[package]]
@@ -2400,8 +2401,13 @@ dependencies = [
 name = "pcryoxy-app"
 version = "0.1.0"
 dependencies = [
+ "plugin-sdk",
+ "runtime-host",
+ "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2892,6 +2898,25 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "runtime-host"
+version = "0.1.0"
+dependencies = [
+ "core-ir",
+ "engine-scheduler",
+ "getrandom 0.4.3",
+ "plugin-sdk",
+ "plugin-xray",
+ "protocol-parser",
+ "secure-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

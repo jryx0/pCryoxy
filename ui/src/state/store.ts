@@ -6,6 +6,7 @@ import { createStore, reconcile } from "solid-js/store";
 import { ApiClient, type ConfirmationPromptContext } from "../api/client";
 import type { DriverKind, Result } from "../api/contract";
 import { errorText } from "../api/errors";
+import { tauriAvailable } from "../api/tauri";
 import type {
   ApiError,
   AppEvent,
@@ -72,7 +73,8 @@ applyThemeAttr(initialTheme);
 
 const [activeTab, setActiveTab] = createSignal<NavTab>("nodes");
 const [theme, setThemeSignal] = createSignal<ThemeMode>(initialTheme);
-const [driverKind, setDriverKind] = createSignal<DriverKind>("mock");
+const initialDriver: DriverKind = tauriAvailable() ? "tauri" : "mock";
+const [driverKind, setDriverKind] = createSignal<DriverKind>(initialDriver);
 const [httpBase, setHttpBase] = createSignal<string>("http://127.0.0.1:8080");
 const [driverBanner, setDriverBanner] = createSignal<{ driver: DriverKind; detail: string } | null>(null);
 const [scenario, setScenario] = createSignal<ScenarioId>("running");
@@ -153,13 +155,12 @@ async function refreshLists(): Promise<void> {
   if (refreshInFlight) return;
   refreshInFlight = true;
   try {
-    const [snapRes, allNodes, subsRes, groupsRes, rulesRes, conflictsRes] = await Promise.all([
+    const [snapRes, allNodes, subsRes, groupsRes, rulesRes] = await Promise.all([
       apiClient.call("app_snapshot", {}),
       fetchAllNodes(),
       apiClient.call("subscriptions_list", {}),
       apiClient.call("groups_list", {}),
       apiClient.call("rules_get", {}),
-      apiClient.call("conflicts_list", { operationId: "" }),
     ]);
 
     const mock = apiClient.getMockDriver();
@@ -172,7 +173,6 @@ async function refreshLists(): Promise<void> {
       if (subsRes.ok) setSubscriptions(reconcile(subsRes.value.items));
       if (groupsRes.ok) setGroups(reconcile(groupsRes.value.items));
       if (rulesRes.ok) setRules(reconcile(rulesRes.value.rules));
-      if (conflictsRes.ok) setConflicts(reconcile(conflictsRes.value.items));
       if (mock) {
         setScenario(mock.getScenario());
         setRollbackVersions(mock.getRollbackVersions());
@@ -274,7 +274,7 @@ export const apiClient = new ApiClient(
       pushToast("warn", `${driver.toUpperCase()} 通道暂不可用，可一键切回交互沙盒模式。`);
     },
   },
-  "mock",
+  initialDriver,
 );
 
 apiClient.setConfirmationHandler(

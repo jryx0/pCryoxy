@@ -42,8 +42,7 @@ export function HeaderBar() {
 
   const handleSelectMode = (nextMode: ConnectionMode) => {
     if (nextMode === mode() && phase() === "ready") return;
-    const action = phase() === "stopped" || phase() === "failed" ? "start" : "start";
-    void store.setRuntime(action, nextMode);
+    void store.setRuntime("start", nextMode);
   };
 
   return (

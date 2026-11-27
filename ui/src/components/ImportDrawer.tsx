@@ -1,6 +1,7 @@
 import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { uuidV4 } from "../api/contract";
 import { errorText } from "../api/errors";
+import { stageImportFile } from "../api/tauri";
 import { CONFLICT_SAMPLE, SAMPLE_LINKS } from "../api/mock/scenarios";
 import { store } from "../state/store";
 
@@ -68,7 +69,14 @@ export function ImportDrawer(props: ImportDrawerProps) {
     }
     setSubmitting(true);
     setErrorMsg(null);
-    const ticket = `file-ticket-${uuidV4()}`;
+    const ticket = store.driverKind() === "tauri"
+      ? await stageImportFile(file).catch(() => "")
+      : `file-ticket-${uuidV4()}`;
+    if (!ticket) {
+      setSubmitting(false);
+      setErrorMsg("无法创建一次性导入票据，请重试。");
+      return;
+    }
     const res = await store.submitImportFromFile(ticket);
     setSubmitting(false);
     if (!res.ok && res.error) {

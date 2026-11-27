@@ -13,8 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::clock::Clock;
 use crate::health::{
-    HealthState, HealthTable, LOWEST_LATENCY_TOLERANCE, MAX_CONCURRENCY, PROBE_PERIOD,
-    PROBE_TIMEOUT,
+    HealthState, HealthTable, LOWEST_LATENCY_TOLERANCE, MAX_CONCURRENCY, ProbePolicy,
 };
 use crate::probe::{ProbeFailure, ProbeResult, ProbeTransport};
 
@@ -94,6 +93,13 @@ pub struct CycleResult {
     pub applied_groups: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HealthObservation {
+    pub node_id: NodeId,
+    pub state: HealthState,
+    pub latency: Option<Duration>,
+}
+
 /// Single-writer scheduling actor. The core remains the only traffic-plane
 /// authority; this type serializes health observations and target decisions.
 pub struct Scheduler<C> {
@@ -103,6 +109,7 @@ pub struct Scheduler<C> {
     prober: Arc<dyn ProbeTransport>,
     clock: Arc<dyn Clock>,
     target_url: Zeroizing<String>,
+    policy: ProbePolicy,
     instance: Option<InstanceKey>,
     config_revision: u64,
     winner: BTreeMap<GroupId, WinnerTarget>,
@@ -124,6 +131,7 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
             prober,
             clock,
             target_url,
+            policy: ProbePolicy::default(),
             instance: None,
             config_revision: 0,
             winner: BTreeMap::new(),
@@ -142,6 +150,45 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
 
     pub fn health_state(&self, node: NodeId) -> Option<HealthState> {
         self.health.get(node).map(|health| health.state())
+    }
+
+    pub fn policy(&self) -> ProbePolicy {
+        self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: ProbePolicy) -> Result<(), CoreError> {
+        if !policy.is_g5_default() {
+            return Err(CoreError::InvalidConfig);
+        }
+        self.policy = policy;
+        Ok(())
+    }
+
+    pub fn health_observations(&self) -> Vec<HealthObservation> {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .as_snapshot()
+                    .nodes
+                    .iter()
+                    .filter_map(|node| {
+                        self.health.get(node.id).map(|health| HealthObservation {
+                            node_id: node.id,
+                            state: health.state(),
+                            latency: health.last_rtt(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn selected_node(&self, group: GroupId) -> Option<NodeId> {
+        match self.winner.get(&group) {
+            Some(WinnerTarget::Node(node)) => Some(*node),
+            Some(WinnerTarget::Reject) | None => None,
+        }
     }
 
     pub async fn start(&mut self, snapshot: ValidatedSnapshot) -> Result<VersionStamp, CoreError> {
@@ -248,10 +295,23 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
             return Err(CoreError::DiskMemoryDiverged);
         }
         let now = self.clock.now();
-        let due: BTreeSet<NodeId> = self.health.due(now).collect();
+        let due: Vec<NodeId> = self.health.due_after(now, self.policy.period).collect();
+        self.probe_nodes(due).await
+    }
+
+    pub async fn probe_round_for(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+    ) -> Result<CycleResult, CoreError> {
+        self.probe_nodes(nodes.into_iter().collect()).await
+    }
+
+    async fn probe_nodes(&mut self, due: Vec<NodeId>) -> Result<CycleResult, CoreError> {
         let mut probed = 0;
-        let due: Vec<NodeId> = due.into_iter().collect();
-        for batch in due.chunks(MAX_CONCURRENCY) {
+        let wanted: BTreeSet<_> = due.into_iter().collect();
+        let timeout = self.policy.timeout;
+        let due: Vec<_> = wanted.into_iter().collect();
+        for batch in due.chunks(self.policy.concurrency) {
             self.core.replace_probe_nodes(batch.to_vec()).await?;
             let mut tasks = JoinSet::new();
             for route in self.core.probe_routes()? {
@@ -260,7 +320,7 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
                 tasks.spawn_blocking(move || {
                     (
                         route.node_id(),
-                        prober.probe(&route, target.as_str(), PROBE_TIMEOUT),
+                        prober.probe(&route, target.as_str(), timeout),
                     )
                 });
             }
@@ -281,7 +341,7 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
     /// task by aborting its join handle; there is no unbounded detached work.
     pub async fn run(&mut self) -> Result<(), CoreError> {
         loop {
-            let next = tokio::time::Instant::now() + PROBE_PERIOD;
+            let next = tokio::time::Instant::now() + self.policy.period;
             self.probe_round().await?;
             tokio::time::sleep_until(next).await;
         }
@@ -502,6 +562,7 @@ mod tests {
             prober: Arc::new(NoopProber),
             clock: Arc::new(FakeClock),
             target_url: Zeroizing::new("http://fixture.invalid".to_owned()),
+            policy: ProbePolicy::default(),
             instance: None,
             config_revision: 0,
             winner: BTreeMap::from([(group.id, WinnerTarget::Node(NodeId(1)))]),
@@ -554,6 +615,7 @@ mod tests {
             prober: Arc::new(NoopProber),
             clock: Arc::new(MonotonicClock::default()),
             target_url: Zeroizing::new("http://fixture.invalid".to_owned()),
+            policy: ProbePolicy::default(),
             instance: None,
             config_revision: 0,
             winner: BTreeMap::from([(group.id, WinnerTarget::Node(NodeId(1)))]),
@@ -779,6 +841,7 @@ mod tests {
             prober: prober.clone(),
             clock: Arc::new(FakeClock),
             target_url: Zeroizing::new("https://probe.invalid/204".to_owned()),
+            policy: ProbePolicy::default(),
             instance: Some(InstanceKey::from(&stamp)),
             config_revision: 1,
             winner: BTreeMap::new(),
@@ -833,6 +896,7 @@ mod tests {
             prober: Arc::new(NoopProber),
             clock: Arc::new(FakeClock),
             target_url: Zeroizing::new("https://fixture.invalid/204".to_owned()),
+            policy: ProbePolicy::default(),
             instance: Some(InstanceKey {
                 instance_id: "instance-1".to_owned(),
                 epoch: 1,
@@ -882,6 +946,7 @@ mod tests {
             prober: Arc::new(NoopProber),
             clock: Arc::new(FakeClock),
             target_url: Zeroizing::new("https://fixture.invalid/204".to_owned()),
+            policy: ProbePolicy::default(),
             instance: Some(InstanceKey {
                 instance_id: "instance-1".to_owned(),
                 epoch: 1,
@@ -942,6 +1007,7 @@ mod tests {
             prober: Arc::new(NoopProber),
             clock: Arc::new(FakeClock),
             target_url: Zeroizing::new("https://fixture.invalid/204".to_owned()),
+            policy: ProbePolicy::default(),
             instance: Some(InstanceKey {
                 instance_id: "instance-1".to_owned(),
                 epoch: 1,

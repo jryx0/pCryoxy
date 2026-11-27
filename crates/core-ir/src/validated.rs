@@ -2,18 +2,20 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU64};
 
+use zeroize::Zeroizing;
+
 use crate::group::{GroupId, Member, ProxyGroup};
 use crate::node::{
     CongestionControl, CredentialId, DisplayName, Endpoint, FinalMaskOption, Fingerprint,
     FragmentPackets, Hysteria2Options, InputFieldError, LinkOptions, MaskRange,
-    MasqueAuthentication, MasqueOptions, Node, NodeId, NodeState, NoisePacket, NoiseSegment,
-    Protocol, ProtocolOptions, RealityOptions, SecretRef, Security, SecurityOptions,
-    ShadowsocksCipher, ShadowsocksOptions, SudokuMask, TlsOptions, Transport, TransportOptions,
-    VlessEncryption, VlessFlow, VlessOptions, VmessCipher, VmessOptions, WireGuardOptions,
-    XHttpMode,
+    MasqueAuthentication, MasqueOptions, Node, NodeId, NodeState, NoiseItem, NoisePacket,
+    NoiseSegment, Protocol, ProtocolOptions, RealityOptions, SecretRef, Security, SecurityOptions,
+    ShadowsocksCipher, ShadowsocksOptions, SudokuAscii, SudokuMask, TlsOptions, Transport,
+    TransportOptions, VlessEncryption, VlessFlow, VlessOptions, VmessCipher, VmessOptions,
+    WireGuardConfig, WireGuardOptions, WireGuardPeer, XHttpMode, XmcProfile,
 };
 use crate::routing::{
-    Action, DomainMatch, IpMatch, Network, PortRange, RoutingRule, RuleId, SniffProtocol,
+    Action, DomainMatch, IpCidr, IpMatch, Network, PortRange, RoutingRule, RuleId, SniffProtocol,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -41,6 +43,7 @@ impl ValidatedSnapshot {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct StoredSnapshot {
     schema_version: Option<u32>,
     revision: u64,
@@ -50,6 +53,19 @@ pub struct StoredSnapshot {
 }
 
 impl StoredSnapshot {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, InputError> {
+        let mut writer = WireWriter::new();
+        self.write(&mut writer)?;
+        Ok(Zeroizing::new(writer.into_bytes()))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, InputError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::read(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+
     pub const fn schema_version(&self) -> Option<u32> {
         self.schema_version
     }
@@ -100,6 +116,354 @@ impl StoredSnapshot {
     }
 }
 
+const SNAPSHOT_MAGIC: &[u8; 8] = b"PCRYIR01";
+const SNAPSHOT_SCHEMA: u8 = 1;
+const CODEC_MAX_BYTES: usize = 16 * 1024 * 1024;
+const CODEC_MAX_ITEMS: usize = 1 << 20;
+
+struct WireWriter(Vec<u8>);
+
+impl WireWriter {
+    fn new() -> Self {
+        let mut value = Vec::with_capacity(1024);
+        value.extend_from_slice(SNAPSHOT_MAGIC);
+        value.push(SNAPSHOT_SCHEMA);
+        Self(value)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), InputError> {
+        if bytes.len() > CODEC_MAX_ITEMS {
+            return Err(InputError::InvalidStoredData);
+        }
+        self.u32(u32::try_from(bytes.len()).map_err(|_| InputError::InvalidStoredData)?);
+        self.0.extend_from_slice(bytes);
+        self.bound()
+    }
+
+    fn string(&mut self, value: &str) -> Result<(), InputError> {
+        self.bytes(value.as_bytes())
+    }
+
+    fn strings(&mut self, values: &[String]) -> Result<(), InputError> {
+        self.items(values, |writer, value| writer.string(value))
+    }
+
+    fn byte(&mut self, value: u8) {
+        self.0.push(value);
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.byte(u8::from(value));
+    }
+
+    fn u16(&mut self, value: u16) {
+        self.0.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.0.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.0.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn option<T>(
+        &mut self,
+        value: &Option<T>,
+        encode: impl FnOnce(&mut Self, &T) -> Result<(), InputError>,
+    ) -> Result<(), InputError> {
+        match value {
+            Some(value) => {
+                self.bool(true);
+                encode(self, value)
+            }
+            None => {
+                self.bool(false);
+                Ok(())
+            }
+        }
+    }
+
+    fn items<T>(
+        &mut self,
+        values: &[T],
+        encode: impl Fn(&mut Self, &T) -> Result<(), InputError>,
+    ) -> Result<(), InputError> {
+        self.u32(u32::try_from(values.len()).map_err(|_| InputError::InvalidStoredData)?);
+        for value in values {
+            encode(self, value)?;
+        }
+        self.bound()
+    }
+
+    fn ip(&mut self, value: &std::net::IpAddr) {
+        match value {
+            std::net::IpAddr::V4(value) => {
+                self.byte(4);
+                self.0.extend_from_slice(&value.octets());
+            }
+            std::net::IpAddr::V6(value) => {
+                self.byte(6);
+                self.0.extend_from_slice(&value.octets());
+            }
+        }
+    }
+
+    fn bound(&self) -> Result<(), InputError> {
+        (self.0.len() <= CODEC_MAX_BYTES)
+            .then_some(())
+            .ok_or(InputError::InvalidStoredData)
+    }
+}
+
+struct WireReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn finish(&self) -> Result<(), InputError> {
+        (self.offset == self.bytes.len())
+            .then_some(())
+            .ok_or(InputError::InvalidStoredData)
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], InputError> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or(InputError::InvalidStoredData)?;
+        let value = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or(InputError::InvalidStoredData)?;
+        self.offset = end;
+        Ok(value)
+    }
+
+    fn byte(&mut self) -> Result<u8, InputError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Result<bool, InputError> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+
+    fn u16(&mut self) -> Result<u16, InputError> {
+        Ok(u16::from_be_bytes(
+            self.take(2)?
+                .try_into()
+                .map_err(|_| InputError::InvalidStoredData)?,
+        ))
+    }
+
+    fn u32(&mut self) -> Result<u32, InputError> {
+        Ok(u32::from_be_bytes(
+            self.take(4)?
+                .try_into()
+                .map_err(|_| InputError::InvalidStoredData)?,
+        ))
+    }
+
+    fn u64(&mut self) -> Result<u64, InputError> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?
+                .try_into()
+                .map_err(|_| InputError::InvalidStoredData)?,
+        ))
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], InputError> {
+        let length = self.u32()? as usize;
+        if length > CODEC_MAX_ITEMS {
+            return Err(InputError::InvalidStoredData);
+        }
+        self.take(length)
+    }
+
+    fn string(&mut self) -> Result<String, InputError> {
+        std::str::from_utf8(self.bytes()?)
+            .map(str::to_owned)
+            .map_err(|_| InputError::InvalidStoredData)
+    }
+
+    fn strings(&mut self) -> Result<Vec<String>, InputError> {
+        self.items(Self::string)
+    }
+
+    fn option<T>(
+        &mut self,
+        decode: impl FnOnce(&mut Self) -> Result<T, InputError>,
+    ) -> Result<Option<T>, InputError> {
+        if self.bool()? {
+            decode(self).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn items<T>(
+        &mut self,
+        decode: impl Fn(&mut Self) -> Result<T, InputError>,
+    ) -> Result<Vec<T>, InputError> {
+        let length = self.u32()? as usize;
+        if length > CODEC_MAX_ITEMS {
+            return Err(InputError::InvalidStoredData);
+        }
+        let mut values = Vec::with_capacity(length.min(1024));
+        for _ in 0..length {
+            values.push(decode(self)?);
+        }
+        Ok(values)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], InputError> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| InputError::InvalidStoredData)
+    }
+
+    fn ip(&mut self) -> Result<std::net::IpAddr, InputError> {
+        match self.byte()? {
+            4 => Ok(std::net::Ipv4Addr::from(self.array::<4>()?).into()),
+            6 => Ok(std::net::Ipv6Addr::from(self.array::<16>()?).into()),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+}
+
+fn tag<T>(values: &[T], value: &T) -> Result<u8, InputError>
+where
+    T: PartialEq + Eq,
+{
+    u8::try_from(
+        values
+            .iter()
+            .position(|candidate| candidate == value)
+            .ok_or(InputError::InvalidStoredData)?,
+    )
+    .map_err(|_| InputError::InvalidStoredData)
+}
+
+fn from_tag<T: Copy>(values: &[T], value: u8) -> Result<T, InputError> {
+    values
+        .get(value as usize)
+        .copied()
+        .ok_or(InputError::InvalidStoredData)
+}
+
+fn write_u64(writer: &mut WireWriter, value: u64) {
+    writer.u64(value);
+}
+
+fn write_congestion(writer: &mut WireWriter, value: &CongestionControl) -> Result<(), InputError> {
+    writer.byte(tag(
+        &[
+            CongestionControl::Cubic,
+            CongestionControl::Bbr,
+            CongestionControl::Brutal,
+        ],
+        value,
+    )?);
+    Ok(())
+}
+
+fn read_congestion(reader: &mut WireReader<'_>) -> Result<CongestionControl, InputError> {
+    from_tag(
+        &[
+            CongestionControl::Cubic,
+            CongestionControl::Bbr,
+            CongestionControl::Brutal,
+        ],
+        reader.byte()?,
+    )
+}
+
+fn write_cidr(writer: &mut WireWriter, value: &IpCidr) -> Result<(), InputError> {
+    writer.ip(&value.network());
+    writer.byte(value.prefix_len());
+    Ok(())
+}
+
+fn read_cidr(reader: &mut WireReader<'_>) -> Result<IpCidr, InputError> {
+    let network = reader.ip()?;
+    let prefix = reader.byte()?;
+    IpCidr::new(network, prefix).map_err(|_| InputError::InvalidStoredData)
+}
+
+fn write_wireguard_peer(writer: &mut WireWriter, peer: &WireGuardPeer) -> Result<(), InputError> {
+    writer.0.extend_from_slice(&peer.public_key);
+    writer.string(peer.endpoint.address())?;
+    writer.u16(peer.endpoint.port().get());
+    writer.items(&peer.allowed_ips, write_cidr)?;
+    writer.option(&peer.preshared_key, |writer, value| {
+        writer.u64(value.0);
+        Ok(())
+    })?;
+    writer.u16(peer.keep_alive_seconds);
+    Ok(())
+}
+
+fn read_wireguard_peer(reader: &mut WireReader<'_>) -> Result<WireGuardPeer, InputError> {
+    Ok(WireGuardPeer {
+        public_key: reader.array()?,
+        endpoint: {
+            let address = reader.string()?;
+            let port = reader.u16()?;
+            Endpoint::new(address, port).map_err(|_| InputError::InvalidStoredData)?
+        },
+        allowed_ips: reader.items(read_cidr)?,
+        preshared_key: reader.option(|reader| reader.u64().map(SecretRef))?,
+        keep_alive_seconds: reader.u16()?,
+    })
+}
+
+impl StoredSnapshot {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        writer.option(&self.schema_version, |writer, value| {
+            writer.u32(*value);
+            Ok(())
+        })?;
+        writer.u64(self.revision);
+        writer.items(&self.nodes, |writer, value| value.write(writer))?;
+        writer.items(&self.groups, |writer, value| value.write(writer))?;
+        writer.items(&self.rules, |writer, value| value.write(writer))?;
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        if reader.take(SNAPSHOT_MAGIC.len())? != SNAPSHOT_MAGIC || reader.byte()? != SNAPSHOT_SCHEMA
+        {
+            return Err(InputError::InvalidStoredData);
+        }
+        let value = Self {
+            schema_version: reader.option(WireReader::u32)?,
+            revision: reader.u64()?,
+            nodes: reader.items(StoredNode::read)?,
+            groups: reader.items(StoredGroup::read)?,
+            rules: reader.items(StoredRule::read)?,
+        };
+        match value.schema_version {
+            None | Some(1) => Ok(value),
+            Some(_) => Err(InputError::InvalidStoredData),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
 struct StoredNode {
     id: u64,
     display_name: String,
@@ -133,6 +497,77 @@ impl From<&Node> for StoredNode {
 }
 
 impl StoredNode {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        writer.u64(self.id);
+        writer.string(&self.display_name)?;
+        writer.string(&self.endpoint_address)?;
+        writer.u16(self.endpoint_port);
+        writer.byte(tag(
+            &[
+                Protocol::Vless,
+                Protocol::Vmess,
+                Protocol::Trojan,
+                Protocol::Shadowsocks,
+                Protocol::Hysteria2,
+                Protocol::WireGuard,
+                Protocol::Masque,
+            ],
+            &self.protocol,
+        )?);
+        self.options.write(writer)?;
+        writer.u64(self.credentials);
+        writer.0.extend_from_slice(&self.credential_id);
+        self.link.write(writer)?;
+        writer.0.extend_from_slice(&self.fingerprint);
+        writer.byte(tag(
+            &[
+                NodeState::Unknown,
+                NodeState::Active,
+                NodeState::Degraded,
+                NodeState::Isolated,
+                NodeState::Recovering,
+            ],
+            &self.state,
+        )?);
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        Ok(Self {
+            id: reader.u64()?,
+            display_name: reader.string()?,
+            endpoint_address: reader.string()?,
+            endpoint_port: reader.u16()?,
+            protocol: from_tag(
+                &[
+                    Protocol::Vless,
+                    Protocol::Vmess,
+                    Protocol::Trojan,
+                    Protocol::Shadowsocks,
+                    Protocol::Hysteria2,
+                    Protocol::WireGuard,
+                    Protocol::Masque,
+                ],
+                reader.byte()?,
+            )?,
+            options: StoredProtocolOptions::read(reader)?,
+            credentials: reader.u64()?,
+            credential_id: reader.array()?,
+            link: StoredLink::read(reader)?,
+            fingerprint: reader.array()?,
+            state: from_tag(
+                &[
+                    NodeState::Unknown,
+                    NodeState::Active,
+                    NodeState::Degraded,
+                    NodeState::Isolated,
+                    NodeState::Recovering,
+                ],
+                reader.byte()?,
+            )?,
+        })
+    }
+
     fn restore(&self) -> Result<Node, InputError> {
         if matches!(
             self.options,
@@ -163,6 +598,7 @@ impl StoredNode {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum StoredProtocolOptions {
     Vless {
         flow: VlessFlow,
@@ -230,6 +666,173 @@ impl From<&ProtocolOptions> for StoredProtocolOptions {
 }
 
 impl StoredProtocolOptions {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        match self {
+            Self::Vless { flow, encryption } => {
+                writer.byte(0);
+                writer.byte(tag(&[VlessFlow::None, VlessFlow::XtlsRprxVision], flow)?);
+                encryption.write(writer)?;
+            }
+            Self::Vmess { alter_id, cipher } => {
+                writer.byte(1);
+                writer.u16(*alter_id);
+                writer.byte(tag(
+                    &[
+                        VmessCipher::Auto,
+                        VmessCipher::Aes128Gcm,
+                        VmessCipher::Chacha20Poly1305,
+                        VmessCipher::Zero,
+                    ],
+                    cipher,
+                )?);
+            }
+            Self::Trojan => writer.byte(2),
+            Self::Shadowsocks { cipher } => {
+                writer.byte(3);
+                writer.byte(tag(
+                    &[
+                        ShadowsocksCipher::Aes128Gcm,
+                        ShadowsocksCipher::Aes256Gcm,
+                        ShadowsocksCipher::Chacha20Poly1305,
+                        ShadowsocksCipher::Ss2022Blake3Aes128Gcm,
+                        ShadowsocksCipher::Ss2022Blake3Aes256Gcm,
+                        ShadowsocksCipher::Ss2022Blake3Chacha20Poly1305,
+                    ],
+                    cipher,
+                )?);
+            }
+            Self::Hysteria2 {
+                congestion_control,
+                hop_interval_seconds,
+            } => {
+                writer.byte(4);
+                write_congestion(writer, congestion_control)?;
+                writer.option(hop_interval_seconds, |writer, value| {
+                    writer.u16(*value);
+                    Ok(())
+                })?;
+            }
+            Self::WireGuard { peers, reserved } => {
+                writer.byte(5);
+                writer.items(peers, |writer, peer| {
+                    writer.ip(peer);
+                    Ok(())
+                })?;
+                writer.option(reserved, |writer, bytes| {
+                    writer.0.extend_from_slice(bytes);
+                    Ok(())
+                })?;
+            }
+            Self::WireGuardV1(options) => {
+                writer.byte(6);
+                let config = options.config().ok_or(InputError::InvalidStoredData)?;
+                write_u64(writer, config.private_key.0);
+                writer.items(&config.addresses, write_cidr)?;
+                writer.items(&config.peers, write_wireguard_peer)?;
+                writer.option(&config.mtu, |writer, value| {
+                    writer.u16(*value);
+                    Ok(())
+                })?;
+                writer.option(&config.reserved, |writer, bytes| {
+                    writer.0.extend_from_slice(bytes);
+                    Ok(())
+                })?;
+            }
+            Self::Masque { congestion_control } => {
+                writer.byte(7);
+                write_congestion(writer, congestion_control)?;
+            }
+            Self::MasqueV1(options) => {
+                writer.byte(8);
+                write_congestion(writer, &options.congestion_control)?;
+                match options.authentication {
+                    MasqueAuthentication::Legacy => writer.byte(0),
+                    MasqueAuthentication::Basic { user, pass } => {
+                        writer.byte(1);
+                        writer.u64(user.0);
+                        writer.u64(pass.0);
+                    }
+                }
+                writer.items(&options.remote_dns, |writer, ip| {
+                    writer.ip(ip);
+                    Ok(())
+                })?;
+            }
+        }
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        match reader.byte()? {
+            0 => Ok(Self::Vless {
+                flow: from_tag(
+                    &[VlessFlow::None, VlessFlow::XtlsRprxVision],
+                    reader.byte()?,
+                )?,
+                encryption: StoredVlessEncryption::read(reader)?,
+            }),
+            1 => Ok(Self::Vmess {
+                alter_id: reader.u16()?,
+                cipher: from_tag(
+                    &[
+                        VmessCipher::Auto,
+                        VmessCipher::Aes128Gcm,
+                        VmessCipher::Chacha20Poly1305,
+                        VmessCipher::Zero,
+                    ],
+                    reader.byte()?,
+                )?,
+            }),
+            2 => Ok(Self::Trojan),
+            3 => Ok(Self::Shadowsocks {
+                cipher: from_tag(
+                    &[
+                        ShadowsocksCipher::Aes128Gcm,
+                        ShadowsocksCipher::Aes256Gcm,
+                        ShadowsocksCipher::Chacha20Poly1305,
+                        ShadowsocksCipher::Ss2022Blake3Aes128Gcm,
+                        ShadowsocksCipher::Ss2022Blake3Aes256Gcm,
+                        ShadowsocksCipher::Ss2022Blake3Chacha20Poly1305,
+                    ],
+                    reader.byte()?,
+                )?,
+            }),
+            4 => Ok(Self::Hysteria2 {
+                congestion_control: read_congestion(reader)?,
+                hop_interval_seconds: reader.option(WireReader::u16)?,
+            }),
+            5 => Ok(Self::WireGuard {
+                peers: reader.items(WireReader::ip)?,
+                reserved: reader.option(WireReader::array::<3>)?,
+            }),
+            6 => Ok(Self::WireGuardV1(WireGuardOptions::configured(
+                WireGuardConfig {
+                    private_key: SecretRef(reader.u64()?),
+                    addresses: reader.items(read_cidr)?,
+                    peers: reader.items(read_wireguard_peer)?,
+                    mtu: reader.option(WireReader::u16)?,
+                    reserved: reader.option(WireReader::array::<3>)?,
+                },
+            ))),
+            7 => Ok(Self::Masque {
+                congestion_control: read_congestion(reader)?,
+            }),
+            8 => Ok(Self::MasqueV1(MasqueOptions {
+                congestion_control: read_congestion(reader)?,
+                authentication: match reader.byte()? {
+                    0 => MasqueAuthentication::Legacy,
+                    1 => MasqueAuthentication::Basic {
+                        user: SecretRef(reader.u64()?),
+                        pass: SecretRef(reader.u64()?),
+                    },
+                    _ => return Err(InputError::InvalidStoredData),
+                },
+                remote_dns: reader.items(WireReader::ip)?,
+            })),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+
     fn restore(&self) -> ProtocolOptions {
         match self {
             Self::Vless { flow, encryption } => ProtocolOptions::Vless(VlessOptions {
@@ -265,6 +868,7 @@ impl StoredProtocolOptions {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum StoredVlessEncryption {
     None,
     Native(String),
@@ -280,6 +884,25 @@ impl From<&VlessEncryption> for StoredVlessEncryption {
 }
 
 impl StoredVlessEncryption {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        match self {
+            Self::None => writer.byte(0),
+            Self::Native(value) => {
+                writer.byte(1);
+                writer.string(value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        match reader.byte()? {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Native(reader.string()?)),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+
     fn restore(&self) -> VlessEncryption {
         match self {
             Self::None => VlessEncryption::None,
@@ -288,6 +911,7 @@ impl StoredVlessEncryption {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct StoredLink {
     transport: Transport,
     security: Security,
@@ -316,6 +940,61 @@ impl From<&LinkOptions> for StoredLink {
 }
 
 impl StoredLink {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        writer.byte(tag(
+            &[
+                Transport::Raw,
+                Transport::XHttp,
+                Transport::WebSocket,
+                Transport::HttpUpgrade,
+                Transport::Grpc,
+                Transport::Quic,
+                Transport::Native,
+            ],
+            &self.transport,
+        )?);
+        writer.byte(tag(
+            &[Security::None, Security::Tls, Security::Reality],
+            &self.security,
+        )?);
+        writer.option(&self.sni, |writer, value| writer.string(value))?;
+        writer.option(&self.path_or_service_name, |writer, value| {
+            writer.string(value)
+        })?;
+        self.transport_options.write(writer)?;
+        self.security_options.write(writer)?;
+        writer.option(&self.final_mask, |writer, masks| {
+            writer.items(masks, |writer, value| value.write(writer))
+        })?;
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        Ok(Self {
+            transport: from_tag(
+                &[
+                    Transport::Raw,
+                    Transport::XHttp,
+                    Transport::WebSocket,
+                    Transport::HttpUpgrade,
+                    Transport::Grpc,
+                    Transport::Quic,
+                    Transport::Native,
+                ],
+                reader.byte()?,
+            )?,
+            security: from_tag(
+                &[Security::None, Security::Tls, Security::Reality],
+                reader.byte()?,
+            )?,
+            sni: reader.option(WireReader::string)?,
+            path_or_service_name: reader.option(WireReader::string)?,
+            transport_options: StoredTransportOptions::read(reader)?,
+            security_options: StoredSecurityOptions::read(reader)?,
+            final_mask: reader.option(|reader| reader.items(StoredFinalMaskOption::read))?,
+        })
+    }
+
     fn restore(&self) -> LinkOptions {
         LinkOptions {
             transport: self.transport,
@@ -332,6 +1011,7 @@ impl StoredLink {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum StoredTransportOptions {
     Raw,
     XHttp {
@@ -379,6 +1059,76 @@ impl From<&TransportOptions> for StoredTransportOptions {
 }
 
 impl StoredTransportOptions {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        match self {
+            Self::Raw => writer.byte(0),
+            Self::XHttp {
+                mode,
+                keep_alive_period_ms,
+            } => {
+                writer.byte(1);
+                writer.byte(tag(
+                    &[
+                        XHttpMode::Auto,
+                        XHttpMode::PacketUp,
+                        XHttpMode::StreamUp,
+                        XHttpMode::StreamOne,
+                    ],
+                    mode,
+                )?);
+                writer.option(keep_alive_period_ms, |writer, value| {
+                    writer.u32(*value);
+                    Ok(())
+                })?;
+            }
+            Self::WebSocket {
+                max_early_data,
+                early_data_header,
+            } => {
+                writer.byte(2);
+                writer.u32(*max_early_data);
+                writer.option(early_data_header, |writer, value| writer.string(value))?;
+            }
+            Self::HttpUpgrade => writer.byte(3),
+            Self::Grpc { multi_mode } => {
+                writer.byte(4);
+                writer.bool(*multi_mode);
+            }
+            Self::Quic => writer.byte(5),
+            Self::Native => writer.byte(6),
+        }
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        match reader.byte()? {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::XHttp {
+                mode: from_tag(
+                    &[
+                        XHttpMode::Auto,
+                        XHttpMode::PacketUp,
+                        XHttpMode::StreamUp,
+                        XHttpMode::StreamOne,
+                    ],
+                    reader.byte()?,
+                )?,
+                keep_alive_period_ms: reader.option(WireReader::u32)?,
+            }),
+            2 => Ok(Self::WebSocket {
+                max_early_data: reader.u32()?,
+                early_data_header: reader.option(WireReader::string)?,
+            }),
+            3 => Ok(Self::HttpUpgrade),
+            4 => Ok(Self::Grpc {
+                multi_mode: reader.bool()?,
+            }),
+            5 => Ok(Self::Quic),
+            6 => Ok(Self::Native),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+
     fn restore(&self) -> TransportOptions {
         match self {
             Self::Raw => TransportOptions::Raw,
@@ -406,6 +1156,7 @@ impl StoredTransportOptions {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum StoredSecurityOptions {
     None,
     Tls {
@@ -439,6 +1190,50 @@ impl From<&SecurityOptions> for StoredSecurityOptions {
 }
 
 impl StoredSecurityOptions {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        match self {
+            Self::None => writer.byte(0),
+            Self::Tls {
+                alpn,
+                fingerprint,
+                allow_insecure,
+            } => {
+                writer.byte(1);
+                writer.strings(alpn)?;
+                writer.option(fingerprint, |writer, value| writer.string(value))?;
+                writer.bool(*allow_insecure);
+            }
+            Self::Reality {
+                public_key,
+                short_id,
+                spider_x,
+            } => {
+                writer.byte(2);
+                writer.0.extend_from_slice(public_key);
+                writer.bytes(short_id)?;
+                writer.option(spider_x, |writer, value| writer.string(value))?;
+            }
+        }
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        match reader.byte()? {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Tls {
+                alpn: reader.strings()?,
+                fingerprint: reader.option(WireReader::string)?,
+                allow_insecure: reader.bool()?,
+            }),
+            2 => Ok(Self::Reality {
+                public_key: reader.array()?,
+                short_id: reader.bytes()?.to_vec(),
+                spider_x: reader.option(WireReader::string)?,
+            }),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+
     fn restore(&self) -> SecurityOptions {
         match self {
             Self::None => SecurityOptions::None,
@@ -464,6 +1259,7 @@ impl StoredSecurityOptions {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum StoredFinalMaskOption {
     None,
     Header { name: String, value: String },
@@ -484,6 +1280,31 @@ impl From<&FinalMaskOption> for StoredFinalMaskOption {
 }
 
 impl StoredFinalMaskOption {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        match self {
+            Self::None => writer.byte(0),
+            Self::Header { name, value } => {
+                writer.byte(1);
+                writer.string(name)?;
+                writer.string(value)?;
+            }
+            Self::V1(option) => write_final_mask(writer, option)?,
+        }
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        match reader.byte()? {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Header {
+                name: reader.string()?,
+                value: reader.string()?,
+            }),
+            value @ 2..=11 => Ok(Self::V1(read_final_mask(reader, value)?)),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+
     fn restore(&self) -> FinalMaskOption {
         match self {
             Self::None => FinalMaskOption::None,
@@ -496,6 +1317,312 @@ impl StoredFinalMaskOption {
     }
 }
 
+fn write_range(writer: &mut WireWriter, range: MaskRange) -> Result<(), InputError> {
+    writer.0.extend_from_slice(&range.from.to_be_bytes());
+    writer.0.extend_from_slice(&range.to.to_be_bytes());
+    Ok(())
+}
+
+fn read_range(reader: &mut WireReader<'_>) -> Result<MaskRange, InputError> {
+    Ok(MaskRange {
+        from: i32::from_be_bytes(
+            reader
+                .take(4)?
+                .try_into()
+                .map_err(|_| InputError::InvalidStoredData)?,
+        ),
+        to: i32::from_be_bytes(
+            reader
+                .take(4)?
+                .try_into()
+                .map_err(|_| InputError::InvalidStoredData)?,
+        ),
+    })
+}
+
+fn write_fragment_packets(
+    writer: &mut WireWriter,
+    packets: FragmentPackets,
+) -> Result<(), InputError> {
+    match packets {
+        FragmentPackets::All => writer.byte(0),
+        FragmentPackets::TlsHello => writer.byte(1),
+        FragmentPackets::Range { from, to } => {
+            writer.byte(2);
+            writer.0.extend_from_slice(&from.to_be_bytes());
+            writer.0.extend_from_slice(&to.to_be_bytes());
+        }
+    }
+    Ok(())
+}
+
+fn read_fragment_packets(reader: &mut WireReader<'_>) -> Result<FragmentPackets, InputError> {
+    match reader.byte()? {
+        0 => Ok(FragmentPackets::All),
+        1 => Ok(FragmentPackets::TlsHello),
+        2 => Ok(FragmentPackets::Range {
+            from: i64::from_be_bytes(
+                reader
+                    .take(8)?
+                    .try_into()
+                    .map_err(|_| InputError::InvalidStoredData)?,
+            ),
+            to: i64::from_be_bytes(
+                reader
+                    .take(8)?
+                    .try_into()
+                    .map_err(|_| InputError::InvalidStoredData)?,
+            ),
+        }),
+        _ => Err(InputError::InvalidStoredData),
+    }
+}
+
+fn write_sudoku(writer: &mut WireWriter, value: &SudokuMask) -> Result<(), InputError> {
+    writer.u64(value.password.0);
+    writer.byte(tag(
+        &[
+            SudokuAscii::Default,
+            SudokuAscii::Entropy,
+            SudokuAscii::PreferEntropy,
+            SudokuAscii::Ascii,
+            SudokuAscii::PreferAscii,
+        ],
+        &value.ascii,
+    )?);
+    writer.option(&value.custom_table, |writer, bytes| {
+        writer.0.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    writer.byte(value.padding_min);
+    writer.byte(value.padding_max);
+    Ok(())
+}
+
+fn read_sudoku(reader: &mut WireReader<'_>) -> Result<SudokuMask, InputError> {
+    Ok(SudokuMask {
+        password: SecretRef(reader.u64()?),
+        ascii: from_tag(
+            &[
+                SudokuAscii::Default,
+                SudokuAscii::Entropy,
+                SudokuAscii::PreferEntropy,
+                SudokuAscii::Ascii,
+                SudokuAscii::PreferAscii,
+            ],
+            reader.byte()?,
+        )?,
+        custom_table: reader.option(WireReader::array::<8>)?,
+        padding_min: reader.byte()?,
+        padding_max: reader.byte()?,
+    })
+}
+
+fn write_noise_packet(writer: &mut WireWriter, packet: &NoisePacket) -> Result<(), InputError> {
+    match packet {
+        NoisePacket::None => writer.byte(0),
+        NoisePacket::Bytes(value) => {
+            writer.byte(1);
+            writer.bytes(value)?;
+        }
+        NoisePacket::Segments(values) => {
+            writer.byte(2);
+            writer.items(values, write_noise_segment)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_noise_packet(reader: &mut WireReader<'_>) -> Result<NoisePacket, InputError> {
+    match reader.byte()? {
+        0 => Ok(NoisePacket::None),
+        1 => Ok(NoisePacket::Bytes(reader.bytes()?.to_vec())),
+        2 => Ok(NoisePacket::Segments(reader.items(read_noise_segment)?)),
+        _ => Err(InputError::InvalidStoredData),
+    }
+}
+
+fn write_noise_segment(writer: &mut WireWriter, value: &NoiseSegment) -> Result<(), InputError> {
+    match value {
+        NoiseSegment::Bytes(bytes) => {
+            writer.byte(0);
+            writer.bytes(bytes)?;
+        }
+        NoiseSegment::Random(range) => {
+            writer.byte(1);
+            write_range(writer, *range)?;
+        }
+        NoiseSegment::RandomAscii(range) => {
+            writer.byte(2);
+            write_range(writer, *range)?;
+        }
+        NoiseSegment::RandomDigit(range) => {
+            writer.byte(3);
+            write_range(writer, *range)?;
+        }
+        NoiseSegment::Timestamp => writer.byte(4),
+        NoiseSegment::Counter => writer.byte(5),
+        NoiseSegment::Nonce => writer.byte(6),
+    }
+    Ok(())
+}
+
+fn read_noise_segment(reader: &mut WireReader<'_>) -> Result<NoiseSegment, InputError> {
+    match reader.byte()? {
+        0 => Ok(NoiseSegment::Bytes(reader.bytes()?.to_vec())),
+        1 => Ok(NoiseSegment::Random(read_range(reader)?)),
+        2 => Ok(NoiseSegment::RandomAscii(read_range(reader)?)),
+        3 => Ok(NoiseSegment::RandomDigit(read_range(reader)?)),
+        4 => Ok(NoiseSegment::Timestamp),
+        5 => Ok(NoiseSegment::Counter),
+        6 => Ok(NoiseSegment::Nonce),
+        _ => Err(InputError::InvalidStoredData),
+    }
+}
+
+fn write_final_mask(writer: &mut WireWriter, option: &FinalMaskOption) -> Result<(), InputError> {
+    match option {
+        FinalMaskOption::None => writer.byte(0),
+        FinalMaskOption::Header { name, value } => {
+            writer.byte(1);
+            writer.string(name)?;
+            writer.string(value)?;
+        }
+        FinalMaskOption::TcpFragment {
+            packets,
+            length,
+            delay,
+            max_split,
+        } => {
+            writer.byte(2);
+            write_fragment_packets(writer, *packets)?;
+            write_range(writer, *length)?;
+            write_range(writer, *delay)?;
+            write_range(writer, *max_split)?;
+        }
+        FinalMaskOption::TcpSudoku(value) => {
+            writer.byte(3);
+            write_sudoku(writer, value)?;
+        }
+        FinalMaskOption::TcpXmc {
+            password,
+            hostname,
+            profiles,
+        } => {
+            writer.byte(4);
+            writer.u64(password.0);
+            writer.string(hostname)?;
+            writer.items(profiles, |writer, profile| {
+                writer.string(&profile.username)?;
+                writer.0.extend_from_slice(&profile.uuid);
+                writer.string(&profile.textures_value)?;
+                writer.string(&profile.textures_signature)?;
+                Ok(())
+            })?;
+        }
+        FinalMaskOption::UdpMkcpAes128Gcm { password } => {
+            writer.byte(5);
+            writer.u64(password.0);
+        }
+        FinalMaskOption::UdpMkcpHeader { id, domain } => {
+            writer.byte(6);
+            writer.byte(*id);
+            writer.option(domain, |writer, value| writer.string(value))?;
+        }
+        FinalMaskOption::UdpMkcpOriginal => writer.byte(7),
+        FinalMaskOption::UdpNoise { reset, items } => {
+            writer.byte(8);
+            write_range(writer, *reset)?;
+            writer.items(items, |writer, item| {
+                write_range(writer, item.rand)?;
+                writer.option(&item.rand_range, |writer, range| {
+                    write_range(writer, *range)
+                })?;
+                write_noise_packet(writer, &item.packet)?;
+                write_range(writer, item.delay)
+            })?;
+        }
+        FinalMaskOption::UdpSalamander { password } => {
+            writer.byte(9);
+            writer.u64(password.0);
+        }
+        FinalMaskOption::UdpSalamanderGecko {
+            password,
+            min_packet_size,
+            max_packet_size,
+        } => {
+            writer.byte(10);
+            writer.u64(password.0);
+            writer.u16(*min_packet_size);
+            writer.u16(*max_packet_size);
+        }
+        FinalMaskOption::UdpSudoku(value) => {
+            writer.byte(11);
+            write_sudoku(writer, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_final_mask(reader: &mut WireReader<'_>, tag: u8) -> Result<FinalMaskOption, InputError> {
+    match tag {
+        0 => Ok(FinalMaskOption::None),
+        1 => Ok(FinalMaskOption::Header {
+            name: reader.string()?,
+            value: reader.string()?,
+        }),
+        2 => Ok(FinalMaskOption::TcpFragment {
+            packets: read_fragment_packets(reader)?,
+            length: read_range(reader)?,
+            delay: read_range(reader)?,
+            max_split: read_range(reader)?,
+        }),
+        3 => Ok(FinalMaskOption::TcpSudoku(read_sudoku(reader)?)),
+        4 => Ok(FinalMaskOption::TcpXmc {
+            password: SecretRef(reader.u64()?),
+            hostname: reader.string()?,
+            profiles: reader.items(|reader| {
+                Ok(XmcProfile {
+                    username: reader.string()?,
+                    uuid: reader.array()?,
+                    textures_value: reader.string()?,
+                    textures_signature: reader.string()?,
+                })
+            })?,
+        }),
+        5 => Ok(FinalMaskOption::UdpMkcpAes128Gcm {
+            password: SecretRef(reader.u64()?),
+        }),
+        6 => Ok(FinalMaskOption::UdpMkcpHeader {
+            id: reader.byte()?,
+            domain: reader.option(WireReader::string)?,
+        }),
+        7 => Ok(FinalMaskOption::UdpMkcpOriginal),
+        8 => Ok(FinalMaskOption::UdpNoise {
+            reset: read_range(reader)?,
+            items: reader.items(|reader| {
+                Ok(NoiseItem {
+                    rand: read_range(reader)?,
+                    rand_range: reader.option(read_range)?,
+                    packet: read_noise_packet(reader)?,
+                    delay: read_range(reader)?,
+                })
+            })?,
+        }),
+        9 => Ok(FinalMaskOption::UdpSalamander {
+            password: SecretRef(reader.u64()?),
+        }),
+        10 => Ok(FinalMaskOption::UdpSalamanderGecko {
+            password: SecretRef(reader.u64()?),
+            min_packet_size: reader.u16()?,
+            max_packet_size: reader.u16()?,
+        }),
+        11 => Ok(FinalMaskOption::UdpSudoku(read_sudoku(reader)?)),
+        _ => Err(InputError::InvalidStoredData),
+    }
+}
+
+#[derive(PartialEq, Eq)]
 struct StoredGroup {
     id: u64,
     name: String,
@@ -515,6 +1642,43 @@ impl From<&ProxyGroup> for StoredGroup {
 }
 
 impl StoredGroup {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        writer.u64(self.id);
+        writer.string(&self.name)?;
+        match self.strategy {
+            crate::group::Strategy::Failover => writer.byte(0),
+            crate::group::Strategy::LowestLatency { tolerance } => {
+                writer.byte(1);
+                writer.u64(
+                    u64::try_from(tolerance.as_millis())
+                        .map_err(|_| InputError::InvalidStoredData)?,
+                );
+            }
+            crate::group::Strategy::RoundRobin => writer.byte(2),
+        }
+        writer.items(&self.members, |writer, value| value.write(writer))?;
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        let id = reader.u64()?;
+        let name = reader.string()?;
+        let strategy = match reader.byte()? {
+            0 => crate::group::Strategy::Failover,
+            1 => crate::group::Strategy::LowestLatency {
+                tolerance: std::time::Duration::from_millis(reader.u64()?),
+            },
+            2 => crate::group::Strategy::RoundRobin,
+            _ => return Err(InputError::InvalidStoredData),
+        };
+        Ok(Self {
+            id,
+            name,
+            strategy,
+            members: reader.items(StoredMember::read)?,
+        })
+    }
+
     fn restore(&self) -> ProxyGroup {
         ProxyGroup {
             id: GroupId(self.id),
@@ -525,6 +1689,7 @@ impl StoredGroup {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum StoredMember {
     Node(u64),
     Group(u64),
@@ -540,6 +1705,28 @@ impl From<&Member> for StoredMember {
 }
 
 impl StoredMember {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        match self {
+            Self::Node(id) => {
+                writer.byte(0);
+                writer.u64(*id);
+            }
+            Self::Group(id) => {
+                writer.byte(1);
+                writer.u64(*id);
+            }
+        }
+        Ok(())
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        match reader.byte()? {
+            0 => Ok(Self::Node(reader.u64()?)),
+            1 => Ok(Self::Group(reader.u64()?)),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+
     fn restore(&self) -> Member {
         match self {
             Self::Node(id) => Member::Node(NodeId(*id)),
@@ -548,6 +1735,7 @@ impl StoredMember {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct StoredRule {
     id: u64,
     enabled: bool,
@@ -575,6 +1763,31 @@ impl From<&RoutingRule> for StoredRule {
 }
 
 impl StoredRule {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        writer.u64(self.id);
+        writer.bool(self.enabled);
+        writer.items(&self.domains, write_domain)?;
+        writer.items(&self.ips, write_ip_match)?;
+        writer.items(&self.ports, write_port)?;
+        writer.items(&self.networks, write_network)?;
+        writer.items(&self.sniff, write_sniff)?;
+        self.action.write(writer)?;
+        writer.bound()
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        Ok(Self {
+            id: reader.u64()?,
+            enabled: reader.bool()?,
+            domains: reader.items(read_domain)?,
+            ips: reader.items(read_ip_match)?,
+            ports: reader.items(read_port)?,
+            networks: reader.items(read_network)?,
+            sniff: reader.items(read_sniff)?,
+            action: StoredAction::read(reader)?,
+        })
+    }
+
     fn restore(&self) -> RoutingRule {
         RoutingRule {
             id: RuleId(self.id),
@@ -591,6 +1804,7 @@ impl StoredRule {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum StoredAction {
     Direct,
     Reject,
@@ -610,6 +1824,32 @@ impl From<Action> for StoredAction {
 }
 
 impl StoredAction {
+    fn write(&self, writer: &mut WireWriter) -> Result<(), InputError> {
+        match self {
+            Self::Direct => writer.byte(0),
+            Self::Reject => writer.byte(1),
+            Self::Node(id) => {
+                writer.byte(2);
+                writer.u64(*id);
+            }
+            Self::Group(id) => {
+                writer.byte(3);
+                writer.u64(*id);
+            }
+        }
+        Ok(())
+    }
+
+    fn read(reader: &mut WireReader<'_>) -> Result<Self, InputError> {
+        match reader.byte()? {
+            0 => Ok(Self::Direct),
+            1 => Ok(Self::Reject),
+            2 => Ok(Self::Node(reader.u64()?)),
+            3 => Ok(Self::Group(reader.u64()?)),
+            _ => Err(InputError::InvalidStoredData),
+        }
+    }
+
     fn restore(&self) -> Action {
         match self {
             Self::Direct => Action::Direct,
@@ -620,6 +1860,103 @@ impl StoredAction {
     }
 }
 
+fn write_domain(writer: &mut WireWriter, value: &DomainMatch) -> Result<(), InputError> {
+    match value {
+        DomainMatch::Exact(value) => {
+            writer.byte(0);
+            writer.string(value)
+        }
+        DomainMatch::Suffix(value) => {
+            writer.byte(1);
+            writer.string(value)
+        }
+        DomainMatch::Keyword(value) => {
+            writer.byte(2);
+            writer.string(value)
+        }
+        DomainMatch::GeoSite(value) => {
+            writer.byte(3);
+            writer.string(value)
+        }
+    }
+}
+
+fn read_domain(reader: &mut WireReader<'_>) -> Result<DomainMatch, InputError> {
+    let tag = reader.byte()?;
+    let value = reader.string()?;
+    Ok(match tag {
+        0 => DomainMatch::Exact(value),
+        1 => DomainMatch::Suffix(value),
+        2 => DomainMatch::Keyword(value),
+        3 => DomainMatch::GeoSite(value),
+        _ => return Err(InputError::InvalidStoredData),
+    })
+}
+
+fn write_ip_match(writer: &mut WireWriter, value: &IpMatch) -> Result<(), InputError> {
+    match value {
+        IpMatch::Cidr(cidr) => {
+            writer.byte(0);
+            write_cidr(writer, cidr)
+        }
+        IpMatch::GeoIp(value) => {
+            writer.byte(1);
+            writer.string(value)
+        }
+    }
+}
+
+fn read_ip_match(reader: &mut WireReader<'_>) -> Result<IpMatch, InputError> {
+    match reader.byte()? {
+        0 => Ok(IpMatch::Cidr(read_cidr(reader)?)),
+        1 => Ok(IpMatch::GeoIp(reader.string()?)),
+        _ => Err(InputError::InvalidStoredData),
+    }
+}
+
+fn write_port(writer: &mut WireWriter, value: &PortRange) -> Result<(), InputError> {
+    writer.u16(value.first());
+    writer.u16(value.last());
+    Ok(())
+}
+
+fn read_port(reader: &mut WireReader<'_>) -> Result<PortRange, InputError> {
+    PortRange::new(reader.u16()?, reader.u16()?).map_err(|_| InputError::InvalidStoredData)
+}
+
+fn write_network(writer: &mut WireWriter, value: &Network) -> Result<(), InputError> {
+    writer.byte(tag(&[Network::Tcp, Network::Udp], value)?);
+    Ok(())
+}
+
+fn read_network(reader: &mut WireReader<'_>) -> Result<Network, InputError> {
+    from_tag(&[Network::Tcp, Network::Udp], reader.byte()?)
+}
+
+fn write_sniff(writer: &mut WireWriter, value: &SniffProtocol) -> Result<(), InputError> {
+    writer.byte(tag(
+        &[
+            SniffProtocol::Http,
+            SniffProtocol::Tls,
+            SniffProtocol::Quic,
+            SniffProtocol::BitTorrent,
+        ],
+        value,
+    )?);
+    Ok(())
+}
+
+fn read_sniff(reader: &mut WireReader<'_>) -> Result<SniffProtocol, InputError> {
+    from_tag(
+        &[
+            SniffProtocol::Http,
+            SniffProtocol::Tls,
+            SniffProtocol::Quic,
+            SniffProtocol::BitTorrent,
+        ],
+        reader.byte()?,
+    )
+}
 pub enum ParsedChange {
     Replace(Snapshot),
 }
@@ -1416,5 +2753,208 @@ mod tests {
         assert_eq!(error.field, "fragment-length");
         assert_eq!(error.item, Some(2));
         assert_eq!(error.range, Some((-1, 5)));
+    }
+
+    fn stored_node(id: u64, options: ProtocolOptions, masks: Vec<FinalMaskOption>) -> StoredNode {
+        let mut node = legacy_node(id, options);
+        node.link.transport = Transport::XHttp;
+        node.link.transport_options = TransportOptions::XHttp {
+            mode: XHttpMode::PacketUp,
+            keep_alive_period_ms: Some(7000),
+        };
+        node.link.security = Security::Reality;
+        node.link.security_options = SecurityOptions::Reality(RealityOptions {
+            public_key: [id as u8; 32],
+            short_id: vec![id as u8],
+            spider_x: Some("https://example.invalid".to_owned()),
+        });
+        node.link.final_mask = Some(masks);
+        StoredNode::from(&node)
+    }
+
+    #[test]
+    fn snapshot_codec_roundtrips_every_protocol_and_final_mask() {
+        let protocol_options = [
+            ProtocolOptions::Vless(VlessOptions {
+                flow: VlessFlow::XtlsRprxVision,
+                encryption: VlessEncryption::Native("mlkem768".to_owned()),
+            }),
+            ProtocolOptions::Vmess(VmessOptions {
+                alter_id: 1,
+                cipher: VmessCipher::Chacha20Poly1305,
+            }),
+            ProtocolOptions::Trojan,
+            ProtocolOptions::Shadowsocks(ShadowsocksOptions {
+                cipher: ShadowsocksCipher::Ss2022Blake3Chacha20Poly1305,
+            }),
+            ProtocolOptions::Hysteria2(Hysteria2Options {
+                congestion_control: CongestionControl::Bbr,
+                hop_interval_seconds: NonZeroU16::new(30),
+            }),
+            ProtocolOptions::WireGuard(WireGuardOptions::configured(WireGuardConfig {
+                private_key: SecretRef(51),
+                addresses: vec![IpCidr::new("10.0.0.1".parse().unwrap(), 24).ok().unwrap()],
+                peers: vec![WireGuardPeer {
+                    public_key: [6; 32],
+                    endpoint: Endpoint::new("peer.invalid", 51820).unwrap(),
+                    allowed_ips: vec![IpCidr::new("0.0.0.0".parse().unwrap(), 0).ok().unwrap()],
+                    preshared_key: Some(SecretRef(52)),
+                    keep_alive_seconds: 20,
+                }],
+                mtu: Some(1280),
+                reserved: Some([1, 2, 3]),
+            })),
+            ProtocolOptions::Masque(MasqueOptions {
+                congestion_control: CongestionControl::Cubic,
+                authentication: MasqueAuthentication::Basic {
+                    user: SecretRef(61),
+                    pass: SecretRef(62),
+                },
+                remote_dns: vec!["1.1.1.1".parse().unwrap()],
+            }),
+        ];
+        let masks = [
+            FinalMaskOption::None,
+            FinalMaskOption::Header {
+                name: "x".to_owned(),
+                value: "y".to_owned(),
+            },
+            FinalMaskOption::TcpFragment {
+                packets: FragmentPackets::Range { from: 1, to: 3 },
+                length: MaskRange { from: 20, to: 40 },
+                delay: MaskRange { from: 1, to: 2 },
+                max_split: MaskRange { from: 2, to: 5 },
+            },
+            FinalMaskOption::TcpSudoku(SudokuMask {
+                password: SecretRef(1),
+                ascii: SudokuAscii::PreferAscii,
+                custom_table: Some([1, 2, 3, 4, 5, 6, 7, 8]),
+                padding_min: 1,
+                padding_max: 4,
+            }),
+            FinalMaskOption::TcpXmc {
+                password: SecretRef(2),
+                hostname: "host.invalid".to_owned(),
+                profiles: vec![XmcProfile {
+                    username: "user".to_owned(),
+                    uuid: [3; 16],
+                    textures_value: "texture".to_owned(),
+                    textures_signature: "signature".to_owned(),
+                }],
+            },
+            FinalMaskOption::UdpMkcpAes128Gcm {
+                password: SecretRef(3),
+            },
+            FinalMaskOption::UdpMkcpHeader {
+                id: 7,
+                domain: Some("example.invalid".to_owned()),
+            },
+            FinalMaskOption::UdpMkcpOriginal,
+            FinalMaskOption::UdpNoise {
+                reset: MaskRange { from: 5, to: 9 },
+                items: vec![NoiseItem {
+                    rand: MaskRange { from: 1, to: 2 },
+                    rand_range: Some(MaskRange { from: 3, to: 4 }),
+                    packet: NoisePacket::Segments(vec![
+                        NoiseSegment::Bytes(vec![1, 2]),
+                        NoiseSegment::Random(MaskRange { from: 2, to: 4 }),
+                        NoiseSegment::RandomAscii(MaskRange { from: 2, to: 3 }),
+                        NoiseSegment::RandomDigit(MaskRange { from: 4, to: 5 }),
+                        NoiseSegment::Timestamp,
+                        NoiseSegment::Counter,
+                        NoiseSegment::Nonce,
+                    ]),
+                    delay: MaskRange { from: 6, to: 8 },
+                }],
+            },
+            FinalMaskOption::UdpSalamander {
+                password: SecretRef(4),
+            },
+            FinalMaskOption::UdpSalamanderGecko {
+                password: SecretRef(5),
+                min_packet_size: 20,
+                max_packet_size: 80,
+            },
+            FinalMaskOption::UdpSudoku(SudokuMask {
+                password: SecretRef(6),
+                ascii: SudokuAscii::Entropy,
+                custom_table: None,
+                padding_min: 0,
+                padding_max: 3,
+            }),
+        ];
+        let nodes = protocol_options
+            .into_iter()
+            .enumerate()
+            .map(|(index, options)| {
+                stored_node(
+                    index as u64 + 1,
+                    options,
+                    masks[index % masks.len()..=index % masks.len()].to_vec(),
+                )
+            })
+            .collect();
+        let mut all_masks = stored_node(99, ProtocolOptions::Trojan, masks.to_vec());
+        let stored = StoredSnapshot {
+            schema_version: Some(1),
+            revision: 77,
+            nodes: {
+                let mut nodes: Vec<_> = nodes;
+                nodes.push(std::mem::replace(
+                    &mut all_masks,
+                    StoredNode::from(&legacy_node(100, ProtocolOptions::Trojan)),
+                ));
+                nodes
+            },
+            groups: vec![StoredGroup {
+                id: 1,
+                name: "group".to_owned(),
+                strategy: crate::group::Strategy::LowestLatency {
+                    tolerance: std::time::Duration::from_millis(50),
+                },
+                members: vec![StoredMember::Node(1), StoredMember::Group(2)],
+            }],
+            rules: vec![StoredRule {
+                id: 1,
+                enabled: true,
+                domains: vec![
+                    DomainMatch::Exact("example.invalid".to_owned()),
+                    DomainMatch::GeoSite("cn".to_owned()),
+                ],
+                ips: vec![IpMatch::GeoIp("cn".to_owned())],
+                ports: vec![PortRange::new(443, 8443).ok().unwrap()],
+                networks: vec![Network::Tcp, Network::Udp],
+                sniff: vec![SniffProtocol::Tls, SniffProtocol::Quic],
+                action: StoredAction::Group(1),
+            }],
+        };
+        let encoded = stored.encode().ok().unwrap();
+        assert!(encoded.starts_with(SNAPSHOT_MAGIC));
+        assert_eq!(encoded[8], SNAPSHOT_SCHEMA);
+        assert!(StoredSnapshot::decode(&encoded).ok().unwrap() == stored);
+    }
+
+    #[test]
+    fn snapshot_codec_rejects_truncated_trailing_and_unknown_bytes() {
+        let mut stored = StoredSnapshot {
+            schema_version: Some(1),
+            revision: 1,
+            nodes: Vec::new(),
+            groups: Vec::new(),
+            rules: Vec::new(),
+        };
+        let bytes = stored.encode().ok().unwrap();
+        for length in 0..bytes.len() {
+            assert!(StoredSnapshot::decode(&bytes[..length]).is_err());
+        }
+        let mut trailing = bytes.to_vec();
+        trailing.push(0);
+        assert!(StoredSnapshot::decode(&trailing).is_err());
+        let mut unknown = bytes.to_vec();
+        unknown[0] ^= 1;
+        assert!(StoredSnapshot::decode(&unknown).is_err());
+        stored.schema_version = Some(2);
+        let version = stored.encode().ok().unwrap();
+        assert!(StoredSnapshot::decode(&version).is_err());
     }
 }

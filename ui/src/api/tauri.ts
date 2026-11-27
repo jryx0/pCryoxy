@@ -17,6 +17,20 @@ export function tauriAvailable(): boolean {
   return typeof window !== "undefined" && !!window.__TAURI_INTERNALS__;
 }
 
+export async function stageImportFile(file: File): Promise<string> {
+  if (!tauriAvailable()) throw new TransportUnavailableError("tauri", "__pcryoxy_import_stage_file", "not running inside Tauri");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const payload = Array.from(bytes);
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<string>("__pcryoxy_import_stage_file", {
+      bytes: payload,
+    });
+  } finally {
+    bytes.fill(0);
+    payload.fill(0);
+  }
+}
+
 interface TauriEvent<T> {
   event: string;
   id: number;

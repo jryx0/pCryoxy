@@ -42,6 +42,28 @@ try {
 
   & "$env:CARGO_HOME\bin\cargo.exe" build --workspace --release --locked --offline
   if ($LASTEXITCODE -ne 0) { throw "Windows build failed: $LASTEXITCODE" }
+
+  if (-not $env:PC07_XRAY_BIN) {
+    throw "PC07_XRAY_BIN must name the verified fixed Xray Windows executable"
+  }
+  $xray = (Resolve-Path $env:PC07_XRAY_BIN).Path
+  $lock = Get-Content (Join-Path $repo "contracts\core-lock.json") -Raw | ConvertFrom-Json
+  $pin = $lock.assets | Where-Object {
+    $_.platform -eq "windows" -and $_.architecture -eq "x86_64-msvc"
+  } | Select-Object -First 1
+  if (-not $pin -or -not $pin.executable) { throw "Windows executable pin missing" }
+  $size = (Get-Item $xray).Length
+  $hash = (Get-FileHash $xray -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($size -ne $pin.executable.size -or $hash -ne $pin.executable.sha256) {
+    throw "Xray executable does not match contracts/core-lock.json"
+  }
+  $release = Join-Path $repo "target\release"
+  Copy-Item $xray (Join-Path $release $pin.executable.path) -Force
+  foreach ($asset in @("geoip.dat", "geosite.dat")) {
+    $source = Join-Path (Split-Path $xray -Parent) $asset
+    if (Test-Path $source) { Copy-Item $source (Join-Path $release $asset) -Force }
+  }
+  Write-Host "Staged verified core beside pcryoxy.exe: xray.exe ($size bytes, $hash)"
 } finally {
   Pop-Location
 }

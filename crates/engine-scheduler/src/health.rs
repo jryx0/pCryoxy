@@ -134,13 +134,46 @@ impl HealthTable {
         }
     }
 
-    pub fn due(&self, now: Duration) -> impl Iterator<Item = NodeId> + '_ {
+    pub fn due_after(&self, now: Duration, period: Duration) -> impl Iterator<Item = NodeId> + '_ {
         self.0.iter().filter_map(move |(node, health)| {
             health
                 .last_observed_at
-                .is_none_or(|observed| now.saturating_sub(observed) >= PROBE_PERIOD)
+                .is_none_or(|observed| now.saturating_sub(observed) >= period)
                 .then_some(*node)
         })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProbePolicy {
+    pub period: Duration,
+    pub timeout: Duration,
+    pub concurrency: usize,
+    pub failures_to_unhealthy: u8,
+    pub successes_to_healthy: u8,
+}
+
+impl Default for ProbePolicy {
+    fn default() -> Self {
+        Self {
+            period: PROBE_PERIOD,
+            timeout: PROBE_TIMEOUT,
+            concurrency: MAX_CONCURRENCY,
+            failures_to_unhealthy: FAILURES_TO_UNHEALTHY,
+            successes_to_healthy: SUCCESSES_TO_HEALTHY,
+        }
+    }
+}
+
+impl ProbePolicy {
+    pub const fn is_g5_default(self) -> bool {
+        self.period.as_secs() == 30
+            && self.period.subsec_nanos() == 0
+            && self.timeout.as_secs() == 5
+            && self.timeout.subsec_nanos() == 0
+            && self.concurrency == 16
+            && self.failures_to_unhealthy == 3
+            && self.successes_to_healthy == 2
     }
 }
 

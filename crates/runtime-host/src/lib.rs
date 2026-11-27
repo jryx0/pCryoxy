@@ -1,0 +1,27 @@
+//! GUI-independent M2 runtime coordinator.
+
+mod confirmation;
+mod events;
+mod host;
+mod persistence;
+mod secret_store;
+mod system_proxy;
+
+#[cfg(windows)]
+mod windows;
+
+pub use confirmation::{ConfirmationBackend, ConfirmationPrompt};
+pub use events::EventReceiver;
+pub use host::{HostConfig, RuntimeHost, SharedHost};
+pub use persistence::{
+    HostPaths, PersistedState, RuntimeHostStorageError, decode_pointer, write_pointer,
+};
+pub use secret_store::SharedSecretStore;
+pub use system_proxy::{ProxySettings, ProxySettingsValue, SystemProxyBackend, SystemProxyError};
+
+#[cfg(windows)]
+pub use confirmation::WindowsMessageBoxConfirmation;
+#[cfg(windows)]
+pub use system_proxy::WindowsRegistryProxy;
+#[cfg(windows)]
+pub use windows::{WindowsRuntimeHost, open_windows};
