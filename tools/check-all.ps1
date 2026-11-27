@@ -67,24 +67,11 @@ try {
   & $cargo fmt --all -- --check
   if ($LASTEXITCODE -ne 0) { throw "cargo fmt check failed: $LASTEXITCODE" }
 
-  Write-Host "[2/7] Running Clippy across workspace (all targets & features, locked offline)..."
-  & $cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
-  if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed: $LASTEXITCODE" }
-
-  Write-Host "[3/7] Verifying protocol-parser decoupling & running workspace tests..."
-  $parserDeps = & $cargo tree -p protocol-parser -e normal --locked --offline
-  if ($LASTEXITCODE -ne 0) { throw "cargo tree check failed: $LASTEXITCODE" }
-  if (($parserDeps -join "`n") -match "\bsecure-store\b") {
-    throw "Boundary violation: protocol-parser normal dependencies still include secure-store"
-  }
-  & $cargo test --workspace --locked --offline
-  if ($LASTEXITCODE -ne 0) { throw "cargo test failed: $LASTEXITCODE" }
-
-  Write-Host "[4/7] Verifying generated TypeScript DTO contract (zero drift)..."
+  Write-Host "[2/7] Verifying generated TypeScript DTO contract (zero drift)..."
   & $cargo run --locked --offline -p plugin-sdk --example generate_types --features typescript -- --check ui/src/api/generated.ts
   if ($LASTEXITCODE -ne 0) { throw "TypeScript DTO drift check failed: $LASTEXITCODE" }
 
-  Write-Host "[5/7] Running frontend typecheck (including tests/contracts) and Vite build..."
+  Write-Host "[3/7] Running frontend typecheck (including tests/contracts) and Vite build..."
   $pnpmCmd = Join-Path $localBin "pnpm.cmd"
   if (-not (Test-Path $pnpmCmd)) {
     corepack pnpm install --frozen-lockfile --prefer-offline
@@ -92,6 +79,19 @@ try {
   }
   & $pnpmCmd run build
   if ($LASTEXITCODE -ne 0) { throw "Frontend typecheck/build failed: $LASTEXITCODE" }
+
+  Write-Host "[4/7] Running Clippy across workspace (all targets & features, locked offline)..."
+  & $cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+  if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed: $LASTEXITCODE" }
+
+  Write-Host "[5/7] Verifying protocol-parser decoupling & running workspace tests..."
+  $parserDeps = & $cargo tree -p protocol-parser -e normal --locked --offline
+  if ($LASTEXITCODE -ne 0) { throw "cargo tree check failed: $LASTEXITCODE" }
+  if (($parserDeps -join "`n") -match "\bsecure-store\b") {
+    throw "Boundary violation: protocol-parser normal dependencies still include secure-store"
+  }
+  & $cargo test --workspace --locked --offline
+  if ($LASTEXITCODE -ne 0) { throw "cargo test failed: $LASTEXITCODE" }
 
   Write-Host "[6/7] Verifying Protobuf descriptor and RPC lock..."
   $protoc = Resolve-Protoc

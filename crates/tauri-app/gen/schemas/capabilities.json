@@ -1,1 +1,1 @@
-{}
+{"default":{"identifier":"default","description":"Default desktop window capabilities for pCryoxy","local":true,"windows":["main"],"permissions":["core:default"]}}

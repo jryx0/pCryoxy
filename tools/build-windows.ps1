@@ -40,7 +40,7 @@ try {
   & $pnpmCmd build
   if ($LASTEXITCODE -ne 0) { throw "frontend build failed: $LASTEXITCODE" }
 
-  & "$env:CARGO_HOME\bin\cargo.exe" build --workspace --release --locked --offline
+  & "$env:CARGO_HOME\bin\cargo.exe" build --workspace --release --features pcryoxy-app/custom-protocol --locked --offline
   if ($LASTEXITCODE -ne 0) { throw "Windows build failed: $LASTEXITCODE" }
 
   if (-not $env:PC07_XRAY_BIN) {

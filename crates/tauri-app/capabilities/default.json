@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default desktop window capabilities for pCryoxy",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
