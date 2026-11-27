@@ -63,9 +63,17 @@ impl SecretStore for TestSecret {
         Err(())
     }
 
-    fn with_secret<T>(&self, _: SecretRef, f: impl FnOnce(&[u8]) -> T) -> Result<T, Self::Error> {
+    fn with_secret<T>(
+        &self,
+        reference: SecretRef,
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, Self::Error> {
         if self.available.load(Ordering::SeqCst) {
-            Ok(f(NODE_CREDENTIAL.as_bytes()))
+            if reference == SecretRef(2) {
+                Ok(f(b"probe-slot"))
+            } else {
+                Ok(f(NODE_CREDENTIAL.as_bytes()))
+            }
         } else {
             Err(())
         }
@@ -283,7 +291,7 @@ fn runtime() -> Runtime {
 }
 
 /// One byte through a SOCKS inbound; returns the identity of the exit that answered.
-fn exit_for(socks: u16, destination_port: u16, credential: Option<&str>) -> Option<u8> {
+fn exit_for(socks: u16, destination_port: u16, credential: Option<(&str, &str)>) -> Option<u8> {
     let mut stream = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, socks)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     stream
@@ -294,12 +302,12 @@ fn exit_for(socks: u16, destination_port: u16, credential: Option<&str>) -> Opti
         .write_all(&[5, 1, if credential.is_some() { 2 } else { 0 }])
         .ok()?;
     stream.read_exact(&mut reply[..2]).ok()?;
-    if let Some(credential) = credential {
-        let length = credential.len() as u8;
+    if let Some((username, password)) = credential {
+        let length = username.len() as u8;
         let mut login = vec![1, length];
-        login.extend_from_slice(credential.as_bytes());
-        login.push(length);
-        login.extend_from_slice(credential.as_bytes());
+        login.extend_from_slice(username.as_bytes());
+        login.push(password.len() as u8);
+        login.extend_from_slice(password.as_bytes());
         stream.write_all(&login).ok()?;
         stream.read_exact(&mut reply[..2]).ok()?;
         if reply[1] != 0 {
@@ -890,7 +898,11 @@ fn probe_outbounds_are_synced_and_replayed() {
         lab.start().await;
         // The probe inbound reaches its node while every group still rejects.
         assert_eq!(
-            exit_for(probe_port, FAILOVER_PORT, Some(NODE_CREDENTIAL)),
+            exit_for(
+                probe_port,
+                FAILOVER_PORT,
+                Some(("probe-slot/0", NODE_CREDENTIAL)),
+            ),
             Some(b'A')
         );
         assert_eq!(lab.exit(FAILOVER_PORT), None);
@@ -903,6 +915,26 @@ fn probe_outbounds_are_synced_and_replayed() {
         );
         let tags = ok(lab.adapter.outbound_tags().await, "outbound tags");
         assert_eq!(probes(&tags), ["probe/7/1", "probe/8/1"]);
+        let routes = lab
+            .adapter
+            .probe_routes()
+            .unwrap_or_else(|_| panic!("probe routes"));
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].username(), "probe-slot/0");
+        assert_eq!(routes[1].username(), "probe-slot/1");
+        assert_eq!(routes[0].password(), NODE_CREDENTIAL);
+        assert_eq!(routes[1].password(), NODE_CREDENTIAL);
+        for (route, expected) in routes.iter().zip(*b"AB") {
+            assert_eq!(route.endpoint().port(), probe_port);
+            assert_eq!(
+                exit_for(
+                    route.endpoint().port(),
+                    FAILOVER_PORT,
+                    Some((route.username(), route.password())),
+                ),
+                Some(expected)
+            );
+        }
         // A probe outbound is never a pool candidate.
         let info = ok(lab.adapter.balancer_info(FAILOVER).await, "balancer info");
         assert!(info.principle_targets.is_empty());
@@ -912,8 +944,20 @@ fn probe_outbounds_are_synced_and_replayed() {
         let tags = ok(lab.adapter.outbound_tags().await, "outbound tags");
         assert_eq!(probes(&tags), ["probe/7/1", "probe/8/1"]);
         assert_eq!(
-            exit_for(probe_port, FAILOVER_PORT, Some(NODE_CREDENTIAL)),
+            exit_for(
+                probe_port,
+                FAILOVER_PORT,
+                Some(("probe-slot/0", NODE_CREDENTIAL)),
+            ),
             Some(b'A')
+        );
+        assert_eq!(
+            exit_for(
+                probe_port,
+                FAILOVER_PORT,
+                Some(("probe-slot/1", NODE_CREDENTIAL)),
+            ),
+            Some(b'B')
         );
 
         ok(lab.adapter.set_probe_nodes([]).await, "no extra probes");

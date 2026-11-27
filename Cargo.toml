@@ -5,6 +5,7 @@ members = [
   "crates/secure-store",
   "crates/protocol-parser",
   "crates/plugin-xray",
+  "crates/engine-scheduler",
   "crates/tauri-app",
 ]
 resolver = "3"

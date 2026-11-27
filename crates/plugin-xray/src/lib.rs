@@ -9,6 +9,7 @@ pub mod rpc;
 pub mod supervisor;
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,7 +25,10 @@ use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{BuildContext, InboundSpec, ProbeSpec, SchedulingInput, build_startup_config};
+use crate::config::{
+    BuildContext, InboundSpec, PROBE_SLOT_LIMIT, ProbeSpec, SchedulingInput, build_startup_config,
+    probe_username,
+};
 use crate::replay::{Desired, GroupTarget, InstanceStamp, Ledger, RoutingStep, View, plan, shape};
 use crate::rpc::{
     BalancerInfo, ControlClient, ConvertedConfig, EncodedOutbound, RpcError, is_managed_tag,
@@ -142,6 +146,49 @@ impl AdapterOptions {
             rpc_deadline: Duration::from_secs(5),
             startup_deadline: Duration::from_secs(20),
         }
+    }
+}
+
+/// A private, authenticated SOCKS5 entry for one probe node.
+///
+/// Credentials are zeroized on drop and are intentionally excluded from
+/// `Debug` and serialization. A route is valid only for the current instance.
+pub struct ProbeRoute {
+    node_id: NodeId,
+    endpoint: SocketAddr,
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+}
+
+impl ProbeRoute {
+    pub fn new(
+        node_id: NodeId,
+        endpoint: SocketAddr,
+        username: Zeroizing<String>,
+        password: Zeroizing<String>,
+    ) -> Self {
+        Self {
+            node_id,
+            endpoint,
+            username,
+            password,
+        }
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn password(&self) -> &str {
+        &self.password
     }
 }
 
@@ -367,6 +414,19 @@ fn probe_outbound<S: SecretStore>(
     Ok(SecretJson(outbound))
 }
 
+fn zeroizing_secret_text<S: SecretStore>(
+    secrets: &S,
+    reference: core_ir::SecretRef,
+) -> Result<Zeroizing<String>, CoreError> {
+    secrets
+        .with_secret(reference, |bytes| {
+            std::str::from_utf8(bytes)
+                .map(|value| Zeroizing::new(value.to_owned()))
+                .map_err(|_| CoreError::InvalidConfig)
+        })
+        .map_err(|_| CoreError::Unavailable)?
+}
+
 impl<S: SecretStore> XrayCoreAdapter<S> {
     /// `context.scheduling` is ignored: targets are set through `set_target`
     /// and `set_round_robin_members`, and every group rejects until then.
@@ -449,20 +509,99 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
         Ok(self.running()?.rule_tags().await?)
     }
 
+    fn probe_inbound(&self) -> Result<&InboundSpec, CoreError> {
+        self.context
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.probe_only)
+            .ok_or(CoreError::UnsupportedCapability)
+    }
+
+    fn selected_probe_nodes(&self) -> Result<Vec<NodeId>, CoreError> {
+        let desired = self.desired.as_ref().ok_or(CoreError::Unavailable)?;
+        let mut nodes = desired.probes.clone();
+        if nodes.is_empty()
+            && let Some(initial) = &self.context.probe
+        {
+            nodes.insert(initial.node_id);
+        }
+        if nodes.len() > PROBE_SLOT_LIMIT {
+            return Err(CoreError::InvalidConfig);
+        }
+        if nodes.iter().any(|node| {
+            !desired
+                .snapshot
+                .as_snapshot()
+                .nodes
+                .iter()
+                .any(|candidate| candidate.id == *node)
+        }) {
+            return Err(CoreError::InvalidConfig);
+        }
+        Ok(nodes.into_iter().collect())
+    }
+
+    fn probe_credentials(&self) -> Result<(Zeroizing<String>, Zeroizing<String>), CoreError> {
+        let (username, password) = self
+            .probe_inbound()?
+            .probe_credentials
+            .ok_or(CoreError::UnsupportedCapability)?;
+        Ok((
+            zeroizing_secret_text(&self.secrets, username)?,
+            zeroizing_secret_text(&self.secrets, password)?,
+        ))
+    }
+
+    /// Returns the fixed slot credentials for the current desired probe set.
+    /// Slots are replaced through routing rules on updates; the inbound
+    /// accounts themselves remain stable for the lifetime of the instance.
+    pub fn probe_routes(&self) -> Result<Vec<ProbeRoute>, CoreError> {
+        let inbound = self.probe_inbound()?;
+        let port = inbound.port.ok_or(CoreError::InvalidConfig)?;
+        let endpoint = SocketAddr::new(inbound.listen, port);
+        let (prefix, password) = self.probe_credentials()?;
+        self.selected_probe_nodes()?
+            .into_iter()
+            .enumerate()
+            .map(|(slot, node_id)| {
+                Ok(ProbeRoute::new(
+                    node_id,
+                    endpoint,
+                    Zeroizing::new(probe_username(&prefix, slot)),
+                    password.clone(),
+                ))
+            })
+            .collect()
+    }
+
     fn build(&mut self) -> Result<Built, CoreError> {
         let desired = self.desired.as_ref().ok_or(CoreError::Unavailable)?;
         let (scheduling, rejecting) = desired.scheduling();
         self.context.scheduling = scheduling;
+        let selected_probe_nodes = self.selected_probe_nodes()?;
+        let mut context = self.context.clone();
+        context.probe = None;
         let mut config = SecretJson(
-            build_startup_config(&desired.snapshot, &self.context, &self.secrets)
+            build_startup_config(&desired.snapshot, &context, &self.secrets)
                 .map_err(|_| CoreError::InvalidConfig)?,
         );
-        for node in &desired.probes {
+        let (prefix, _) = if selected_probe_nodes.is_empty() {
+            (Zeroizing::new(String::new()), Zeroizing::new(String::new()))
+        } else {
+            self.probe_credentials()?
+        };
+        let probe_inbound_tag = self
+            .context
+            .inbounds
+            .iter()
+            .find(|inbound| inbound.probe_only)
+            .map(|inbound| inbound.tag.clone());
+        for (slot, node) in selected_probe_nodes.into_iter().enumerate() {
             let mut probe = probe_outbound(
                 &self.context,
                 &self.secrets,
                 desired.snapshot.as_snapshot(),
-                *node,
+                node,
             )?;
             let outbounds = config["outbounds"]
                 .as_array_mut()
@@ -473,6 +612,26 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
             {
                 outbounds.push(probe.take());
             }
+            let inbound_tag = probe_inbound_tag
+                .as_ref()
+                .ok_or(CoreError::UnsupportedCapability)?;
+            let outbound_tag = format!(
+                "probe/{}/{revision}",
+                node.0,
+                revision = desired.snapshot.as_snapshot().revision
+            );
+            config["routing"]["rules"]
+                .as_array_mut()
+                .ok_or(CoreError::InvalidConfig)?
+                .insert(
+                    0,
+                    json!({
+                        "type": "field",
+                        "inboundTag": [inbound_tag],
+                        "user": [probe_username(&prefix, slot)],
+                        "outboundTag": outbound_tag,
+                    }),
+                );
         }
         let view = shape(&mut config, desired, &rejecting)?;
         Ok(Built { config, view })
@@ -592,7 +751,6 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
             instance.resync(deadline).await?;
         }
         let step = match routing {
-            Routing::Keep if !instance.ledger.routing_unknown => RoutingStep::Keep,
             Routing::Keep | Routing::Replace => instance.ledger.routing_step(&view, false)?,
             Routing::Append => instance.ledger.routing_step(&view, true)?,
         };

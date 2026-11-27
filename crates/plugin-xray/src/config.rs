@@ -11,6 +11,7 @@ use core_ir::{
 use plugin_sdk::SecretStore;
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use zeroize::Zeroizing;
 
 /// Xray 676eaf6, proxy/masque/client.go:77-79; recheck on core upgrades.
 pub const MASQUE_DEFAULT_REMOTE_DNS: [IpAddr; 4] = [
@@ -58,6 +59,7 @@ pub enum InboundProtocol {
     Tun,
 }
 
+#[derive(Clone)]
 pub struct InboundSpec {
     pub tag: String,
     pub listen: IpAddr,
@@ -68,11 +70,13 @@ pub struct InboundSpec {
     pub probe_credentials: Option<(SecretRef, SecretRef)>,
 }
 
+#[derive(Clone)]
 pub struct ProbeSpec {
     pub inbound_tag: String,
     pub node_id: NodeId,
 }
 
+#[derive(Clone)]
 pub struct BuildContext {
     pub platform: RuntimePlatform,
     pub inbounds: Vec<InboundSpec>,
@@ -81,7 +85,7 @@ pub struct BuildContext {
     pub scheduling: SchedulingInput,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SchedulingInput {
     pub rr_active: BTreeMap<GroupId, Vec<NodeId>>,
     pub failover_winner: BTreeMap<GroupId, NodeId>,
@@ -178,9 +182,9 @@ pub fn build_startup_config<S: SecretStore>(
         .filter(|inbound| inbound.probe_only)
         .collect::<Vec<_>>();
     match (&context.probe, probe_inbounds.as_slice()) {
-        (None, []) => {}
+        (None, []) | (None, [_]) => {}
         (Some(probe), [inbound]) if probe.inbound_tag == inbound.tag => {}
-        (None, _) => return Err(BuildError::InvalidProbe("probe-without-target")),
+        (None, _) => return Err(BuildError::InvalidProbe("multiple-probe-inbounds")),
         (Some(_), _) => return Err(BuildError::InvalidProbe("probe-inbound-mismatch")),
     }
     let inbounds = build_inbounds(&context.inbounds, context.platform, secrets)?;
@@ -201,11 +205,19 @@ pub fn build_startup_config<S: SecretStore>(
     }
     let mut rules = build_routing(snapshot, context)?;
     if let Some(probe) = &context.probe {
+        let inbound = probe_inbounds
+            .first()
+            .ok_or(BuildError::InvalidProbe("probe-inbound-mismatch"))?;
+        let (username, _) = inbound
+            .probe_credentials
+            .ok_or(BuildError::InvalidProbe("probe-socks-credentials"))?;
+        let username = Zeroizing::new(read_secret_text(secrets, username)?);
         rules.insert(
             0,
             json!({
                 "type": "field",
                 "inboundTag": [probe.inbound_tag],
+                "user": [probe_username(&username, 0)],
                 "outboundTag": probe_outbound_tag(probe.node_id, snapshot.revision.get())
             }),
         );
@@ -260,14 +272,19 @@ fn build_inbounds<S: SecretStore>(
                     return Err(BuildError::InvalidInbound("probe-socks-credentials"));
                 }
                 let settings = if let Some((user, pass)) = inbound.probe_credentials {
-                    let username = read_secret_text(secrets, user)?;
-                    let password = read_secret_text(secrets, pass)?;
+                    let username = Zeroizing::new(read_secret_text(secrets, user)?);
+                    let password = Zeroizing::new(read_secret_text(secrets, pass)?);
                     if username.is_empty() || password.is_empty() {
                         return Err(BuildError::InvalidProbe("empty-credentials"));
                     }
                     json!({
                         "auth": "password",
-                        "accounts": [{ "user": username, "pass": password }]
+                        "accounts": (0..PROBE_SLOT_LIMIT)
+                            .map(|slot| json!({
+                                "user": probe_username(&username, slot),
+                                "pass": password.as_str()
+                            }))
+                            .collect::<Vec<_>>()
                     })
                 } else {
                     json!({})
@@ -1398,6 +1415,12 @@ fn probe_outbound_tag(node: NodeId, revision: u64) -> String {
     format!("probe/{}/{revision}", node.0)
 }
 
+pub(crate) const PROBE_SLOT_LIMIT: usize = 16;
+
+pub(crate) fn probe_username(prefix: &str, slot: usize) -> String {
+    format!("{prefix}/{slot}")
+}
+
 fn group_tag(group: core_ir::GroupId) -> String {
     format!("pool/group/{}", group.0)
 }
@@ -2093,10 +2116,15 @@ mod tests {
             geo_labels: BTreeSet::new(),
             scheduling: SchedulingInput::default(),
         };
-        assert!(matches!(
-            build_startup_config(&snapshot, &context, &DummySecrets),
-            Err(BuildError::InvalidProbe("probe-without-target"))
-        ));
+        let no_routes = build_startup_config(&snapshot, &context, &DummySecrets).unwrap();
+        assert_eq!(
+            no_routes["inbounds"][0]["settings"]["accounts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            PROBE_SLOT_LIMIT
+        );
+        assert!(no_routes["routing"]["rules"].as_array().unwrap().is_empty());
 
         let context = BuildContext {
             platform: RuntimePlatform::Linux,
@@ -2121,6 +2149,7 @@ mod tests {
             config["routing"]["rules"][0]["inboundTag"][0],
             "probe-socks"
         );
+        assert_eq!(config["routing"]["rules"][0]["user"][0], "x/0");
         assert_eq!(config["routing"]["rules"][0]["outboundTag"], "probe/9/1");
     }
 

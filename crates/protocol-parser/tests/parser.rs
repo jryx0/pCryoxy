@@ -10,6 +10,7 @@ use protocol_parser::{
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use zeroize::Zeroizing;
 
 struct TestStore {
     next_id: u64,
@@ -23,14 +24,14 @@ struct FetchError {
 }
 
 struct FakeFetcher {
-    result: Result<Vec<u8>, FetchError>,
+    result: Result<Zeroizing<Vec<u8>>, FetchError>,
     limits: Option<SubscriptionFetchLimits>,
 }
 
 impl FakeFetcher {
     fn success(body: impl Into<Vec<u8>>) -> Self {
         Self {
-            result: Ok(body.into()),
+            result: Ok(Zeroizing::new(body.into())),
             limits: None,
         }
     }
@@ -46,7 +47,10 @@ impl FakeFetcher {
 impl SubscriptionFetcher for FakeFetcher {
     type Error = FetchError;
 
-    fn fetch(&mut self, limits: SubscriptionFetchLimits) -> Result<Vec<u8>, Self::Error> {
+    fn fetch(
+        &mut self,
+        limits: SubscriptionFetchLimits,
+    ) -> Result<Zeroizing<Vec<u8>>, Self::Error> {
         self.limits = Some(limits);
         std::mem::replace(
             &mut self.result,

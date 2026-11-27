@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use core_ir::Snapshot;
+use zeroize::Zeroizing;
 
 use crate::{
     BatchPolicy, MAX_INPUT_BYTES, ParseError, PreparedImport, StagingSecretStore, prepare_import,
@@ -36,7 +37,8 @@ impl Default for SubscriptionFetchLimits {
 pub trait SubscriptionFetcher {
     type Error;
 
-    fn fetch(&mut self, limits: SubscriptionFetchLimits) -> Result<Vec<u8>, Self::Error>;
+    fn fetch(&mut self, limits: SubscriptionFetchLimits)
+    -> Result<Zeroizing<Vec<u8>>, Self::Error>;
 }
 
 /// Fetch through the host and then parse atomically.
@@ -59,11 +61,9 @@ pub fn prepare_subscription_with_limits<S: StagingSecretStore, F: SubscriptionFe
     if limits.max_bytes == 0 || limits.max_bytes > MAX_INPUT_BYTES || limits.timeout.is_zero() {
         return Err(ParseError::SubscriptionFetchLimits);
     }
-    let body = zeroize::Zeroizing::new(
-        fetcher
-            .fetch(limits)
-            .map_err(|_| ParseError::SubscriptionFetch)?,
-    );
+    let body = fetcher
+        .fetch(limits)
+        .map_err(|_| ParseError::SubscriptionFetch)?;
     if body.len() > limits.max_bytes {
         return Err(ParseError::InputTooLarge);
     }
