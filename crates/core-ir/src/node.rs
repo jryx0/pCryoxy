@@ -332,6 +332,7 @@ pub struct RealityOptions {
     pub public_key: [u8; 32],
     pub short_id: Vec<u8>,
     pub spider_x: Option<String>,
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]

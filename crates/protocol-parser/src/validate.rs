@@ -18,6 +18,7 @@ use crate::{BatchPolicy, LineError, MAX_BATCH_ENTRIES, MAX_INPUT_BYTES, ParseErr
 
 const COMMON_LINK_KEYS: &[&str] = &[
     "type",
+    "headerType",
     "security",
     "sni",
     "host",
@@ -30,6 +31,7 @@ const COMMON_LINK_KEYS: &[&str] = &[
 
 pub(crate) struct Candidate {
     pub line: usize,
+    pub display_name: Option<String>,
     pub address: String,
     pub port: u16,
     pub credential: Zeroizing<Vec<u8>>,
@@ -269,7 +271,7 @@ struct VmessJson {
     #[serde(default, rename = "v")]
     _version: String,
     #[serde(default, rename = "ps")]
-    _label: String,
+    label: String,
     #[serde(rename = "add")]
     address: String,
     port: VmessPort,
@@ -457,6 +459,7 @@ fn parse_vmess(raw: &str) -> Result<Candidate, ParseError> {
     };
     Ok(Candidate {
         line: 0,
+        display_name: sanitize_display_name(Some(&value.label)),
         address: value.address,
         port: value.port.get()?,
         credential: Zeroizing::new(normalize_uuid(&value.credential)?.into_bytes()),
@@ -473,22 +476,26 @@ fn parse_shadowsocks(raw: &str) -> Result<Candidate, ParseError> {
     let remainder = raw
         .strip_prefix("ss://")
         .ok_or(ParseError::InvalidEncoding)?;
-    let without_fragment = remainder
+    let (without_fragment, outer_fragment) = remainder
         .split_once('#')
-        .map_or(remainder, |(body, _)| body);
-    let (userinfo, authority, query) = if let Some((left, right)) = without_fragment.split_once('@')
-    {
-        let (authority, query) = split_query(right);
-        (decode_ss_userinfo(left)?, authority.to_owned(), query)
-    } else {
-        let decoded = String::from_utf8(decode_base64(without_fragment)?)
-            .map_err(|_| ParseError::InvalidEncoding)?;
-        let (before_fragment, _) = decoded.split_once('#').unwrap_or((&decoded, ""));
-        let (left, right) = before_fragment
-            .split_once('@')
-            .ok_or(ParseError::InvalidEncoding)?;
-        (left.to_owned(), right.to_owned(), "")
-    };
+        .map_or((remainder, None), |(body, fragment)| (body, Some(fragment)));
+    let (userinfo, authority, query, inner_fragment) =
+        if let Some((left, right)) = without_fragment.split_once('@') {
+            let (authority, query) = split_query(right);
+            (decode_ss_userinfo(left)?, authority.to_owned(), query, None)
+        } else {
+            let decoded = String::from_utf8(decode_base64(without_fragment)?)
+                .map_err(|_| ParseError::InvalidEncoding)?;
+            let (before_fragment, decoded_fragment) = decoded
+                .split_once('#')
+                .map_or((decoded.as_str(), None), |(body, fragment)| {
+                    (body, Some(fragment.to_owned()))
+                });
+            let (left, right) = before_fragment
+                .split_once('@')
+                .ok_or(ParseError::InvalidEncoding)?;
+            (left.to_owned(), right.to_owned(), "", decoded_fragment)
+        };
     let (method, password) = userinfo
         .split_once(':')
         .ok_or(ParseError::InvalidField("ss-userinfo"))?;
@@ -507,7 +514,7 @@ fn parse_shadowsocks(raw: &str) -> Result<Candidate, ParseError> {
     if query_value(&url, "plugin").is_some() {
         return Err(ParseError::UnsupportedCapability("ss-plugin"));
     }
-    endpoint_candidate(
+    let mut candidate = endpoint_candidate(
         url,
         Zeroizing::new(password.as_bytes().to_vec()),
         ProtocolOptions::Shadowsocks(ShadowsocksOptions { cipher }),
@@ -520,7 +527,13 @@ fn parse_shadowsocks(raw: &str) -> Result<Candidate, ParseError> {
             security_options: SecurityOptions::None,
             final_mask: None,
         },
-    )
+    )?;
+    if let Some(display_name) = sanitize_display_name(outer_fragment)
+        .or_else(|| sanitize_display_name(inner_fragment.as_deref()))
+    {
+        candidate.display_name = Some(display_name);
+    }
+    Ok(candidate)
 }
 
 fn candidate_from_url(
@@ -591,6 +604,7 @@ fn endpoint_candidate(
     }
     Ok(Candidate {
         line: 0,
+        display_name: sanitize_display_name(url.fragment()),
         address,
         port,
         credential,
@@ -682,7 +696,7 @@ fn security_from_url(url: &Url, protocol: Protocol) -> Result<SecurityOptions, P
         return Ok(if protocol == Protocol::Masque {
             SecurityOptions::Tls(TlsOptions {
                 alpn: split_list(&query_value(url, "alpn").unwrap_or_default()),
-                fingerprint: query_value(url, "fp"),
+                fingerprint: query_value(url, "fp").filter(|value| !value.is_empty()),
                 allow_insecure: query_value(url, "allowInsecure")
                     .or_else(|| query_value(url, "allow_insecure"))
                     .map(|value| parse_bool(&value, false))
@@ -692,7 +706,7 @@ fn security_from_url(url: &Url, protocol: Protocol) -> Result<SecurityOptions, P
         } else {
             SecurityOptions::Tls(TlsOptions {
                 alpn: split_list(&query_value(url, "alpn").unwrap_or_default()),
-                fingerprint: query_value(url, "fp"),
+                fingerprint: query_value(url, "fp").filter(|value| !value.is_empty()),
                 allow_insecure: query_value(url, "insecure")
                     .map(|value| parse_bool(&value, false))
                     .transpose()?
@@ -710,7 +724,7 @@ fn security_from_url(url: &Url, protocol: Protocol) -> Result<SecurityOptions, P
         "" | "none" => Ok(SecurityOptions::None),
         "tls" => Ok(SecurityOptions::Tls(TlsOptions {
             alpn: split_list(&query_value(url, "alpn").unwrap_or_default()),
-            fingerprint: query_value(url, "fp"),
+            fingerprint: query_value(url, "fp").filter(|value| !value.is_empty()),
             allow_insecure: query_value(url, "allowInsecure")
                 .or_else(|| query_value(url, "allow_insecure"))
                 .map(|value| parse_bool(&value, false))
@@ -734,7 +748,8 @@ fn security_from_url(url: &Url, protocol: Protocol) -> Result<SecurityOptions, P
             Ok(SecurityOptions::Reality(RealityOptions {
                 public_key,
                 short_id,
-                spider_x: query_value(url, "spx"),
+                spider_x: query_value(url, "spx").filter(|value| !value.is_empty()),
+                fingerprint: query_value(url, "fp").filter(|value| !value.is_empty()),
             }))
         }
         _ => Err(ParseError::UnsupportedCapability("security")),
@@ -806,6 +821,12 @@ fn reject_inapplicable_transport_parameters(
     {
         return Err(ParseError::UnsupportedCapability("path-parameter"));
     }
+    if let Some(header_type) = query_value(url, "headerType")
+        && !header_type.is_empty()
+        && header_type != "none"
+    {
+        return Err(ParseError::UnsupportedCapability("tcp-header"));
+    }
     Ok(())
 }
 
@@ -820,14 +841,33 @@ fn reject_inapplicable_security_parameters(
     {
         return Err(ParseError::UnsupportedCapability("reality-parameter"));
     }
+    if security == Security::None && query_value(url, "fp").is_some() {
+        return Err(ParseError::UnsupportedCapability("tls-parameter"));
+    }
     if security != Security::Tls
-        && ["fp", "alpn", "allowInsecure", "allow_insecure"]
+        && ["alpn", "allowInsecure", "allow_insecure"]
             .iter()
             .any(|name| query_value(url, name).is_some())
     {
         return Err(ParseError::UnsupportedCapability("tls-parameter"));
     }
     Ok(())
+}
+
+fn sanitize_display_name(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let decoded = percent_decode_str(raw)
+        .decode_utf8()
+        .map(|value| value.into_owned())
+        .unwrap_or_else(|_| raw.to_owned());
+    let cleaned: String = decoded
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn decoded_user(value: &str) -> Result<String, ParseError> {

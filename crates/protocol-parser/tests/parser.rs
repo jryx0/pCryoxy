@@ -653,3 +653,47 @@ fn subscription_fetch_oversize_and_bad_body_do_not_commit_staging() {
     assert!(invalid_limits_fetcher.limits.is_none());
     assert!(store.staged.is_empty());
 }
+
+#[test]
+fn v2rayn_vless_reality_vision_tcp_link_imports_with_fp_headertype_and_remark() {
+    let mut store = TestStore::new();
+    let link = concat!(
+        "vless://00000000-0000-4000-8000-000000000000@198.51.100.10:443",
+        "?encryption=none&flow=xtls-rprx-vision&security=reality&sni=example.com",
+        "&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "&sid=0102030405060708&type=tcp&headerType=none#Synthetic-Node\n"
+    );
+    let prepared = prepare_import(
+        &empty_snapshot(),
+        link.as_bytes(),
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    let node = &prepared.change().snapshot().as_snapshot().nodes[0];
+    assert_eq!(node.display_name.as_str(), "Synthetic-Node");
+    assert_eq!(node.endpoint.address(), "198.51.100.10");
+    assert!(matches!(
+        &node.options,
+        core_ir::ProtocolOptions::Vless(vless) if vless.flow == core_ir::VlessFlow::XtlsRprxVision
+    ));
+    assert!(matches!(
+        &node.link.security_options,
+        core_ir::SecurityOptions::Reality(reality)
+            if reality.fingerprint.as_deref() == Some("chrome")
+    ));
+
+    let rejected = prepare_import(
+        &empty_snapshot(),
+        b"vless://00000000-0000-4000-8000-000000000000@198.51.100.10:80?type=tcp&headerType=http",
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(
+        rejected,
+        ParseError::BatchRejected(ref errors)
+            if errors[0].code == "unsupported_capability"
+    ));
+}

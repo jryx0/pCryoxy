@@ -50,7 +50,12 @@ pub(crate) fn build_snapshot<S: StagingSecretStore>(
         }
 
         let id = next_node_id(&nodes, fingerprint.as_bytes())?;
-        let display_name = display_name(fingerprint.as_bytes())?;
+        let display_name = match candidate.display_name {
+            Some(name) => {
+                DisplayName::new(name).map_err(|_| ParseError::InvalidField("display-name"))?
+            }
+            None => display_name(fingerprint.as_bytes())?,
+        };
         nodes.push(Node {
             id,
             display_name,

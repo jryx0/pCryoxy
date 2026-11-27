@@ -63,7 +63,16 @@ try {
     $source = Join-Path (Split-Path $xray -Parent) $asset
     if (Test-Path $source) { Copy-Item $source (Join-Path $release $asset) -Force }
   }
+  $distWin = Join-Path $repo "dist\windows-x64"
+  New-Item -ItemType Directory -Force -Path $distWin | Out-Null
+  Copy-Item (Join-Path $release "pcryoxy.exe") (Join-Path $distWin "pcryoxy.exe") -Force
+  Copy-Item $xray (Join-Path $distWin $pin.executable.path) -Force
+  foreach ($asset in @("geoip.dat", "geosite.dat")) {
+    $source = Join-Path (Split-Path $xray -Parent) $asset
+    if (Test-Path $source) { Copy-Item $source (Join-Path $distWin $asset) -Force }
+  }
   Write-Host "Staged verified core beside pcryoxy.exe: xray.exe ($size bytes, $hash)"
+  Write-Host "Clean Windows x64 portable package staged at: $distWin"
 } finally {
   Pop-Location
 }

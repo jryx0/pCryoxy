@@ -92,6 +92,22 @@ try {
   } finally {
     Pop-Location
   }
+
+  $apkBase = Join-Path $repo "crates\tauri-app\gen\android\app\build\outputs\apk"
+  foreach ($pair in @(
+    @{ Sub = "arm64"; Dist = "arm64-v8a" },
+    @{ Sub = "x86_64"; Dist = "x86_64" }
+  )) {
+    $srcDir = Join-Path $apkBase "$($pair.Sub)\release"
+    if (Test-Path $srcDir) {
+      $distApkDir = Join-Path $repo "dist\android\$($pair.Dist)"
+      New-Item -ItemType Directory -Force -Path $distApkDir | Out-Null
+      Get-ChildItem -Path $srcDir -Filter "*.apk" -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $distApkDir $_.Name) -Force
+      }
+      Write-Host "Clean Android $($pair.Dist) APK staged at: $distApkDir"
+    }
+  }
 } finally {
   Pop-Location
 }

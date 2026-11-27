@@ -700,6 +700,9 @@ fn build_security_settings(node: &Node, stream: &mut Value) -> Result<(), BuildE
             if let Some(spider_x) = &options.spider_x {
                 settings["spiderX"] = json!(spider_x);
             }
+            if let Some(fingerprint) = &options.fingerprint {
+                settings["fingerprint"] = json!(fingerprint);
+            }
             stream["realitySettings"] = settings;
         }
     }
@@ -1853,6 +1856,7 @@ mod tests {
                     public_key: [0; 32],
                     short_id: Vec::new(),
                     spider_x: None,
+                    fingerprint: None,
                 }),
                 "masque-reality-unsupported",
             ),
@@ -1945,6 +1949,7 @@ mod tests {
             public_key: [0; 32],
             short_id: Vec::new(),
             spider_x: None,
+            fingerprint: None,
         });
         let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
         assert!(matches!(

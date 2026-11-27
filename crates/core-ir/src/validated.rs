@@ -1168,6 +1168,7 @@ enum StoredSecurityOptions {
         public_key: [u8; 32],
         short_id: Vec<u8>,
         spider_x: Option<String>,
+        fingerprint: Option<String>,
     },
 }
 
@@ -1184,6 +1185,7 @@ impl From<&SecurityOptions> for StoredSecurityOptions {
                 public_key: options.public_key,
                 short_id: options.short_id.clone(),
                 spider_x: options.spider_x.clone(),
+                fingerprint: options.fingerprint.clone(),
             },
         }
     }
@@ -1207,11 +1209,20 @@ impl StoredSecurityOptions {
                 public_key,
                 short_id,
                 spider_x,
+                fingerprint,
             } => {
-                writer.byte(2);
-                writer.0.extend_from_slice(public_key);
-                writer.bytes(short_id)?;
-                writer.option(spider_x, |writer, value| writer.string(value))?;
+                if let Some(fingerprint) = fingerprint {
+                    writer.byte(3);
+                    writer.0.extend_from_slice(public_key);
+                    writer.bytes(short_id)?;
+                    writer.option(spider_x, |writer, value| writer.string(value))?;
+                    writer.string(fingerprint)?;
+                } else {
+                    writer.byte(2);
+                    writer.0.extend_from_slice(public_key);
+                    writer.bytes(short_id)?;
+                    writer.option(spider_x, |writer, value| writer.string(value))?;
+                }
             }
         }
         writer.bound()
@@ -1229,6 +1240,13 @@ impl StoredSecurityOptions {
                 public_key: reader.array()?,
                 short_id: reader.bytes()?.to_vec(),
                 spider_x: reader.option(WireReader::string)?,
+                fingerprint: None,
+            }),
+            3 => Ok(Self::Reality {
+                public_key: reader.array()?,
+                short_id: reader.bytes()?.to_vec(),
+                spider_x: reader.option(WireReader::string)?,
+                fingerprint: Some(reader.string()?),
             }),
             _ => Err(InputError::InvalidStoredData),
         }
@@ -1250,10 +1268,12 @@ impl StoredSecurityOptions {
                 public_key,
                 short_id,
                 spider_x,
+                fingerprint,
             } => SecurityOptions::Reality(RealityOptions {
                 public_key: *public_key,
                 short_id: short_id.clone(),
                 spider_x: spider_x.clone(),
+                fingerprint: fingerprint.clone(),
             }),
         }
     }
@@ -2767,6 +2787,7 @@ mod tests {
             public_key: [id as u8; 32],
             short_id: vec![id as u8],
             spider_x: Some("https://example.invalid".to_owned()),
+            fingerprint: Some("chrome".to_owned()),
         });
         node.link.final_mask = Some(masks);
         StoredNode::from(&node)

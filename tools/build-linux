@@ -67,3 +67,8 @@ sums="target/$target/release/SHA256SUMS-pcryoxy-libraries"
 sha256sum "$@" > "$sums" || fail 30 "artifact checksum generation failed"
 sha256sum -c "$sums" || fail 30 "artifact checksum verification failed"
 cat "$sums" || fail 30 "artifact checksum output failed"
+
+dist_dir="$root/dist/linux-$target"
+mkdir -p "$dist_dir"
+cp "$@" "$sums" "$dist_dir/"
+printf 'Clean Linux artifacts staged at: %s\n' "$dist_dir"
