@@ -19,5 +19,5 @@ pub use routing::{
 };
 pub use validated::{
     AffectedIds, InputError, ParsedChange, Snapshot, StoredSnapshot, ValidatedChange,
-    ValidatedSnapshot, validate_change, validate_snapshot,
+    ValidatedSnapshot, validate_change, validate_node_edit, validate_snapshot,
 };

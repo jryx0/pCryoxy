@@ -4,6 +4,7 @@ use crate::public_dto::ErrorCode;
 pub enum CoreError {
     UnsupportedCapability,
     InvalidConfig,
+    GeoTagMissing,
     Unavailable,
     DeadlineUnknown,
     Rejected,
@@ -17,6 +18,7 @@ impl CoreError {
         match self {
             Self::UnsupportedCapability => ErrorCode::UnsupportedCapability,
             Self::InvalidConfig | Self::Rejected => ErrorCode::InvalidInput,
+            Self::GeoTagMissing => ErrorCode::GeoTagMissing,
             Self::Unavailable => ErrorCode::CoreUnavailable,
             Self::DeadlineUnknown => ErrorCode::DeadlineUnknown,
             Self::VerificationFailed => ErrorCode::PreflightFailed,

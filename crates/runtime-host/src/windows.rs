@@ -1,22 +1,21 @@
-use std::fmt::Write as _;
-use std::net::Ipv4Addr;
-
 use core_ir::{Snapshot, StoredSnapshot, validate_snapshot};
 use engine_scheduler::{Http204Prober, MonotonicClock, Scheduler};
 use plugin_sdk::public_dto::ConnectionMode;
-use plugin_xray::config::{
-    BuildContext, InboundProtocol, InboundSpec, RuntimePlatform, SchedulingInput,
-};
+use plugin_xray::config::{BuildContext, RuntimePlatform, SchedulingInput};
 use plugin_xray::{AdapterOptions, XrayCoreAdapter};
 use secure_store::Vault;
 use secure_store::windows::Windows;
+use std::fmt::Write as _;
 use zeroize::Zeroizing;
 
 use crate::confirmation::ConfirmationBackend;
-use crate::host::{HostConfig, RuntimeHost};
+use crate::host::{
+    HostConfig, RuntimeHost, choose_probe_port, core_inbound_configuration, core_outbound_defaults,
+    validate_active_proxy_state,
+};
 use crate::persistence::{
-    PersistedState, initialize_paths, load_pointer, read_snapshot, vault_version_string,
-    write_pointer, write_snapshot,
+    PersistedState, apply_legacy_core_port, initialize_paths, load_pointer, migrate_v1,
+    read_snapshot, vault_version_string, write_pointer, write_snapshot,
 };
 use crate::secret_store::SharedSecretStore;
 use crate::system_proxy::SystemProxyBackend;
@@ -25,7 +24,7 @@ pub type WindowsRuntimeHost<B, K> =
     RuntimeHost<XrayCoreAdapter<SharedSecretStore<Vault>>, Vault, B, K>;
 
 pub fn open_windows<B, K>(
-    config: HostConfig,
+    mut config: HostConfig,
     proxy: std::sync::Arc<B>,
     confirmation: std::sync::Arc<K>,
 ) -> Result<WindowsRuntimeHost<B, K>, &'static str>
@@ -35,6 +34,12 @@ where
 {
     initialize_paths(&config.paths).map_err(|_| "host-storage-initialize")?;
     let (store, snapshot, state) = load_or_initialize(&config)?;
+    config.socks_port = state.core_settings.primary_port;
+    config.probe_port = choose_probe_port(&state.core_settings, config.probe_port)
+        .map_err(|_| "probe-port-unavailable")?;
+    let (inbounds, inbound_options) =
+        core_inbound_configuration(&state.core_settings, config.probe_port, &state)
+            .map_err(|_| "inbound-configuration")?;
     let shared = SharedSecretStore::new(store);
     let mut options = AdapterOptions::new(config.core_path.clone());
     options.asset_dir = config.core_path.parent().map(ToOwned::to_owned);
@@ -42,37 +47,34 @@ where
     options.startup_deadline = std::time::Duration::from_secs(20);
     let context = BuildContext {
         platform: RuntimePlatform::Windows,
-        inbounds: vec![
-            InboundSpec {
-                tag: "user-socks".to_owned(),
-                listen: Ipv4Addr::LOCALHOST.into(),
-                port: Some(config.socks_port),
-                protocol: InboundProtocol::Socks,
-                sniffing: false,
-                probe_only: false,
-                probe_credentials: None,
-            },
-            InboundSpec {
-                tag: "probe-socks".to_owned(),
-                listen: Ipv4Addr::LOCALHOST.into(),
-                port: Some(config.probe_port),
-                protocol: InboundProtocol::Socks,
-                sniffing: false,
-                probe_only: true,
-                probe_credentials: Some((state.probe_username(), state.probe_password())),
-            },
-        ],
+        allow_lan: state.core_settings.allow_lan,
+        inbound_options,
+        outbound_defaults: core_outbound_defaults(&state.core_settings),
+        inbounds,
         probe: None,
-        geo_labels: Default::default(),
+        geo_labels: match options.asset_dir.as_deref() {
+            Some(path) => {
+                plugin_xray::config::load_geo_labels(path).map_err(|_| "geo-assets-invalid")?
+            }
+            None => Default::default(),
+        },
         scheduling: SchedulingInput::default(),
     };
     let adapter = XrayCoreAdapter::new(options, context, shared.clone());
-    let scheduler = Scheduler::new(
+    let mut scheduler = Scheduler::new(
         adapter,
         std::sync::Arc::new(Http204Prober::new()),
         std::sync::Arc::new(MonotonicClock::default()),
         Zeroizing::new(config.probe_url.clone()),
     );
+    scheduler
+        .set_policy(
+            state
+                .health_settings
+                .policy()
+                .map_err(|_| "health-settings")?,
+        )
+        .map_err(|_| "health-settings")?;
     let mut host = RuntimeHost::new(
         config,
         shared,
@@ -82,17 +84,15 @@ where
         proxy,
         confirmation,
     );
-    let _ = host.recover_proxy();
+    host.recover_proxy().map_err(|_| "proxy-recovery")?;
     Ok(host)
 }
 
 fn load_or_initialize(
     config: &HostConfig,
 ) -> Result<(Vault, core_ir::ValidatedSnapshot, PersistedState), &'static str> {
-    if let Some(state) = load_pointer(&config.paths).map_err(|_| "host-pointer-load")? {
-        if state.schema_version != 1 {
-            return Err("host-pointer-version");
-        }
+    if let Some(mut state) = load_pointer(&config.paths).map_err(|_| "host-pointer-load")? {
+        apply_legacy_core_port(&mut state, config.socks_port).map_err(|_| "legacy-core-port")?;
         let backend = Windows::open(&config.paths.vault).map_err(|_| "vault-open")?;
         let vault_version = state.vault_version().map_err(|_| "vault-version")?;
         let vault = Vault::reopen(backend, vault_version).map_err(|_| "vault-reopen")?;
@@ -105,6 +105,13 @@ fn load_or_initialize(
         if snapshot.as_snapshot().revision.get() != state.config_revision {
             return Err("snapshot-pointer-revision");
         }
+        let state = if state.schema_version == 1 {
+            migrate_v1(&config.paths, &state, &vault).map_err(|_| "host-pointer-migration")?
+        } else {
+            state
+        };
+        validate_active_proxy_state(&state, snapshot.as_snapshot())
+            .map_err(|_| "active-proxy-target")?;
         return Ok((vault, snapshot, state));
     }
 
@@ -138,16 +145,30 @@ fn load_or_initialize(
         .map_err(|_| "snapshot-encode")?;
     let snapshot_name = write_snapshot(&config.paths, 1, &encoded).map_err(|_| "snapshot-write")?;
     let state = PersistedState {
-        schema_version: 1,
+        schema_version: 2,
         config_revision: 1,
         snapshot: snapshot_name,
         vault_version: vault_version_string(version),
-        probe_username_ref: username.0,
-        probe_password_ref: password_ref.0,
+        probe_username_ref: username.stored(),
+        probe_password_ref: password_ref.stored(),
         connection_mode: ConnectionMode::LocalProxy,
         probe_url: config.probe_url.clone(),
+        health_settings: Default::default(),
+        core_settings: plugin_sdk::public_dto::CoreSettingsDto {
+            primary_port: config.socks_port,
+            ..Default::default()
+        },
+        legacy_core_settings_missing: false,
+        lan_username_ref: None,
+        lan_password_ref: None,
+        tun_settings: Default::default(),
+        active_proxy_target: None,
+        default_proxy_rule_id: None,
+        proxy_rule_ids: Vec::new(),
+        routing_rulesets: None,
         subscriptions: Vec::new(),
         proxy_recovery: None,
+        proxy_transition: None,
     };
     write_pointer(&config.paths, &state).map_err(|_| "pointer-write")?;
     Ok((vault, snapshot, state))

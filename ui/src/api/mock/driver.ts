@@ -118,6 +118,10 @@ function confirmationKey(req: ConfirmationRequest): string {
       return `apply_update:${req.offerId}`;
     case "rollback_core":
       return `rollback_core:${req.versionId}`;
+    case "export_backup_with_credentials":
+      return "export_backup_with_credentials";
+    case "import_backup":
+      return "import_backup";
   }
 }
 
@@ -529,10 +533,41 @@ export class MockDriver implements Driver {
         const p = request.payload as Envelope<"nodes_list">["payload"];
         const limit = Math.max(1, Math.min(200, p.limit || 100));
         const offset = p.cursor ? Number(p.cursor) || 0 : 0;
-        const slice = this.world.nodes.slice(offset, offset + limit).map((n) => clone(n.view));
+        const slice = this.world.nodes.slice(offset, offset + limit).map((n) => ({
+          ...clone(n.view), ...(n.subscriptionId ? { subscriptionId: n.subscriptionId } : {}),
+        }));
         const nextCursor = offset + limit < this.world.nodes.length ? String(offset + limit) : null;
         return this.ok({ items: slice, nextCursor });
       }
+
+      case "node_traffic_snapshot":
+        return this.ok({ items: [] });
+
+      case "node_traffic_reset": {
+        const op = this.recordOp("config_apply", "applied", 100);
+        this.emit({ type: "node_traffic_batch", items: [] });
+        return this.ok({ operationId: op.id });
+      }
+
+      case "node_credentials_reveal":
+      case "node_detail_get":
+      case "node_update":
+        return this.err("unsupported_capability");
+
+      case "runtime_restart_core":
+      case "config_export_backup":
+      case "config_import_backup":
+      case "app_open_data_dir":
+      case "runtime_logs_snapshot":
+      case "tun_settings_get":
+      case "tun_settings_set":
+      case "core_settings_get":
+      case "core_settings_set":
+      case "active_proxy_target_get":
+      case "active_proxy_target_set":
+      case "routing_rulesets_get":
+      case "routing_rulesets_set":
+        return this.err("unsupported_capability");
 
       case "import_submit": {
         const { input } = request.payload as Envelope<"import_submit">["payload"];
@@ -620,6 +655,14 @@ export class MockDriver implements Driver {
               label,
               enabled: true,
               intervalSeconds: 3600,
+              fetchMode: "direct",
+              remarkFilter: "",
+              filterMode: "exclude",
+              sortOrder: 0,
+              memo: "",
+              userAgent: null,
+              customHeaders: [],
+              url: input.url,
               lastRefreshAt: new Date().toISOString(),
               nodeCount: added.length,
             });
@@ -640,6 +683,7 @@ export class MockDriver implements Driver {
           }
           const op = this.recordOp("secret_replace", "running", 30);
           this.schedule(260, () => {
+            sub.url = input.url;
             sub.lastRefreshAt = new Date().toISOString();
             this.bumpRevision();
             this.updateOp(op.id, { state: "applied", progress: 100 });
@@ -771,18 +815,102 @@ export class MockDriver implements Driver {
       }
 
       case "subscriptions_list":
-        return this.ok({ items: clone(this.world.subs) });
+        return this.ok({ items: clone(this.world.subs).sort((a, b) => a.sortOrder - b.sortOrder) });
+
+      case "subscription_upsert": {
+        const p = request.payload as Envelope<"subscription_upsert">["payload"];
+        const sub = p.id === null ? undefined : this.world.subs.find((s) => s.id === p.id);
+        if ((p.id !== null && !sub) || !p.label.trim() || p.label.length > 256 ||
+            !Number.isInteger(p.intervalSeconds) || p.intervalSeconds < 0 || p.intervalSeconds > 0xffffffff ||
+            (p.sortOrder != null && (!Number.isInteger(p.sortOrder) || p.sortOrder < -2147483648 || p.sortOrder > 2147483647)) ||
+            (p.memo != null && new TextEncoder().encode(p.memo).length > 4096)) {
+          return this.err("invalid_input");
+        }
+        if (p.remarkFilter != null &&
+            (new TextEncoder().encode(p.remarkFilter).length > 256 ||
+             /[\\.^$*+?()[\]{}\p{Cc}]/u.test(p.remarkFilter) ||
+             (p.remarkFilter !== "" && p.remarkFilter.split("|").some((part) => !part)))) {
+          return this.err("invalid_input", "remarkFilter");
+        }
+        const userAgent = p.userAgent == null ? sub?.userAgent ?? null : p.userAgent || null;
+        const headers = p.customHeaders ?? sub?.customHeaders ?? [];
+        const names = new Set<string>();
+        if ((userAgent !== null && (userAgent.length > 256 || !/^[\x20-\x7e]*$/.test(userAgent))) || headers.length > 16) {
+          return this.err("invalid_input");
+        }
+        for (const header of headers) {
+          const name = header.name.toLowerCase();
+          if (!/^[!#$%&'*+.^_`|~0-9a-z-]{1,64}$/i.test(header.name) ||
+              ["host", "content-length", "transfer-encoding", "connection", "proxy-authorization", "upgrade", "te"].includes(name) ||
+              (name === "user-agent" && userAgent !== null) || names.has(name) ||
+              new TextEncoder().encode(header.value).length > 512 || /[\x00-\x08\x0a-\x1f\x7f]/.test(header.value)) {
+            return this.err("invalid_input");
+          }
+          names.add(name);
+        }
+        if (p.url) {
+          try {
+            const url = new URL(p.url);
+            if ((url.protocol !== "http:" && url.protocol !== "https:") || p.url.length > 8192 || /[\x00-\x1f\x7f]/.test(p.url)) {
+              return this.err("invalid_input", "url");
+            }
+          } catch {
+            return this.err("invalid_input", "url");
+          }
+        }
+        const op = this.recordOp("config_apply", "running", 50);
+        this.schedule(200, () => {
+          if (sub) {
+            Object.assign(sub, { label: p.label, url: p.url, enabled: p.enabled, intervalSeconds: p.intervalSeconds, fetchMode: p.fetchMode,
+              remarkFilter: p.remarkFilter ?? sub.remarkFilter, filterMode: p.filterMode ?? sub.filterMode,
+              sortOrder: p.sortOrder ?? sub.sortOrder, memo: p.memo ?? sub.memo, userAgent, customHeaders: clone(headers) });
+          } else {
+            this.world.subs.push({
+              id: `s-${this.nextSubNum++}`, label: p.label, url: p.url, enabled: p.enabled,
+              intervalSeconds: p.intervalSeconds, fetchMode: p.fetchMode, remarkFilter: p.remarkFilter ?? "",
+              filterMode: p.filterMode ?? "exclude", sortOrder: p.sortOrder ?? 0, memo: p.memo ?? "",
+              userAgent, customHeaders: clone(headers), lastRefreshAt: null, nodeCount: 0,
+            });
+          }
+          this.bumpRevision();
+          this.updateOp(op.id, { state: "applied", progress: 100 });
+        });
+        return this.ok({ operationId: op.id });
+      }
+
+      case "subscription_nodes_set": {
+        const p = request.payload as Envelope<"subscription_nodes_set">["payload"];
+        const selected = new Set(p.nodeIds);
+        if (!this.world.subs.some((sub) => sub.id === p.id) || selected.size !== p.nodeIds.length ||
+            p.nodeIds.some((id) => !this.world.nodes.some((node) => node.view.id === id))) {
+          return this.err("invalid_input");
+        }
+        const op = this.recordOp("config_apply", "running", 50);
+        this.schedule(200, () => {
+          for (const node of this.world.nodes) {
+            if (selected.has(node.view.id)) node.subscriptionId = p.id;
+            else if (node.subscriptionId === p.id) node.subscriptionId = null;
+          }
+          for (const sub of this.world.subs) {
+            sub.nodeCount = this.world.nodes.filter((node) => node.subscriptionId === sub.id).length;
+          }
+          this.bumpRevision();
+          this.updateOp(op.id, { state: "applied", progress: 100 });
+        });
+        return this.ok({ operationId: op.id });
+      }
 
       case "subscription_settings_set": {
         const p = request.payload as Envelope<"subscription_settings_set">["payload"];
         const sub = this.world.subs.find((s) => s.id === p.id);
-        if (!sub || p.intervalSeconds < 300 || p.intervalSeconds > 604800) {
+        if (!sub || !Number.isInteger(p.intervalSeconds) || p.intervalSeconds < 0 || p.intervalSeconds > 0xffffffff) {
           return this.err("invalid_input", "intervalSeconds");
         }
         const op = this.recordOp("config_apply", "running", 50);
         this.schedule(200, () => {
           sub.enabled = p.enabled;
           sub.intervalSeconds = p.intervalSeconds;
+          if (p.fetchMode !== undefined && p.fetchMode !== null) sub.fetchMode = p.fetchMode;
           this.bumpRevision();
           this.updateOp(op.id, { state: "applied", progress: 100 });
         });
@@ -793,6 +921,8 @@ export class MockDriver implements Driver {
         const p = request.payload as Envelope<"subscription_refresh">["payload"];
         const sub = this.world.subs.find((s) => s.id === p.id);
         if (!sub) return this.err("invalid_input", "id");
+        if (!sub.url) return this.err("invalid_input", "url");
+        if (!sub.enabled) return this.err("unsupported_capability");
         const op = this.recordOp("subscription_refresh", "running", 20);
         this.schedule(520, () => {
           sub.lastRefreshAt = new Date().toISOString();

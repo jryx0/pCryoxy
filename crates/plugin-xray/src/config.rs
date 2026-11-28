@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{self, Read};
 use std::net::IpAddr;
+use std::path::Path;
 
 use core_ir::{
     Action, CongestionControl, FinalMaskOption, FragmentPackets, GroupId, IpMatch,
@@ -9,6 +11,7 @@ use core_ir::{
     TransportOptions, ValidatedSnapshot, VlessEncryption, VlessFlow, VmessCipher,
 };
 use plugin_sdk::SecretStore;
+use prost::Message;
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use zeroize::Zeroizing;
@@ -27,6 +30,142 @@ pub fn masque_dns_family_matches(assigned: &[IpAddr], dns: &[IpAddr]) -> bool {
         dns.iter()
             .any(|server| address.is_ipv4() == server.is_ipv4())
     })
+}
+
+fn dns_ip_is_unsafe(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_link_local()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || (ip.segments()[0] & 0xffc0 == 0xfe80)
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| dns_ip_is_unsafe(IpAddr::V4(mapped)))
+        }
+    }
+}
+
+fn remote_dns_bootstrap_host(address: &str) -> Option<Option<String>> {
+    if address.contains('#') {
+        return None;
+    }
+    if let Ok(ip) = address.parse::<IpAddr>() {
+        return (!dns_ip_is_unsafe(ip)).then_some(None);
+    }
+    let uri: http::Uri = address.parse().ok()?;
+    let scheme = uri.scheme_str()?;
+    if !matches!(scheme, "https" | "tls") || uri.query().is_some() {
+        return None;
+    }
+    let authority = uri.authority()?;
+    if authority.as_str().contains('@') || (scheme == "tls" && !matches!(uri.path(), "" | "/")) {
+        return None;
+    }
+    let host = authority.host();
+    let port = authority.as_str().strip_prefix(host)?;
+    if !port.is_empty()
+        && port
+            .strip_prefix(':')
+            .and_then(|value| value.parse::<u16>().ok())
+            .is_none_or(|value| value == 0)
+    {
+        return None;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return (!dns_ip_is_unsafe(ip)).then_some(None);
+    }
+    let endpoint = core_ir::Endpoint::new(host, 1).ok()?;
+    let normalized = endpoint.address();
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return None;
+    }
+    Some(Some(normalized.to_owned()))
+}
+
+/// Validates the restricted DNS model without accepting raw Xray JSON.
+pub fn validate_dns_settings(settings: &plugin_sdk::public_dto::DnsSettingsDto) -> bool {
+    if settings.direct_servers.is_empty()
+        || settings.direct_servers.len() > 8
+        || settings.remote_servers.len() > 8
+    {
+        return false;
+    }
+    let direct_ok = settings.direct_servers.iter().all(|server| {
+        (server.address == "localhost"
+            || server
+                .address
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| !dns_ip_is_unsafe(ip)))
+            && server.domains.len() <= 256
+            && server.domains.iter().all(|domain| {
+                core_ir::Endpoint::new(domain, 1)
+                    .is_ok_and(|endpoint| endpoint.address().parse::<IpAddr>().is_err())
+            })
+    });
+    direct_ok
+        && settings
+            .remote_servers
+            .iter()
+            .all(|address| address.len() <= 2048 && remote_dns_bootstrap_host(address).is_some())
+}
+
+#[derive(Message)]
+struct GeoList {
+    #[prost(message, repeated, tag = "1")]
+    entries: Vec<GeoEntry>,
+}
+
+#[derive(Message)]
+struct GeoEntry {
+    #[prost(string, tag = "1")]
+    code: String,
+}
+
+/// Reads GeoIP and GeoSite category names, qualified by their asset type.
+pub fn load_geo_labels(asset_dir: &Path) -> io::Result<BTreeSet<String>> {
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let mut labels = BTreeSet::new();
+    for (name, kind) in [("geoip.dat", "geoip"), ("geosite.dat", "geosite")] {
+        let file = match std::fs::File::open(asset_dir.join(name)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "geo asset too large",
+            ));
+        }
+        let list = GeoList::decode(bytes.as_slice())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid geo asset"))?;
+        if list.entries.len() > 100_000 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many geo labels",
+            ));
+        }
+        for entry in list.entries {
+            if entry.code.is_empty() || entry.code.len() > 128 || !entry.code.is_ascii() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid geo label",
+                ));
+            }
+            labels.insert(format!("{kind}:{}", entry.code.to_ascii_lowercase()));
+        }
+    }
+    Ok(labels)
 }
 
 /// Ordered system outbounds for inclusion in a startup configuration.
@@ -68,6 +207,7 @@ pub struct InboundSpec {
     pub sniffing: bool,
     pub probe_only: bool,
     pub probe_credentials: Option<(SecretRef, SecretRef)>,
+    pub auth_credentials: Option<(SecretRef, SecretRef)>,
 }
 
 #[derive(Clone)]
@@ -79,10 +219,43 @@ pub struct ProbeSpec {
 #[derive(Clone)]
 pub struct BuildContext {
     pub platform: RuntimePlatform,
+    pub allow_lan: bool,
+    pub inbound_options: InboundOptions,
+    pub outbound_defaults: OutboundDefaults,
     pub inbounds: Vec<InboundSpec>,
     pub probe: Option<ProbeSpec>,
+    /// Asset-qualified lower-case labels, e.g. `geoip:cn` or `geosite:cn`.
     pub geo_labels: BTreeSet<String>,
     pub scheduling: SchedulingInput,
+}
+
+#[derive(Clone, Default)]
+pub struct OutboundDefaults {
+    pub fingerprint: Option<String>,
+    pub user_agent: Option<String>,
+    pub mux_enabled: bool,
+    pub mux_concurrency: u16,
+    pub mux_xudp_concurrency: u16,
+    pub domain_strategy: plugin_sdk::public_dto::DomainStrategy,
+    pub dns: plugin_sdk::public_dto::DnsSettingsDto,
+    pub dns_target: Option<Action>,
+}
+
+#[derive(Clone)]
+pub struct InboundOptions {
+    pub enable_udp: bool,
+    pub sniff_dest_override: Vec<core_ir::SniffProtocol>,
+    pub sniff_route_only: bool,
+}
+
+impl Default for InboundOptions {
+    fn default() -> Self {
+        Self {
+            enable_udp: true,
+            sniff_dest_override: vec![core_ir::SniffProtocol::Http, core_ir::SniffProtocol::Tls],
+            sniff_route_only: false,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -187,7 +360,13 @@ pub fn build_startup_config<S: SecretStore>(
         (None, _) => return Err(BuildError::InvalidProbe("multiple-probe-inbounds")),
         (Some(_), _) => return Err(BuildError::InvalidProbe("probe-inbound-mismatch")),
     }
-    let inbounds = build_inbounds(&context.inbounds, context.platform, secrets)?;
+    let inbounds = build_inbounds(
+        &context.inbounds,
+        context.platform,
+        context.allow_lan,
+        &context.inbound_options,
+        secrets,
+    )?;
     let mut outbounds = system_outbounds().to_vec();
 
     let mut balancers =
@@ -203,7 +382,11 @@ pub fn build_startup_config<S: SecretStore>(
         outbound["tag"] = Value::String(probe_outbound_tag(node.id, snapshot.revision.get()));
         outbounds.push(outbound);
     }
+    for outbound in &mut outbounds {
+        apply_outbound_defaults(outbound, &context.outbound_defaults);
+    }
     let mut rules = build_routing(snapshot, context)?;
+    let dns = build_dns(snapshot, &context.outbound_defaults, &mut rules)?;
     if let Some(probe) = &context.probe {
         let inbound = probe_inbounds
             .first()
@@ -227,19 +410,188 @@ pub fn build_startup_config<S: SecretStore>(
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {
-            "domainStrategy": "AsIs",
+            "domainStrategy": match context.outbound_defaults.domain_strategy {
+                plugin_sdk::public_dto::DomainStrategy::AsIs => "AsIs",
+                plugin_sdk::public_dto::DomainStrategy::IPIfNonMatch => "IPIfNonMatch",
+                plugin_sdk::public_dto::DomainStrategy::IPOnDemand => "IPOnDemand",
+            },
             "rules": rules,
             "balancers": balancers
         },
-        "dns": { "servers": ["localhost"] }
+        "dns": dns
     }))
+}
+
+fn build_dns(
+    snapshot: &Snapshot,
+    defaults: &OutboundDefaults,
+    rules: &mut Vec<Value>,
+) -> Result<Value, BuildError> {
+    use plugin_sdk::public_dto::{DnsQueryStrategy, DnsSettingsDto};
+
+    let settings = &defaults.dns;
+    if !validate_dns_settings(settings) {
+        return Err(BuildError::InvalidRoutingTarget("dns settings".to_owned()));
+    }
+    if settings == &DnsSettingsDto::default() {
+        return Ok(json!({ "servers": ["localhost"] }));
+    }
+    let has_remote = !settings.remote_servers.is_empty();
+    let mut bootstrap = BTreeSet::new();
+    if has_remote {
+        for address in &settings.remote_servers {
+            if let Some(Some(host)) = remote_dns_bootstrap_host(address) {
+                bootstrap.insert(format!("full:{host}"));
+            }
+        }
+    }
+    let mut servers = Vec::new();
+    for server in &settings.direct_servers {
+        let mut domains = bootstrap.clone();
+        for domain in &server.domains {
+            let endpoint = core_ir::Endpoint::new(domain, 1)
+                .map_err(|_| BuildError::InvalidRoutingTarget("dns domain".to_owned()))?;
+            domains.insert(format!("domain:{}", endpoint.address()));
+        }
+        let mut entry = json!({
+            "address": server.address,
+            "tag": "sys/dns-direct",
+            "skipFallback": has_remote
+        });
+        if !domains.is_empty() {
+            entry["domains"] = json!(domains);
+        }
+        servers.push(entry);
+    }
+    for address in &settings.remote_servers {
+        servers.push(json!({ "address": address, "tag": "sys/dns-remote" }));
+    }
+    if settings
+        .direct_servers
+        .iter()
+        .any(|server| server.address != "localhost")
+    {
+        rules.insert(
+            0,
+            json!({
+                "type": "field", "inboundTag": ["sys/dns-direct"], "outboundTag": "sys/direct"
+            }),
+        );
+    }
+    if has_remote {
+        let mut route = json!({ "type": "field", "inboundTag": ["sys/dns-remote"] });
+        match defaults.dns_target.unwrap_or(Action::Reject) {
+            Action::Reject => route["outboundTag"] = json!("sys/reject"),
+            Action::Node(node) => {
+                if !snapshot.nodes.iter().any(|entry| entry.id == node) {
+                    return Err(BuildError::MissingNode(node));
+                }
+                route["balancerTag"] = json!(single_node_balancer_tag(node));
+            }
+            Action::Group(group) => {
+                if !snapshot.groups.iter().any(|entry| entry.id == group) {
+                    return Err(BuildError::MissingGroup(group));
+                }
+                route["balancerTag"] = json!(group_tag(group));
+            }
+            Action::Direct => {
+                return Err(BuildError::InvalidRoutingTarget("dns target".to_owned()));
+            }
+        }
+        rules.insert(0, route);
+    }
+    Ok(json!({
+        "servers": servers,
+        "queryStrategy": match settings.query_strategy {
+            DnsQueryStrategy::UseIP => "UseIP",
+            DnsQueryStrategy::UseIPv4 => "UseIPv4",
+            DnsQueryStrategy::UseIPv6 => "UseIPv6",
+        },
+        "disableCache": settings.disable_cache,
+        "disableFallbackIfMatch": has_remote
+    }))
+}
+
+fn apply_outbound_defaults(outbound: &mut Value, defaults: &OutboundDefaults) {
+    if defaults.mux_enabled
+        && matches!(
+            outbound["protocol"].as_str(),
+            Some("vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria")
+        )
+    {
+        outbound["mux"] = json!({
+            "enabled": true,
+            "concurrency": defaults.mux_concurrency,
+            "xudpConcurrency": defaults.mux_xudp_concurrency
+        });
+    }
+    let Some(stream) = outbound.get_mut("streamSettings") else {
+        return;
+    };
+    if let Some(fingerprint) = defaults
+        .fingerprint
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        let security = stream["security"].as_str().unwrap_or_default();
+        let key = match security {
+            "tls" => Some("tlsSettings"),
+            "reality" => Some("realitySettings"),
+            _ => None,
+        };
+        if let Some(key) = key
+            && stream[key]["fingerprint"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            stream[key]["fingerprint"] = json!(fingerprint);
+        }
+    }
+    if let Some(user_agent) = defaults
+        .user_agent
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        let key = match stream["network"].as_str() {
+            Some("websocket") => Some("wsSettings"),
+            Some("httpupgrade") => Some("httpupgradeSettings"),
+            Some("splithttp") => Some("splithttpSettings"),
+            _ => None,
+        };
+        if let Some(key) = key
+            && !stream[key]["headers"].as_object().is_some_and(|headers| {
+                headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("user-agent"))
+            })
+        {
+            stream[key]["headers"]["User-Agent"] = json!(user_agent);
+        }
+    }
 }
 
 fn build_inbounds<S: SecretStore>(
     inbounds: &[InboundSpec],
     platform: RuntimePlatform,
+    allow_lan: bool,
+    options: &InboundOptions,
     secrets: &S,
 ) -> Result<Vec<Value>, BuildError> {
+    let mut sniff_dest_override = Vec::new();
+    for item in &options.sniff_dest_override {
+        let value = match item {
+            core_ir::SniffProtocol::Http => "http",
+            core_ir::SniffProtocol::Tls => "tls",
+            core_ir::SniffProtocol::Quic => "quic",
+            core_ir::SniffProtocol::BitTorrent => {
+                return Err(BuildError::InvalidInbound("sniff-destination"));
+            }
+        };
+        if sniff_dest_override.contains(&value) {
+            return Err(BuildError::InvalidInbound("sniff-destination"));
+        }
+        sniff_dest_override.push(value);
+    }
     let mut tags = BTreeSet::new();
     let mut result = Vec::with_capacity(inbounds.len());
     for inbound in inbounds {
@@ -253,11 +605,14 @@ fn build_inbounds<S: SecretStore>(
         }
         let (protocol, settings) = match inbound.protocol {
             InboundProtocol::Socks | InboundProtocol::Http => {
-                if !matches!(
+                let loopback = matches!(
                     inbound.listen,
                     IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
-                ) || inbound.port.is_none_or(|port| port == 0)
-                {
+                );
+                let lan = allow_lan
+                    && !inbound.probe_only
+                    && inbound.listen == IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+                if (!loopback && !lan) || inbound.port.is_none_or(|port| port == 0) {
                     return Err(BuildError::InvalidInbound("listener"));
                 }
                 if inbound.probe_credentials.is_some()
@@ -265,13 +620,16 @@ fn build_inbounds<S: SecretStore>(
                 {
                     return Err(BuildError::InvalidInbound("probe-socks-credentials"));
                 }
+                if inbound.auth_credentials.is_some() && inbound.probe_only {
+                    return Err(BuildError::InvalidInbound("business-auth-credentials"));
+                }
                 if inbound.probe_only
                     && (inbound.protocol != InboundProtocol::Socks
                         || inbound.probe_credentials.is_none())
                 {
                     return Err(BuildError::InvalidInbound("probe-socks-credentials"));
                 }
-                let settings = if let Some((user, pass)) = inbound.probe_credentials {
+                let mut settings = if let Some((user, pass)) = inbound.probe_credentials {
                     let username = Zeroizing::new(read_secret_text(secrets, user)?);
                     let password = Zeroizing::new(read_secret_text(secrets, pass)?);
                     if username.is_empty() || password.is_empty() {
@@ -286,9 +644,31 @@ fn build_inbounds<S: SecretStore>(
                             }))
                             .collect::<Vec<_>>()
                     })
+                } else if let Some((user, pass)) = inbound.auth_credentials {
+                    let username = Zeroizing::new(read_secret_text(secrets, user)?);
+                    let password = Zeroizing::new(read_secret_text(secrets, pass)?);
+                    if username.is_empty()
+                        || password.is_empty()
+                        || username.len() > 255
+                        || password.len() > 255
+                        || username.bytes().any(|byte| byte.is_ascii_control())
+                        || password.bytes().any(|byte| byte.is_ascii_control())
+                    {
+                        return Err(BuildError::InvalidInbound("business-auth-credentials"));
+                    }
+                    let mut settings = json!({
+                        "accounts": [{ "user": username.as_str(), "pass": password.as_str() }]
+                    });
+                    if inbound.protocol == InboundProtocol::Socks {
+                        settings["auth"] = json!("password");
+                    }
+                    settings
                 } else {
                     json!({})
                 };
+                if inbound.protocol == InboundProtocol::Socks {
+                    settings["udp"] = json!(options.enable_udp && !inbound.probe_only);
+                }
                 (
                     if inbound.protocol == InboundProtocol::Socks {
                         "socks"
@@ -299,7 +679,10 @@ fn build_inbounds<S: SecretStore>(
                 )
             }
             InboundProtocol::Tun => {
-                if inbound.probe_only || inbound.probe_credentials.is_some() {
+                if inbound.probe_only
+                    || inbound.probe_credentials.is_some()
+                    || inbound.auth_credentials.is_some()
+                {
                     return Err(BuildError::InvalidInbound("probe-socks-credentials"));
                 }
                 if platform == RuntimePlatform::Windows {
@@ -323,10 +706,13 @@ fn build_inbounds<S: SecretStore>(
             value["listen"] = json!(inbound.listen.to_string());
         }
         if inbound.sniffing {
+            if sniff_dest_override.is_empty() {
+                return Err(BuildError::InvalidInbound("sniff-destination"));
+            }
             value["sniffing"] = json!({
                 "enabled": true,
-                "routeOnly": true,
-                "destOverride": ["http", "tls"]
+                "routeOnly": inbound.protocol == InboundProtocol::Tun || options.sniff_route_only,
+                "destOverride": sniff_dest_override
             });
         }
         result.push(value);
@@ -341,6 +727,9 @@ fn build_inbounds<S: SecretStore>(
 
 fn build_node_outbound<S: SecretStore>(node: &Node, secrets: &S) -> Result<Value, BuildError> {
     let tag = format!("node/{}", node.id.0);
+    if node.has_missing_secrets() {
+        return Ok(json!({ "tag": tag, "protocol": "blackhole" }));
+    }
     let address = node.endpoint.address();
     let port = node.endpoint.port().get();
     if matches!(
@@ -703,6 +1092,9 @@ fn build_security_settings(node: &Node, stream: &mut Value) -> Result<(), BuildE
             if let Some(fingerprint) = &options.fingerprint {
                 settings["fingerprint"] = json!(fingerprint);
             }
+            if let Some(mldsa65_verify) = &options.mldsa65_verify {
+                settings["mldsa65Verify"] = json!(mldsa65_verify);
+            }
             stream["realitySettings"] = settings;
         }
     }
@@ -729,6 +1121,11 @@ fn build_final_masks<S: SecretStore>(
             FinalMaskOption::None => {}
             FinalMaskOption::Header { .. } => {
                 return Err(BuildError::node(node, "legacy-finalmask-header"));
+            }
+            FinalMaskOption::RedactedHeader { .. }
+            | FinalMaskOption::RedactedTcpXmc { .. }
+            | FinalMaskOption::RedactedUdpNoise { .. } => {
+                return Err(BuildError::SecretUnavailable);
             }
             FinalMaskOption::TcpFragment {
                 packets,
@@ -926,7 +1323,7 @@ fn build_routing(snapshot: &Snapshot, context: &BuildContext) -> Result<Vec<Valu
                 core_ir::DomainMatch::Suffix(value) => format!("domain:{value}"),
                 core_ir::DomainMatch::Keyword(value) => format!("keyword:{value}"),
                 core_ir::DomainMatch::GeoSite(value) => {
-                    if !context.geo_labels.contains(value) {
+                    if !context.geo_labels.contains(&format!("geosite:{value}")) {
                         return Err(BuildError::MissingGeoLabel(value.clone()));
                     }
                     format!("geosite:{value}")
@@ -938,7 +1335,7 @@ fn build_routing(snapshot: &Snapshot, context: &BuildContext) -> Result<Vec<Valu
             match ip {
                 IpMatch::Cidr(cidr) => condition.ips.push(cidr_string(cidr)),
                 IpMatch::GeoIp(value) => {
-                    if !context.geo_labels.contains(value) {
+                    if !context.geo_labels.contains(&format!("geoip:{value}")) {
                         return Err(BuildError::MissingGeoLabel(value.clone()));
                     }
                     condition.ips.push(format!("geoip:{value}"));
@@ -969,6 +1366,8 @@ fn build_routing(snapshot: &Snapshot, context: &BuildContext) -> Result<Vec<Valu
                     core_ir::Network::Udp => "udp",
                 })
                 .collect();
+        } else if rule.when.is_empty() {
+            condition.networks = vec!["tcp", "udp"];
         }
         if !rule.when.sniff.is_empty() {
             condition.protocols = rule
@@ -1265,7 +1664,7 @@ fn read_wireguard_key<S: SecretStore>(
     Ok(value)
 }
 
-fn valid_wireguard_key(value: &str) -> bool {
+pub fn valid_wireguard_key(value: &str) -> bool {
     if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return true;
     }
@@ -1477,6 +1876,365 @@ mod tests {
     struct DummySecrets;
     struct EmptySecrets;
 
+    #[test]
+    fn dns_model_rejects_recursive_and_unstructured_servers() {
+        use plugin_sdk::public_dto::{DirectDnsServerDto, DnsSettingsDto};
+
+        let mut settings = DnsSettingsDto::default();
+        assert!(validate_dns_settings(&settings));
+        settings.remote_servers = vec![
+            "https://dns.example.invalid/dns-query".to_owned(),
+            "tls://dns.example.invalid:853".to_owned(),
+        ];
+        settings.direct_servers[0].domains = vec!["internal.example.invalid".to_owned()];
+        assert!(validate_dns_settings(&settings));
+        for invalid in [
+            "http://dns.example.invalid",
+            "https://user:password@dns.example.invalid/",
+            "https://dns.example.invalid/?secret=value",
+            "https://dns.example.invalid/#fragment",
+            "tls://dns.example.invalid/path",
+            "https://localhost/dns-query",
+            "127.0.0.1",
+            "tls://[::1]:853",
+            "tls://dns.example.invalid:0",
+        ] {
+            settings.remote_servers = vec![invalid.to_owned()];
+            assert!(!validate_dns_settings(&settings), "{invalid}");
+        }
+        settings.remote_servers.clear();
+        settings.direct_servers = vec![DirectDnsServerDto {
+            address: "localhost".to_owned(),
+            domains: vec!["http://bad.invalid".to_owned()],
+        }];
+        assert!(!validate_dns_settings(&settings));
+    }
+
+    #[test]
+    fn remote_dns_uses_proxy_only_and_bootstraps_explicit_hosts() {
+        use plugin_sdk::public_dto::{DirectDnsServerDto, DnsQueryStrategy, DnsSettingsDto};
+
+        let defaults = OutboundDefaults {
+            dns: DnsSettingsDto {
+                direct_servers: vec![DirectDnsServerDto {
+                    address: "localhost".to_owned(),
+                    domains: vec!["internal.example.invalid".to_owned()],
+                }],
+                remote_servers: vec!["https://dns.example.invalid/dns-query".to_owned()],
+                query_strategy: DnsQueryStrategy::UseIPv6,
+                disable_cache: true,
+            },
+            dns_target: None,
+            ..Default::default()
+        };
+        let mut snapshot = Snapshot {
+            revision: NonZeroU64::new(1).unwrap(),
+            nodes: vec![],
+            groups: vec![],
+            rules: vec![],
+        };
+        let mut rules = vec![json!({"type": "field", "outboundTag": "sys/direct"})];
+        let dns = build_dns(&snapshot, &defaults, &mut rules).unwrap();
+        assert_eq!(rules[0]["inboundTag"], json!(["sys/dns-remote"]));
+        assert_eq!(rules[0]["outboundTag"], "sys/reject");
+        assert_eq!(dns["servers"][0]["skipFallback"], true);
+        assert_eq!(
+            dns["servers"][0]["domains"],
+            json!([
+                "domain:internal.example.invalid",
+                "full:dns.example.invalid"
+            ])
+        );
+        assert_eq!(dns["servers"][1]["tag"], "sys/dns-remote");
+        assert_eq!(dns["disableFallbackIfMatch"], true);
+        assert_eq!(dns["queryStrategy"], "UseIPv6");
+        assert_eq!(dns["disableCache"], true);
+
+        let mut configured = defaults;
+        configured.dns_target = Some(Action::Node(NodeId(7)));
+        let mut rules = vec![];
+        assert!(matches!(
+            build_dns(&snapshot, &configured, &mut rules),
+            Err(BuildError::MissingNode(NodeId(7)))
+        ));
+        let mut node = hysteria_node(CongestionControl::Cubic, None);
+        node.id = NodeId(7);
+        snapshot.nodes.push(node);
+        build_dns(&snapshot, &configured, &mut rules).unwrap();
+        assert_eq!(rules[0]["balancerTag"], single_node_balancer_tag(NodeId(7)));
+        assert!(rules[0].get("outboundTag").is_none());
+    }
+
+    #[test]
+    #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
+    fn pinned_core_accepts_structured_dns_and_reject_route() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let snapshot = core_ir::validate_snapshot(Snapshot {
+            revision: NonZeroU64::new(1).unwrap(),
+            nodes: vec![],
+            groups: vec![],
+            rules: vec![],
+        })
+        .unwrap();
+        let mut defaults = OutboundDefaults::default();
+        defaults.dns.remote_servers = vec!["https://dns.example.invalid/dns-query".to_owned()];
+        let context = BuildContext {
+            platform: RuntimePlatform::Windows,
+            allow_lan: false,
+            inbound_options: InboundOptions::default(),
+            outbound_defaults: defaults,
+            inbounds: vec![],
+            probe: None,
+            geo_labels: BTreeSet::new(),
+            scheduling: SchedulingInput::default(),
+        };
+        let config = build_startup_config(&snapshot, &context, &EmptySecrets).unwrap();
+        let mut child = Command::new(std::env::var("PC07_XRAY_BIN").unwrap())
+            .args(["run", "-c", "stdin:", "-test"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&config).unwrap())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
+    fn pinned_dns_never_falls_back_to_direct_when_proxy_rejects() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct TestCore(Child);
+        impl Drop for TestCore {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        for remote_is_direct in [true, false] {
+            let direct = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let remote = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            direct
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            remote
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let socks_port = listener.local_addr().unwrap().port();
+            drop(listener);
+
+            let snapshot = core_ir::validate_snapshot(Snapshot {
+                revision: NonZeroU64::new(1).unwrap(),
+                nodes: vec![],
+                groups: vec![],
+                rules: vec![],
+            })
+            .unwrap();
+            let mut defaults = OutboundDefaults::default();
+            defaults.dns.direct_servers[0].address = "198.51.100.1".to_owned();
+            defaults.dns.direct_servers[0].domains = vec!["local.example.invalid".to_owned()];
+            defaults.dns.remote_servers = vec!["198.51.100.2".to_owned()];
+            defaults.dns.query_strategy = plugin_sdk::public_dto::DnsQueryStrategy::UseIPv4;
+            defaults.domain_strategy = plugin_sdk::public_dto::DomainStrategy::IPOnDemand;
+            let context = BuildContext {
+                platform: RuntimePlatform::Windows,
+                allow_lan: false,
+                inbound_options: InboundOptions::default(),
+                outbound_defaults: defaults,
+                inbounds: vec![],
+                probe: None,
+                geo_labels: BTreeSet::new(),
+                scheduling: SchedulingInput::default(),
+            };
+            let mut config = build_startup_config(&snapshot, &context, &EmptySecrets).unwrap();
+            config["inbounds"] = json!([{
+                "tag": "fixture/socks", "listen": "127.0.0.1", "port": socks_port,
+                "protocol": "socks", "settings": {"auth": "noauth", "udp": false}
+            }]);
+            config["dns"]["servers"][0]["address"] = json!("127.0.0.1");
+            config["dns"]["servers"][0]["port"] = json!(direct.local_addr().unwrap().port());
+            config["dns"]["servers"][1]["address"] = json!("127.0.0.1");
+            config["dns"]["servers"][1]["port"] = json!(remote.local_addr().unwrap().port());
+            if remote_is_direct {
+                config["routing"]["rules"][0]["outboundTag"] = json!("sys/direct");
+            }
+            config["routing"]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "type": "field", "ip": ["198.51.100.0/24"], "outboundTag": "sys/reject"
+                }));
+            let mut child = Command::new(std::env::var("PC07_XRAY_BIN").unwrap())
+                .args(["run", "-c", "stdin:"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(&config).unwrap())
+                .unwrap();
+            let _core = TestCore(child);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port)) {
+                    Ok(stream) => break stream,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(error) => panic!("fixture SOCKS listener failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream.write_all(&[5, 1, 0]).unwrap();
+            let mut response = [0; 2];
+            stream.read_exact(&mut response).unwrap();
+            assert_eq!(response, [5, 0]);
+            let name = b"unmatched.example.invalid";
+            let mut request = vec![5, 1, 0, 3, name.len() as u8];
+            request.extend_from_slice(name);
+            request.extend_from_slice(&80u16.to_be_bytes());
+            stream.write_all(&request).unwrap();
+
+            let mut packet = [0; 1024];
+            let received = remote.recv_from(&mut packet);
+            if remote_is_direct {
+                assert!(received.is_ok(), "fixture remote DNS was not queried");
+            } else {
+                assert!(received.is_err(), "rejected remote DNS was reached");
+            }
+            assert!(
+                direct.recv_from(&mut packet).is_err(),
+                "remote DNS failure fell back to the direct DNS server"
+            );
+        }
+    }
+
+    #[test]
+    fn geo_asset_index_loads_labels_and_rejects_malformed_data() {
+        let path = std::env::temp_dir().join(format!(
+            "pcryoxy-geo-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let list = GeoList {
+            entries: vec![
+                GeoEntry {
+                    code: "CN".to_owned(),
+                },
+                GeoEntry {
+                    code: "PRIVATE".to_owned(),
+                },
+            ],
+        };
+        std::fs::write(path.join("geoip.dat"), list.encode_to_vec()).unwrap();
+        let labels = load_geo_labels(&path).unwrap();
+        assert!(labels.contains("geoip:cn") && labels.contains("geoip:private"));
+        assert!(!labels.contains("geosite:cn"));
+        assert_eq!(labels.len(), 2);
+        std::fs::write(path.join("geosite.dat"), [0xff]).unwrap();
+        assert!(load_geo_labels(&path).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn routing_requires_geo_label_in_matching_asset() {
+        let context = BuildContext {
+            platform: RuntimePlatform::Windows,
+            allow_lan: false,
+            inbound_options: InboundOptions::default(),
+            outbound_defaults: OutboundDefaults::default(),
+            inbounds: vec![],
+            probe: None,
+            geo_labels: BTreeSet::from(["geoip:fixture".to_owned()]),
+            scheduling: SchedulingInput::default(),
+        };
+        let mut snapshot = Snapshot {
+            revision: NonZeroU64::new(1).unwrap(),
+            nodes: vec![],
+            groups: vec![],
+            rules: vec![core_ir::RoutingRule {
+                id: core_ir::RuleId(1),
+                enabled: true,
+                when: core_ir::Match {
+                    domains: vec![core_ir::DomainMatch::GeoSite("fixture".to_owned())],
+                    ..Default::default()
+                },
+                action: Action::Direct,
+            }],
+        };
+        assert!(matches!(
+            build_routing(&snapshot, &context),
+            Err(BuildError::MissingGeoLabel(_))
+        ));
+        snapshot.rules[0].when.domains.clear();
+        snapshot.rules[0].when.ips = vec![IpMatch::GeoIp("fixture".to_owned())];
+        assert!(build_routing(&snapshot, &context).is_ok());
+
+        let mut context = context;
+        context.geo_labels = BTreeSet::from(["geosite:fixture".to_owned()]);
+        assert!(matches!(
+            build_routing(&snapshot, &context),
+            Err(BuildError::MissingGeoLabel(_))
+        ));
+        snapshot.rules[0].when.ips.clear();
+        snapshot.rules[0].when.domains = vec![core_ir::DomainMatch::GeoSite("fixture".to_owned())];
+        assert!(build_routing(&snapshot, &context).is_ok());
+    }
+
+    #[test]
+    fn routing_domain_strategy_uses_official_xray_values() {
+        let snapshot = core_ir::validate_snapshot(Snapshot {
+            revision: NonZeroU64::new(1).unwrap(),
+            nodes: Vec::new(),
+            groups: Vec::new(),
+            rules: Vec::new(),
+        })
+        .unwrap();
+        let mut context = BuildContext {
+            platform: RuntimePlatform::Windows,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
+            inbounds: Vec::new(),
+            probe: None,
+            geo_labels: BTreeSet::new(),
+            scheduling: SchedulingInput::default(),
+        };
+        use plugin_sdk::public_dto::DomainStrategy;
+        for (strategy, expected) in [
+            (DomainStrategy::AsIs, "AsIs"),
+            (DomainStrategy::IPIfNonMatch, "IPIfNonMatch"),
+            (DomainStrategy::IPOnDemand, "IPOnDemand"),
+        ] {
+            context.outbound_defaults.domain_strategy = strategy;
+            let config = build_startup_config(&snapshot, &context, &EmptySecrets).unwrap();
+            assert_eq!(config["routing"]["domainStrategy"], expected);
+        }
+    }
+
     impl SecretStore for DummySecrets {
         type Error = ();
 
@@ -1507,6 +2265,44 @@ mod tests {
         ) -> Result<T, Self::Error> {
             Ok(f(b""))
         }
+    }
+
+    #[test]
+    fn business_auth_is_rendered_and_cannot_be_used_for_probe() {
+        let mut inbound = InboundSpec {
+            tag: "user-lan".to_owned(),
+            listen: Ipv4Addr::UNSPECIFIED.into(),
+            port: Some(10812),
+            protocol: InboundProtocol::Socks,
+            sniffing: false,
+            probe_only: false,
+            probe_credentials: None,
+            auth_credentials: Some((SecretRef::from_stored(1), SecretRef::from_stored(2))),
+        };
+        let values = build_inbounds(
+            &[inbound.clone()],
+            RuntimePlatform::Windows,
+            true,
+            &InboundOptions::default(),
+            &DummySecrets,
+        )
+        .unwrap();
+        assert_eq!(values[0]["settings"]["auth"], "password");
+        assert_eq!(values[0]["settings"]["accounts"][0]["user"], "x");
+        assert_eq!(values[0]["settings"]["accounts"][0]["pass"], "x");
+        inbound.listen = Ipv4Addr::LOCALHOST.into();
+        inbound.probe_only = true;
+        inbound.probe_credentials = Some((SecretRef::from_stored(1), SecretRef::from_stored(2)));
+        assert!(
+            build_inbounds(
+                &[inbound],
+                RuntimePlatform::Windows,
+                true,
+                &InboundOptions::default(),
+                &DummySecrets,
+            )
+            .is_err()
+        );
     }
 
     fn hysteria_node(congestion_control: CongestionControl, hop_interval: Option<u16>) -> Node {
@@ -1545,11 +2341,219 @@ mod tests {
                 congestion_control,
                 hop_interval_seconds: hop_interval.and_then(NonZeroU16::new),
             }),
-            credentials: SecretRef(1),
+            credentials: SecretRef::from_stored(1),
             credential_id,
             link,
             fingerprint,
             state: core_ir::NodeState::Unknown,
+        }
+    }
+
+    #[test]
+    fn missing_primary_or_nested_secret_builds_a_blackhole() {
+        let mut node = hysteria_node(CongestionControl::Bbr, None);
+        node.credentials = SecretRef::Missing;
+        let outbound = build_node_outbound(&node, &DummySecrets).unwrap();
+        assert_eq!(outbound["tag"], "node/9");
+        assert_eq!(outbound["protocol"], "blackhole");
+        node.credentials = SecretRef::from_stored(1);
+        node.link.final_mask = Some(vec![FinalMaskOption::UdpSalamander {
+            password: SecretRef::Missing,
+        }]);
+        let outbound = build_node_outbound(&node, &DummySecrets).unwrap();
+        assert_eq!(outbound["protocol"], "blackhole");
+    }
+
+    #[test]
+    #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
+    fn pinned_core_accepts_redacted_node_route_as_blackhole() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut node = hysteria_node(CongestionControl::Bbr, None);
+        node.credentials = SecretRef::Missing;
+        let snapshot = core_ir::validate_snapshot(Snapshot {
+            revision: NonZeroU64::new(1).unwrap(),
+            nodes: vec![node],
+            groups: vec![],
+            rules: vec![node_rule(1, 9)],
+        })
+        .unwrap();
+        let context = BuildContext {
+            platform: RuntimePlatform::Windows,
+            allow_lan: false,
+            inbound_options: InboundOptions::default(),
+            outbound_defaults: OutboundDefaults::default(),
+            inbounds: vec![],
+            probe: None,
+            geo_labels: BTreeSet::new(),
+            scheduling: SchedulingInput::default(),
+        };
+        let config = build_startup_config(&snapshot, &context, &EmptySecrets).unwrap();
+        let selected = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outbound| outbound["tag"] == "pool/node-9/9/1")
+            .unwrap();
+        assert_eq!(selected["protocol"], "blackhole");
+        let mut child = Command::new(std::env::var("PC07_XRAY_BIN").unwrap())
+            .args(["run", "-c", "stdin:", "-test"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&config).unwrap())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn reality_verification_value_is_mapped_to_xray() {
+        let mut node = hysteria_node(CongestionControl::Cubic, None);
+        node.link.security = core_ir::Security::Reality;
+        node.link.security_options = SecurityOptions::Reality(core_ir::RealityOptions {
+            public_key: [0; 32],
+            short_id: Vec::new(),
+            spider_x: None,
+            fingerprint: None,
+            mldsa65_verify: Some("fixture-verifier".to_owned()),
+        });
+        let mut stream = json!({});
+        build_security_settings(&node, &mut stream).unwrap();
+        assert_eq!(
+            stream["realitySettings"]["mldsa65Verify"],
+            "fixture-verifier"
+        );
+    }
+
+    #[test]
+    fn outbound_defaults_respect_node_fingerprints_and_http_transports() {
+        let defaults = OutboundDefaults {
+            fingerprint: Some("firefox".to_owned()),
+            user_agent: Some("fixture-agent".to_owned()),
+            ..Default::default()
+        };
+        for (security, settings) in [("tls", "tlsSettings"), ("reality", "realitySettings")] {
+            for (network, transport) in [
+                ("websocket", "wsSettings"),
+                ("httpupgrade", "httpupgradeSettings"),
+                ("splithttp", "splithttpSettings"),
+            ] {
+                let mut outbound = json!({"streamSettings": {
+                    "security": security, (settings): {}, "network": network, (transport): {}
+                }});
+                apply_outbound_defaults(&mut outbound, &defaults);
+                assert_eq!(
+                    outbound["streamSettings"][settings]["fingerprint"],
+                    "firefox"
+                );
+                assert_eq!(
+                    outbound["streamSettings"][transport]["headers"]["User-Agent"],
+                    "fixture-agent"
+                );
+                outbound["streamSettings"][settings]["fingerprint"] = json!("chrome");
+                outbound["streamSettings"][transport]["headers"] =
+                    json!({"user-agent": "node-agent"});
+                apply_outbound_defaults(&mut outbound, &defaults);
+                assert_eq!(
+                    outbound["streamSettings"][settings]["fingerprint"],
+                    "chrome"
+                );
+                assert_eq!(
+                    outbound["streamSettings"][transport]["headers"]["user-agent"],
+                    "node-agent"
+                );
+                assert!(
+                    outbound["streamSettings"][transport]["headers"]
+                        .get("User-Agent")
+                        .is_none()
+                );
+            }
+        }
+        let mut raw = json!({"protocol": "vless", "streamSettings": {
+            "security": "none", "network": "tcp", "rawSettings": {}
+        }});
+        let before = raw.clone();
+        apply_outbound_defaults(&mut raw, &defaults);
+        assert_eq!(raw, before);
+        let defaults = OutboundDefaults {
+            mux_enabled: true,
+            mux_concurrency: 8,
+            mux_xudp_concurrency: 16,
+            ..defaults
+        };
+        apply_outbound_defaults(&mut raw, &defaults);
+        assert_eq!(
+            raw["mux"],
+            json!({"enabled": true, "concurrency": 8, "xudpConcurrency": 16})
+        );
+        let mut direct = json!({"tag": "sys/direct", "protocol": "freedom"});
+        apply_outbound_defaults(&mut direct, &defaults);
+        assert!(direct.get("mux").is_none());
+        for protocol in ["wireguard", "masque"] {
+            let mut native = json!({"protocol": protocol, "streamSettings": {}});
+            apply_outbound_defaults(&mut native, &defaults);
+            assert!(native.get("mux").is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
+    fn pinned_core_accepts_default_fingerprint_and_user_agent() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let binary = std::env::var("PC07_XRAY_BIN").unwrap();
+        let defaults = OutboundDefaults {
+            fingerprint: Some("firefox".to_owned()),
+            user_agent: Some("fixture-agent".to_owned()),
+            mux_enabled: true,
+            mux_concurrency: 8,
+            mux_xudp_concurrency: 16,
+            ..Default::default()
+        };
+        for (network, transport) in [
+            ("websocket", "wsSettings"),
+            ("httpupgrade", "httpupgradeSettings"),
+            ("splithttp", "splithttpSettings"),
+        ] {
+            let mut outbound = json!({
+                "tag": "fixture",
+                "protocol": "vless",
+                "settings": {"vnext": [{
+                    "address": "fixture.invalid", "port": 443,
+                    "users": [{"id": "fixture-credential", "encryption": "none"}]
+                }]},
+                "streamSettings": {
+                    "security": "tls", "tlsSettings": {},
+                    "network": network, (transport): {}
+                }
+            });
+            apply_outbound_defaults(&mut outbound, &defaults);
+            let config = json!({"outbounds": [outbound]});
+            let mut child = Command::new(&binary)
+                .args(["run", "-c", "stdin:", "-test"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(&config).unwrap())
+                .unwrap();
+            assert!(
+                child.wait().unwrap().success(),
+                "core rejected {network} defaults"
+            );
         }
     }
 
@@ -1559,8 +2563,8 @@ mod tests {
         node.options = ProtocolOptions::Masque(core_ir::MasqueOptions {
             congestion_control: CongestionControl::Bbr,
             authentication: MasqueAuthentication::Basic {
-                user: SecretRef(1),
-                pass: SecretRef(2),
+                user: SecretRef::from_stored(1),
+                pass: SecretRef::from_stored(2),
             },
             remote_dns: Vec::new(),
         });
@@ -1634,10 +2638,10 @@ mod tests {
         }
         let node = hysteria_node(CongestionControl::Bbr, None);
         let mkcp = [FinalMaskOption::UdpMkcpAes128Gcm {
-            password: SecretRef(1),
+            password: SecretRef::from_stored(1),
         }];
         let salamander = [FinalMaskOption::UdpSalamander {
-            password: SecretRef(1),
+            password: SecretRef::from_stored(1),
         }];
         for (size, permitted) in [(0, false), (1, true), (256, true), (257, false)] {
             assert_eq!(
@@ -1857,6 +2861,7 @@ mod tests {
                     short_id: Vec::new(),
                     spider_x: None,
                     fingerprint: None,
+                    mldsa65_verify: None,
                 }),
                 "masque-reality-unsupported",
             ),
@@ -1950,6 +2955,7 @@ mod tests {
             short_id: Vec::new(),
             spider_x: None,
             fingerprint: None,
+            mldsa65_verify: None,
         });
         let error = build_node_outbound(&node, &DummySecrets).unwrap_err();
         assert!(matches!(
@@ -2052,6 +3058,9 @@ mod tests {
         .unwrap();
         let context = BuildContext {
             platform: RuntimePlatform::Linux,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
             inbounds: vec![InboundSpec {
                 tag: "local-socks".to_owned(),
                 listen: "127.0.0.1".parse().unwrap(),
@@ -2060,6 +3069,7 @@ mod tests {
                 sniffing: false,
                 probe_only: false,
                 probe_credentials: None,
+                auth_credentials: None,
             }],
             probe: None,
             geo_labels: BTreeSet::new(),
@@ -2081,19 +3091,151 @@ mod tests {
             sniffing,
             probe_only: false,
             probe_credentials: None,
+            auth_credentials: None,
         };
         assert!(matches!(
-            build_inbounds(&[inbound(true)], RuntimePlatform::Windows, &DummySecrets),
+            build_inbounds(
+                &[inbound(true)],
+                RuntimePlatform::Windows,
+                false,
+                &InboundOptions::default(),
+                &DummySecrets
+            ),
             Err(BuildError::InvalidInbound("tun-unsupported"))
         ));
         assert!(matches!(
-            build_inbounds(&[inbound(false)], RuntimePlatform::Linux, &DummySecrets),
+            build_inbounds(
+                &[inbound(false)],
+                RuntimePlatform::Linux,
+                false,
+                &InboundOptions::default(),
+                &DummySecrets
+            ),
             Err(BuildError::InvalidInbound("tun-sniffing-or-port"))
         ));
-        let built = build_inbounds(&[inbound(true)], RuntimePlatform::Android, &DummySecrets)
-            .expect("TUN with route-only sniffing is supported on Android");
+        let built = build_inbounds(
+            &[inbound(true)],
+            RuntimePlatform::Android,
+            false,
+            &InboundOptions::default(),
+            &DummySecrets,
+        )
+        .expect("TUN with route-only sniffing is supported on Android");
         assert_eq!(built[0]["protocol"], "tun");
         assert_eq!(built[0]["sniffing"]["routeOnly"], true);
+    }
+
+    #[test]
+    fn lan_listeners_require_explicit_permission_and_never_include_probe() {
+        let inbound = |listen, probe_only| InboundSpec {
+            tag: "fixture".to_owned(),
+            listen,
+            port: Some(10810),
+            protocol: InboundProtocol::Socks,
+            sniffing: false,
+            probe_only,
+            probe_credentials: None,
+            auth_credentials: None,
+        };
+        let lan = Ipv4Addr::UNSPECIFIED.into();
+        assert!(matches!(
+            build_inbounds(
+                &[inbound(lan, false)],
+                RuntimePlatform::Windows,
+                false,
+                &InboundOptions::default(),
+                &DummySecrets
+            ),
+            Err(BuildError::InvalidInbound("listener"))
+        ));
+        let built = build_inbounds(
+            &[inbound(lan, false)],
+            RuntimePlatform::Windows,
+            true,
+            &InboundOptions::default(),
+            &DummySecrets,
+        )
+        .unwrap();
+        assert_eq!(built[0]["listen"], "0.0.0.0");
+        assert!(matches!(
+            build_inbounds(
+                &[inbound(lan, true)],
+                RuntimePlatform::Windows,
+                true,
+                &InboundOptions::default(),
+                &DummySecrets
+            ),
+            Err(BuildError::InvalidInbound("listener"))
+        ));
+        assert!(matches!(
+            build_inbounds(
+                &[inbound(Ipv6Addr::UNSPECIFIED.into(), false)],
+                RuntimePlatform::Windows,
+                true,
+                &InboundOptions::default(),
+                &DummySecrets
+            ),
+            Err(BuildError::InvalidInbound("listener"))
+        ));
+    }
+
+    #[test]
+    fn socks_udp_and_sniffing_options_apply_only_to_business_inbound() {
+        let business = InboundSpec {
+            tag: "business".to_owned(),
+            listen: Ipv4Addr::LOCALHOST.into(),
+            port: Some(10810),
+            protocol: InboundProtocol::Socks,
+            sniffing: true,
+            probe_only: false,
+            probe_credentials: None,
+            auth_credentials: None,
+        };
+        let probe = InboundSpec {
+            tag: "probe-socks".to_owned(),
+            listen: Ipv4Addr::LOCALHOST.into(),
+            port: Some(10811),
+            protocol: InboundProtocol::Socks,
+            sniffing: false,
+            probe_only: true,
+            probe_credentials: Some((SecretRef::from_stored(1), SecretRef::from_stored(2))),
+            auth_credentials: None,
+        };
+        let options = InboundOptions {
+            enable_udp: true,
+            sniff_dest_override: vec![SniffProtocol::Http, SniffProtocol::Quic],
+            sniff_route_only: true,
+        };
+        let built = build_inbounds(
+            &[business.clone(), probe],
+            RuntimePlatform::Windows,
+            false,
+            &options,
+            &DummySecrets,
+        )
+        .unwrap();
+        assert_eq!(built[0]["settings"]["udp"], true);
+        assert_eq!(built[1]["settings"]["udp"], false);
+        assert_eq!(
+            built[0]["sniffing"]["destOverride"],
+            json!(["http", "quic"])
+        );
+        assert_eq!(built[0]["sniffing"]["routeOnly"], true);
+        let invalid = InboundOptions {
+            enable_udp: false,
+            sniff_dest_override: vec![SniffProtocol::BitTorrent],
+            sniff_route_only: false,
+        };
+        assert!(matches!(
+            build_inbounds(
+                &[business],
+                RuntimePlatform::Windows,
+                false,
+                &invalid,
+                &DummySecrets
+            ),
+            Err(BuildError::InvalidInbound("sniff-destination"))
+        ));
     }
 
     #[test]
@@ -2112,10 +3254,14 @@ mod tests {
             protocol: InboundProtocol::Socks,
             sniffing: false,
             probe_only: true,
-            probe_credentials: Some((SecretRef(20), SecretRef(21))),
+            probe_credentials: Some((SecretRef::from_stored(20), SecretRef::from_stored(21))),
+            auth_credentials: None,
         };
         let context = BuildContext {
             platform: RuntimePlatform::Linux,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
             inbounds: vec![inbound],
             probe: None,
             geo_labels: BTreeSet::new(),
@@ -2133,6 +3279,9 @@ mod tests {
 
         let context = BuildContext {
             platform: RuntimePlatform::Linux,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
             inbounds: context.inbounds,
             probe: Some(ProbeSpec {
                 inbound_tag: "probe-socks".to_owned(),
@@ -2213,6 +3362,9 @@ mod tests {
         .unwrap();
         let context = BuildContext {
             platform: RuntimePlatform::Linux,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
             inbounds: vec![InboundSpec {
                 tag: "local-socks".to_owned(),
                 listen: Ipv4Addr::LOCALHOST.into(),
@@ -2221,6 +3373,7 @@ mod tests {
                 sniffing: false,
                 probe_only: false,
                 probe_credentials: None,
+                auth_credentials: None,
             }],
             probe: None,
             geo_labels: BTreeSet::new(),
@@ -2243,6 +3396,9 @@ mod tests {
         .unwrap();
         let context = BuildContext {
             platform: RuntimePlatform::Linux,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
             inbounds: vec![InboundSpec {
                 tag: "local-socks".to_owned(),
                 listen: Ipv4Addr::LOCALHOST.into(),
@@ -2251,6 +3407,7 @@ mod tests {
                 sniffing: false,
                 probe_only: false,
                 probe_credentials: None,
+                auth_credentials: None,
             }],
             probe: None,
             geo_labels: BTreeSet::new(),
@@ -2399,6 +3556,9 @@ mod tests {
         }
         let context = BuildContext {
             platform: RuntimePlatform::Linux,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
             inbounds: vec![],
             probe: None,
             geo_labels: BTreeSet::new(),
@@ -2433,6 +3593,9 @@ mod tests {
         .unwrap();
         let context = BuildContext {
             platform: RuntimePlatform::Linux,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
             inbounds: Vec::new(),
             probe: None,
             geo_labels: BTreeSet::new(),

@@ -69,11 +69,16 @@ impl<S: StagingSecretStore> StagingSecretStore for SharedSecretStore<S> {
 
 pub trait CoordinatedStore: StagingSecretStore {
     fn commit_staged_version(&mut self) -> Result<VaultVersion, Self::Error>;
+    fn restore_version(&mut self, version: VaultVersion) -> Result<(), Self::Error>;
 }
 
 impl CoordinatedStore for Vault {
     fn commit_staged_version(&mut self) -> Result<VaultVersion, Self::Error> {
         self.commit_staged()
+    }
+
+    fn restore_version(&mut self, version: VaultVersion) -> Result<(), Self::Error> {
+        Vault::restore_version(self, version)
     }
 }
 
@@ -82,6 +87,13 @@ impl<S: CoordinatedStore> CoordinatedStore for SharedSecretStore<S> {
         let mut store = self.inner.lock().map_err(|_| SharedStoreError::Poisoned)?;
         store
             .commit_staged_version()
+            .map_err(SharedStoreError::Store)
+    }
+
+    fn restore_version(&mut self, version: VaultVersion) -> Result<(), Self::Error> {
+        let mut store = self.inner.lock().map_err(|_| SharedStoreError::Poisoned)?;
+        store
+            .restore_version(version)
             .map_err(SharedStoreError::Store)
     }
 }

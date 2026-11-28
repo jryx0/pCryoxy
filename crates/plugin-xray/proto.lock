@@ -92,9 +92,9 @@
     "generatorDependency": "ts-rs 12.0.1",
     "command": "cargo run -p plugin-sdk --example generate_types --features typescript --locked -- --check ui/src/api/generated.ts",
     "files": [
-      { "path": "crates/plugin-sdk/src/public_dto.rs", "sha256": "4515bc6dc9ec8ac5bc8945c59970dde8ba42e9bb7fb8dace21aa95fe5bc46436" },
-      { "path": "crates/plugin-sdk/examples/generate_types.rs", "sha256": "219993ec2a9cce3337653b1b641b8a8ee642631349429f96c1e8a48cce3d3cb6" },
-      { "path": "ui/src/api/generated.ts", "sha256": "b189360cdfacd43443a2f6ece9aae3c276cc2845919c72cb0b13b23ac80565ec" }
+      { "path": "crates/plugin-sdk/src/public_dto.rs", "sha256": "99f48a0516e99adf95c02646b0b3b195aff560575ab8ec77974815ba4e07606b" },
+      { "path": "crates/plugin-sdk/examples/generate_types.rs", "sha256": "03239e9d6720a7eb21400270e56e2673575a0359dfce146e3c4828534e38746b" },
+      { "path": "ui/src/api/generated.ts", "sha256": "721a9e3308972386ce0f847fa1d6b512565ded7134478a33b1ac78f7d31ad721" }
     ]
   },
   "methods": [

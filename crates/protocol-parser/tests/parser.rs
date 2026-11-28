@@ -1,11 +1,13 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use core_ir::{CredentialId, SecretRef, Snapshot};
+use core_ir::{CredentialId, SecretRef, SecurityOptions, Snapshot, TransportOptions};
 use plugin_sdk::SecretStore;
+use plugin_sdk::public_dto::SubscriptionFilterMode;
 use protocol_parser::{
     BatchPolicy, ParseError, StagingSecretStore, SubscriptionFetchLimits, SubscriptionFetcher,
-    cancel_import, cancel_masque_credentials, prepare_import, prepare_masque_credentials,
-    prepare_subscription, prepare_subscription_with_limits,
+    cancel_import, cancel_masque_credentials, masque_credential_id, prepare_filtered_subscription,
+    prepare_import, prepare_masque_credentials, prepare_subscription,
+    prepare_subscription_with_limits,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -83,11 +85,14 @@ impl SecretStore for TestStore {
         let id = self.next_id;
         self.next_id += 1;
         self.staged.insert(id, value.to_vec());
-        Ok(SecretRef(id))
+        Ok(SecretRef::from_stored(id))
     }
 
     fn with_secret<T>(&self, id: SecretRef, f: impl FnOnce(&[u8]) -> T) -> Result<T, Self::Error> {
-        self.staged.get(&id.0).map(|value| f(value)).ok_or(())
+        self.staged
+            .get(&id.stored())
+            .map(|value| f(value))
+            .ok_or(())
     }
 }
 
@@ -97,7 +102,7 @@ impl StagingSecretStore for TestStore {
     }
 
     fn delete_staged(&mut self, id: SecretRef) -> Result<(), Self::Error> {
-        self.staged.remove(&id.0).map(|_| ()).ok_or(())
+        self.staged.remove(&id.stored()).map(|_| ()).ok_or(())
     }
 }
 
@@ -124,6 +129,64 @@ fn full_matrix() -> String {
         "hy2://hy2-secret@hy2.example:443?sni=hy2.example&insecure=0&cc=bbr&hopInterval=10",
     ]
     .join("\n")
+}
+
+#[test]
+fn subscription_remark_filter_is_bounded_and_stages_only_kept_entries() {
+    let body = b"vless://fixture-a@a.invalid:443#HK-one\nvless://fixture-b@b.invalid:443#US-two\nvless://fixture-c@c.invalid:443#JP-three\nunsupported://fixture";
+    let mut store = TestStore::new();
+    let result = prepare_filtered_subscription(
+        &empty_snapshot(),
+        body,
+        &mut store,
+        "HK|US",
+        SubscriptionFilterMode::Include,
+    )
+    .unwrap();
+    assert_eq!(result.staged_count(), 2);
+    assert_eq!(result.skipped_lines().len(), 2);
+    assert!(
+        result
+            .skipped_lines()
+            .iter()
+            .any(|entry| entry.code == "filtered")
+    );
+    let mut store = TestStore::new();
+    let result = prepare_filtered_subscription(
+        &empty_snapshot(),
+        body,
+        &mut store,
+        "HK|US",
+        SubscriptionFilterMode::Exclude,
+    )
+    .unwrap();
+    assert_eq!(result.staged_count(), 1);
+    assert_eq!(store.staged.len(), 1);
+    let mut store = TestStore::new();
+    assert!(
+        prepare_filtered_subscription(
+            &empty_snapshot(),
+            body,
+            &mut store,
+            "no-match",
+            SubscriptionFilterMode::Include,
+        )
+        .is_err()
+    );
+    assert!(store.staged.is_empty());
+    for invalid in ["HK||US", "(a+)+", &"a".repeat(257)] {
+        assert!(
+            prepare_filtered_subscription(
+                &empty_snapshot(),
+                body,
+                &mut store,
+                invalid,
+                SubscriptionFilterMode::Exclude,
+            )
+            .is_err()
+        );
+    }
+    assert!(store.staged.is_empty());
 }
 
 #[test]
@@ -155,6 +218,118 @@ fn imports_supported_link_shapes_across_protocol_matrix() {
 }
 
 #[test]
+fn vless_reality_pqv_is_preserved_and_requires_reality() {
+    let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0_u8; 32]);
+    let link = format!(
+        "vless://fixture-secret@fixture.invalid:443?security=reality&pbk={public_key}&pqv=fixture-verify"
+    );
+    let mut store = TestStore::new();
+    let result = prepare_import(
+        &empty_snapshot(),
+        link.as_bytes(),
+        &mut store,
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    let SecurityOptions::Reality(reality) = &result.change().snapshot().as_snapshot().nodes[0]
+        .link
+        .security_options
+    else {
+        panic!("expected REALITY");
+    };
+    assert_eq!(reality.mldsa65_verify.as_deref(), Some("fixture-verify"));
+
+    for suffix in ["&pqv=other", "&security=none", ""] {
+        let invalid = match suffix {
+            "" => "vless://fixture-secret@fixture.invalid:443?pqv=fixture-verify".to_owned(),
+            _ => format!("{link}{suffix}"),
+        };
+        assert!(
+            prepare_import(
+                &empty_snapshot(),
+                invalid.as_bytes(),
+                &mut TestStore::new(),
+                BatchPolicy::Atomic,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn vmess_version_accepts_numeric_or_string_encoding() {
+    let vmess_json = r#"{"v":2,"ps":"fixture","add":"fixture.invalid","port":443,"id":"fixture-secret","aid":0,"net":"tcp"}"#;
+    let link = format!("vmess://{}", STANDARD.encode(vmess_json));
+    let result = prepare_import(
+        &empty_snapshot(),
+        link.as_bytes(),
+        &mut TestStore::new(),
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    assert_eq!(result.change().snapshot().as_snapshot().nodes.len(), 1);
+}
+
+#[test]
+fn vmess_metadata_extensions_do_not_mask_label_conflicts() {
+    let json = r#"{"v":"2","ps":"fixture","remarks":"fixture","group":"local-group","subid":"fixture-group","add":"fixture.invalid","port":443,"id":"fixture-secret"}"#;
+    let link = format!("vmess://{}", STANDARD.encode(json));
+    let result = prepare_import(
+        &empty_snapshot(),
+        link.as_bytes(),
+        &mut TestStore::new(),
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    assert_eq!(
+        result.change().snapshot().as_snapshot().nodes[0]
+            .display_name
+            .as_str(),
+        "fixture"
+    );
+    let conflict = json.replace(r#""remarks":"fixture""#, r#""remarks":"other""#);
+    let conflict = format!("vmess://{}", STANDARD.encode(conflict));
+    assert!(
+        prepare_import(
+            &empty_snapshot(),
+            conflict.as_bytes(),
+            &mut TestStore::new(),
+            BatchPolicy::Atomic
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn vless_grpc_share_mode_preserves_multi_and_rejects_conflicts() {
+    let link = "vless://fixture-secret@fixture.invalid:443?type=grpc&mode=multi";
+    let result = prepare_import(
+        &empty_snapshot(),
+        link.as_bytes(),
+        &mut TestStore::new(),
+        BatchPolicy::Atomic,
+    )
+    .unwrap();
+    assert!(matches!(
+        result.change().snapshot().as_snapshot().nodes[0]
+            .link
+            .transport_options,
+        TransportOptions::Grpc { multi_mode: true }
+    ));
+    for suffix in ["&multiMode=0", "&mode=gun"] {
+        assert!(
+            prepare_import(
+                &empty_snapshot(),
+                format!("{link}{suffix}").as_bytes(),
+                &mut TestStore::new(),
+                BatchPolicy::Atomic,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn names_do_not_change_deduplication_and_duplicate_staging_is_rolled_back() {
     let mut store = TestStore::new();
     let first = prepare_import(
@@ -174,6 +349,7 @@ fn names_do_not_change_deduplication_and_duplicate_staging_is_rolled_back() {
     .unwrap();
     assert_eq!(second.change().snapshot().as_snapshot().nodes.len(), 1);
     assert_eq!(second.staged_count(), 0);
+    assert!(second.matched_nodes() == [first_snapshot.nodes[0].id]);
     assert_eq!(store.staged.len(), 1);
 }
 
@@ -492,6 +668,10 @@ fn wireguard_and_masque_links_are_rejected_before_staging() {
 fn masque_basic_credentials_are_distinct_and_cancel_together() {
     let mut store = TestStore::new();
     let first = prepare_masque_credentials(&mut store, "ab", "c").unwrap();
+    assert_eq!(
+        masque_credential_id(&store, "ab", "c").unwrap().as_bytes(),
+        first.credential_id().as_bytes()
+    );
     let mut input = b"pcryoxy/masque-basic/v1".to_vec();
     input.extend_from_slice(&2_u32.to_be_bytes());
     input.extend_from_slice(b"ab");
@@ -501,7 +681,7 @@ fn masque_basic_credentials_are_distinct_and_cancel_together() {
         first.credential_id().as_bytes(),
         &<[u8; 32]>::from(Sha256::digest(input))
     );
-    assert_ne!(first.user().0, first.pass().0);
+    assert!(first.user() != first.pass());
     let second = prepare_masque_credentials(&mut store, "a", "bc").unwrap();
     assert_ne!(
         first.credential_id().as_bytes(),
@@ -628,8 +808,14 @@ fn subscription_fetch_oversize_and_bad_body_do_not_commit_staging() {
     assert_eq!(error, ParseError::InputTooLarge);
     assert!(store.staged.is_empty());
 
-    let mut invalid_body_fetcher =
+    let mut mixed_body_fetcher =
         FakeFetcher::success(b"vless://valid@valid.example:443\nunsupported://bad".to_vec());
+    let prepared = prepare_subscription(&current, &mut mixed_body_fetcher, &mut store).unwrap();
+    assert_eq!(prepared.staged_count(), 1);
+    assert_eq!(prepared.skipped_lines().len(), 1);
+    cancel_import(prepared, &mut store).unwrap();
+
+    let mut invalid_body_fetcher = FakeFetcher::success(b"unsupported://bad".to_vec());
     let error = prepare_subscription(&current, &mut invalid_body_fetcher, &mut store)
         .err()
         .unwrap();

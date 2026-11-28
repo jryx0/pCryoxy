@@ -32,6 +32,7 @@ pub(crate) struct Desired {
     pub(crate) snapshot: ValidatedSnapshot,
     pub(crate) targets: BTreeMap<GroupId, GroupTarget>,
     pub(crate) probes: BTreeSet<NodeId>,
+    pub(crate) dns_target: Option<core_ir::Action>,
 }
 
 fn node_members(members: &[Member]) -> Vec<NodeId> {
@@ -50,6 +51,7 @@ impl Desired {
             snapshot,
             targets: BTreeMap::new(),
             probes: BTreeSet::new(),
+            dns_target: None,
         }
     }
 
@@ -498,7 +500,7 @@ mod tests {
             endpoint,
             protocol: Protocol::Trojan,
             options: ProtocolOptions::Trojan,
-            credentials: SecretRef(1),
+            credentials: SecretRef::from_stored(1),
             credential_id,
             fingerprint,
             link: LinkOptions {
@@ -553,6 +555,9 @@ mod tests {
         let (scheduling, rejecting) = desired.scheduling();
         let context = BuildContext {
             platform: RuntimePlatform::Windows,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
             inbounds: vec![InboundSpec {
                 tag: "user-socks".to_owned(),
                 listen: std::net::Ipv4Addr::LOCALHOST.into(),
@@ -561,6 +566,7 @@ mod tests {
                 sniffing: false,
                 probe_only: false,
                 probe_credentials: None,
+                auth_credentials: None,
             }],
             probe: None,
             geo_labels: BTreeSet::new(),

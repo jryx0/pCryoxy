@@ -2,7 +2,9 @@
 mod desktop {
     use std::sync::Arc;
 
-    use plugin_sdk::public_dto::{Command, EVENT_NAME};
+    use plugin_sdk::public_dto::{
+        ApiError, ApiResult, Command, EVENT_NAME, Empty, ErrorCode, False, Request, Stamp, True,
+    };
     use runtime_host::{
         ConfirmationBackend, HostConfig, HostPaths, WindowsMessageBoxConfirmation,
         WindowsRegistryProxy, open_windows,
@@ -91,22 +93,41 @@ mod desktop {
     }
 
     public_command!(app_snapshot, AppSnapshot);
+    public_command!(runtime_logs_snapshot, RuntimeLogsSnapshot);
     public_command!(nodes_list, NodesList);
+    public_command!(node_traffic_snapshot, NodeTrafficSnapshot);
+    public_command!(node_traffic_reset, NodeTrafficReset);
     public_command!(import_from_file, ImportFromFile);
     public_command!(conflicts_list, ConflictsList);
     public_command!(conflict_resolve, ConflictResolve);
     public_command!(node_credentials_replace, NodeCredentialsReplace);
+    public_command!(node_credentials_reveal, NodeCredentialsReveal);
+    public_command!(node_detail_get, NodeDetailGet);
+    public_command!(node_update, NodeUpdate);
     public_command!(nodes_remove, NodesRemove);
     public_command!(subscriptions_list, SubscriptionsList);
+    public_command!(subscription_upsert, SubscriptionUpsert);
+    public_command!(subscription_nodes_set, SubscriptionNodesSet);
     public_command!(subscription_settings_set, SubscriptionSettingsSet);
     public_command!(groups_list, GroupsList);
     public_command!(group_upsert, GroupUpsert);
     public_command!(group_remove, GroupRemove);
     public_command!(rules_get, RulesGet);
     public_command!(rules_replace, RulesReplace);
+    public_command!(routing_rulesets_get, RoutingRulesetsGet);
+    public_command!(routing_rulesets_set, RoutingRulesetsSet);
+    public_command!(active_proxy_target_get, ActiveProxyTargetGet);
+    public_command!(active_proxy_target_set, ActiveProxyTargetSet);
     public_command!(health_settings_set, HealthSettingsSet);
+    public_command!(core_settings_get, CoreSettingsGet);
+    public_command!(core_settings_set, CoreSettingsSet);
+    public_command!(tun_settings_get, TunSettingsGet);
+    public_command!(tun_settings_set, TunSettingsSet);
     public_command!(probe_start, ProbeStart);
     public_command!(runtime_set, RuntimeSet);
+    public_command!(runtime_restart_core, RuntimeRestartCore);
+    public_command!(config_export_backup, ConfigExportBackup);
+    public_command!(config_import_backup, ConfigImportBackup);
     public_command!(updates_check, UpdatesCheck);
     public_command!(update_apply, UpdateApply);
     public_command!(core_rollback, CoreRollback);
@@ -114,6 +135,91 @@ mod desktop {
     public_command!(operation_cancel, OperationCancel);
     public_command!(events_open, EventsOpen);
     public_command!(events_close, EventsClose);
+
+    fn open_data_dir_with(
+        request: Value,
+        stamp: Stamp,
+        path: &std::path::Path,
+        open: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+    ) -> Result<Value, String> {
+        let code = match serde_json::from_value::<Request<Empty>>(request) {
+            Ok(request) => request.validate_envelope(Command::AppOpenDataDir).err(),
+            Err(_) => Some(ErrorCode::InvalidInput),
+        };
+        let code = code.or_else(|| {
+            std::fs::canonicalize(path)
+                .and_then(|resolved| open(&resolved))
+                .err()
+                .map(|error| {
+                    if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        ErrorCode::PermissionDenied
+                    } else {
+                        ErrorCode::InternalError
+                    }
+                })
+        });
+        let result = if let Some(code) = code {
+            ApiResult::Err {
+                ok: False,
+                error: ApiError::new(code, None, None),
+                stamp,
+            }
+        } else {
+            ApiResult::Ok {
+                ok: True,
+                value: Empty {},
+                stamp,
+            }
+        };
+        serde_json::to_value(result).map_err(|_| "internal_error".to_owned())
+    }
+
+    #[tauri::command]
+    async fn app_open_data_dir(
+        state: State<'_, DesktopState>,
+        request: Value,
+    ) -> Result<Value, String> {
+        let (stamp, path) = {
+            let host = state.host.lock().await;
+            (host.stamp(), host.config().paths.root.clone())
+        };
+        open_data_dir_with(request, stamp, &path, |path| {
+            let windows = std::env::var_os("WINDIR")
+                .ok_or_else(|| std::io::Error::other("Windows directory unavailable"))?;
+            std::process::Command::new(std::path::PathBuf::from(windows).join("explorer.exe"))
+                .arg(explorer_path(path))
+                .spawn()?;
+            Ok(())
+        })
+    }
+
+    fn explorer_path(path: &std::path::Path) -> std::path::PathBuf {
+        use std::path::{Component, Prefix};
+
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return path.to_owned();
+        };
+        let mut result = match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => {
+                std::path::PathBuf::from(format!("{}:\\", char::from(drive)))
+            }
+            Prefix::VerbatimUNC(server, share) => {
+                let mut prefix = std::ffi::OsString::from(r"\\");
+                prefix.push(server);
+                prefix.push(r"\");
+                prefix.push(share);
+                std::path::PathBuf::from(prefix)
+            }
+            _ => return path.to_owned(),
+        };
+        for component in components {
+            if !matches!(component, Component::RootDir) {
+                result.push(component.as_os_str());
+            }
+        }
+        result
+    }
 
     #[tauri::command]
     async fn import_submit(
@@ -190,6 +296,32 @@ mod desktop {
             .map_err(|_| "invalid_import_file".to_owned())
     }
 
+    #[tauri::command]
+    async fn __pcryoxy_backup_take_export(
+        state: State<'_, DesktopState>,
+        ticket: String,
+    ) -> Result<Vec<u8>, String> {
+        state
+            .host
+            .lock()
+            .await
+            .take_backup_export(&ticket)
+            .map_err(|_| "invalid_backup_ticket".to_owned())
+    }
+
+    #[tauri::command]
+    async fn __pcryoxy_backup_stage_file(
+        state: State<'_, DesktopState>,
+        bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        state
+            .host
+            .lock()
+            .await
+            .stage_backup_file(Zeroizing::new(bytes))
+            .map_err(|_| "invalid_backup_file".to_owned())
+    }
+
     fn emit_and_stop(app: &AppHandle) {
         let Some(state) = app.try_state::<DesktopState>() else {
             return;
@@ -209,16 +341,60 @@ mod desktop {
             let host = Arc::clone(&state.host);
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             interval.tick().await;
-            let mut ticks = 0u8;
+            let mut last_probe = tokio::time::Instant::now();
             loop {
                 interval.tick().await;
-                ticks = ticks.wrapping_add(1);
                 let events = {
                     let mut host = host.lock().await;
-                    host.traffic_tick().await;
-                    if ticks == 15 {
-                        ticks = 0;
+                    if host.traffic_tick().await.is_err() {
+                        eprintln!("node traffic sampling failed");
+                    }
+                    if last_probe.elapsed() >= host.probe_interval() {
                         let _ = host.probe_tick().await;
+                        last_probe = tokio::time::Instant::now();
+                    }
+                    host.drain_events()
+                };
+                emit_events(&app, events);
+            }
+        });
+    }
+
+    fn start_subscription_loop(app: AppHandle) {
+        tauri::async_runtime::spawn(async move {
+            let Some(state) = app.try_state::<DesktopState>() else {
+                return;
+            };
+            let host = Arc::clone(&state.host);
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                let (pending, events) = {
+                    let mut host = host.lock().await;
+                    let pending =
+                        match host.scheduled_subscription_download(std::time::Instant::now()) {
+                            Ok(pending) => pending,
+                            Err(reply) => {
+                                host.record_scheduled_subscription_failure(&reply);
+                                None
+                            }
+                        };
+                    (pending, host.drain_events())
+                };
+                emit_events(&app, events);
+                let Some(pending) = pending else { continue };
+                let result = pending.download().await;
+                let events = {
+                    let mut host = host.lock().await;
+                    let reply = match result {
+                        Ok(downloaded) => host.complete_subscription_download(downloaded).await,
+                        Err(failure) => {
+                            let (completion, code) = *failure;
+                            host.complete_subscription_error(completion, code)
+                        }
+                    };
+                    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+                        host.record_scheduled_subscription_failure(&reply);
                     }
                     host.drain_events()
                 };
@@ -255,18 +431,28 @@ mod desktop {
                     host: host.into_shared(),
                 });
                 start_scheduler_loop(app.handle().clone());
+                start_subscription_loop(app.handle().clone());
                 Ok(())
             })
             .invoke_handler(tauri::generate_handler![
                 app_snapshot,
+                app_open_data_dir,
+                runtime_logs_snapshot,
                 nodes_list,
+                node_traffic_snapshot,
+                node_traffic_reset,
                 import_submit,
                 import_from_file,
                 conflicts_list,
                 conflict_resolve,
                 node_credentials_replace,
+                node_credentials_reveal,
+                node_detail_get,
+                node_update,
                 nodes_remove,
                 subscriptions_list,
+                subscription_upsert,
+                subscription_nodes_set,
                 subscription_settings_set,
                 subscription_refresh,
                 groups_list,
@@ -274,9 +460,22 @@ mod desktop {
                 group_remove,
                 rules_get,
                 rules_replace,
+                routing_rulesets_get,
+                routing_rulesets_set,
+                active_proxy_target_get,
+                active_proxy_target_set,
                 health_settings_set,
+                core_settings_get,
+                core_settings_set,
+                tun_settings_get,
+                tun_settings_set,
                 probe_start,
                 runtime_set,
+                runtime_restart_core,
+                config_export_backup,
+                config_import_backup,
+                __pcryoxy_backup_take_export,
+                __pcryoxy_backup_stage_file,
                 updates_check,
                 update_apply,
                 core_rollback,
@@ -297,6 +496,76 @@ mod desktop {
                     emit_and_stop(app);
                 }
             });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn stamp() -> Stamp {
+            Stamp {
+                config_revision: "1".into(),
+                instance_id: None,
+                epoch: None,
+            }
+        }
+
+        #[test]
+        fn open_data_dir_validates_request_and_hides_path() {
+            let called = std::cell::Cell::new(false);
+            let path = std::env::current_dir().unwrap().join(".");
+            let resolved = std::fs::canonicalize(&path).unwrap();
+            let invalid = open_data_dir_with(serde_json::json!({}), stamp(), &path, |_| {
+                called.set(true);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(invalid["error"]["code"], "invalid_input");
+            assert!(!called.get());
+            let valid = serde_json::json!({
+                "apiVersion": 1,
+                "requestId": "00000000-0000-4000-8000-000000000001",
+                "expectedRevision": null,
+                "payload": {}
+            });
+            let reply = open_data_dir_with(valid.clone(), stamp(), &path, |opened| {
+                assert_eq!(opened, resolved);
+                called.set(true);
+                Ok(())
+            })
+            .unwrap();
+            assert!(called.get());
+            assert_eq!(reply["ok"], true);
+            assert!(
+                !reply
+                    .to_string()
+                    .contains(&path.to_string_lossy().to_string())
+            );
+            let failure = open_data_dir_with(valid.clone(), stamp(), &path, |_| {
+                Err(std::io::Error::other("fixture-private-path"))
+            })
+            .unwrap();
+            assert_eq!(failure["error"]["code"], "internal_error");
+            assert!(!failure.to_string().contains("fixture-private-path"));
+            let missing = path.join("fixture-nonexistent-directory");
+            let failure = open_data_dir_with(valid, stamp(), &missing, |_| {
+                panic!("missing directory must not be opened")
+            })
+            .unwrap();
+            assert_eq!(failure["error"]["code"], "internal_error");
+        }
+
+        #[test]
+        fn explorer_accepts_canonical_disk_and_unc_paths() {
+            assert_eq!(
+                explorer_path(std::path::Path::new(r"\\?\C:\fixture\folder")),
+                std::path::PathBuf::from(r"C:\fixture\folder")
+            );
+            assert_eq!(
+                explorer_path(std::path::Path::new(r"\\?\UNC\fixture\share\folder")),
+                std::path::PathBuf::from(r"\\fixture\share\folder")
+            );
+        }
     }
 }
 

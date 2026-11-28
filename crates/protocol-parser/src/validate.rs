@@ -10,6 +10,7 @@ use core_ir::{
     VlessOptions, VmessCipher, VmessOptions, XHttpMode,
 };
 use percent_encoding::percent_decode_str;
+use plugin_sdk::public_dto::SecretString;
 use serde::Deserialize;
 use url::Url;
 use zeroize::Zeroizing;
@@ -50,22 +51,30 @@ pub(crate) fn parse_batch(input: &[u8], policy: BatchPolicy) -> Result<ParsedBat
         return Err(ParseError::InputTooLarge);
     }
     let mut text = match std::str::from_utf8(input) {
-        Ok(text) => Some(text.to_owned()),
+        Ok(text) => Some(Zeroizing::new(text.to_owned())),
         Err(_) => match STANDARD
             .decode(input)
             .or_else(|_| URL_SAFE_NO_PAD.decode(input))
         {
-            Ok(decoded) => String::from_utf8(decoded).ok(),
+            Ok(decoded) => {
+                let decoded = Zeroizing::new(decoded);
+                std::str::from_utf8(&decoded)
+                    .ok()
+                    .map(|value| Zeroizing::new(value.to_owned()))
+            }
             Err(_) => None,
         },
     }
     .ok_or(ParseError::InvalidEncoding)?;
     if !text.contains("://")
         && let Ok(decoded) = decode_base64(text.trim())
-        && let Ok(decoded) = String::from_utf8(decoded)
-        && decoded.lines().any(|line| line.contains("://"))
     {
-        text = decoded;
+        let decoded = Zeroizing::new(decoded);
+        if let Ok(decoded) = std::str::from_utf8(&decoded)
+            && decoded.lines().any(|line| line.contains("://"))
+        {
+            text = Zeroizing::new(decoded.to_owned());
+        }
     }
     let lines: Vec<_> = text
         .lines()
@@ -146,6 +155,7 @@ fn parse_vless(raw: &str) -> Result<Candidate, ParseError> {
             "pbk",
             "sid",
             "spx",
+            "pqv",
             "allowInsecure",
             "allow_insecure",
             "mode",
@@ -269,14 +279,20 @@ fn parse_hysteria2(raw: &str) -> Result<Candidate, ParseError> {
 #[serde(deny_unknown_fields)]
 struct VmessJson {
     #[serde(default, rename = "v")]
-    _version: String,
+    _version: VmessNumber,
     #[serde(default, rename = "ps")]
     label: String,
+    #[serde(default)]
+    remarks: Option<String>,
+    #[serde(default, rename = "group")]
+    _group: Option<String>,
+    #[serde(default, rename = "subid")]
+    _subscription_id: Option<String>,
     #[serde(rename = "add")]
     address: String,
     port: VmessPort,
     #[serde(rename = "id")]
-    credential: String,
+    credential: SecretString,
     #[serde(default, rename = "aid")]
     alter_id: VmessNumber,
     #[serde(default, rename = "scy")]
@@ -374,12 +390,19 @@ fn parse_vmess(raw: &str) -> Result<Candidate, ParseError> {
     let encoded = raw
         .strip_prefix("vmess://")
         .ok_or(ParseError::InvalidEncoding)?;
-    let json = decode_base64(encoded.trim())?;
+    let json = Zeroizing::new(decode_base64(encoded.trim())?);
     let value: VmessJson = serde_json::from_slice(&json).map_err(|_| ParseError::InvalidJson)?;
-    if value.credential.is_empty() {
+    if let Some(remarks) = &value.remarks
+        && !remarks.is_empty()
+        && !value.label.is_empty()
+        && remarks != &value.label
+    {
+        return Err(ParseError::InvalidField("vmess-label-conflict"));
+    }
+    if value.credential.as_str().is_empty() {
         return Err(ParseError::MissingField("vmess-credential"));
     }
-    if value.credential.len() > 256 {
+    if value.credential.as_str().len() > 256 {
         return Err(ParseError::InvalidField("vmess-credential"));
     }
     let cipher = match value.cipher.as_str() {
@@ -391,7 +414,11 @@ fn parse_vmess(raw: &str) -> Result<Candidate, ParseError> {
     };
     let transport = transport_from_values(
         &value.transport,
-        &value.transport_type,
+        if value.transport == "grpc" {
+            ""
+        } else {
+            &value.transport_type
+        },
         "",
         "",
         if value.transport == "grpc" && value.transport_type == "multi" {
@@ -459,10 +486,14 @@ fn parse_vmess(raw: &str) -> Result<Candidate, ParseError> {
     };
     Ok(Candidate {
         line: 0,
-        display_name: sanitize_display_name(Some(&value.label)),
+        display_name: sanitize_display_name(
+            optional_nonempty(value.label)
+                .as_deref()
+                .or(value.remarks.as_deref()),
+        ),
         address: value.address,
         port: value.port.get()?,
-        credential: Zeroizing::new(normalize_uuid(&value.credential)?.into_bytes()),
+        credential: Zeroizing::new(normalize_uuid(value.credential.as_str())?.into_bytes()),
         protocol: Protocol::Vmess,
         protocol_options: ProtocolOptions::Vmess(VmessOptions {
             alter_id: value.alter_id.get()?,
@@ -547,6 +578,9 @@ fn candidate_from_url(
     let security = security_options.security();
     reject_parameter_aliases(&url, "maxEarlyData", "ed")?;
     reject_parameter_aliases(&url, "allowInsecure", "allow_insecure")?;
+    if transport.0 == Transport::Grpc {
+        reject_parameter_aliases(&url, "mode", "multiMode")?;
+    }
     reject_inapplicable_transport_parameters(&url, transport.0)?;
     reject_inapplicable_security_parameters(&url, security)?;
     let explicit_sni = query_value(&url, "sni");
@@ -677,12 +711,15 @@ fn transport_from_values(
             ))
         }
         "httpupgrade" => Ok((Transport::HttpUpgrade, TransportOptions::HttpUpgrade)),
-        "grpc" => Ok((
-            Transport::Grpc,
-            TransportOptions::Grpc {
-                multi_mode: parse_bool(multi_mode, false)?,
-            },
-        )),
+        "grpc" => {
+            let multi_mode = match mode {
+                "" => parse_bool(multi_mode, false)?,
+                "gun" => false,
+                "multi" => true,
+                _ => return Err(ParseError::UnsupportedCapability("grpc-mode")),
+            };
+            Ok((Transport::Grpc, TransportOptions::Grpc { multi_mode }))
+        }
         "quic" => Ok((Transport::Quic, TransportOptions::Quic)),
         "native" => Ok((Transport::Native, TransportOptions::Native)),
         _ => Err(ParseError::UnsupportedCapability("transport")),
@@ -734,22 +771,17 @@ fn security_from_url(url: &Url, protocol: Protocol) -> Result<SecurityOptions, P
         "reality" => {
             let public_key =
                 query_value(url, "pbk").ok_or(ParseError::MissingField("reality-public-key"))?;
-            let public_key = decode_base64_url_bytes(&public_key)?;
-            let public_key: [u8; 32] = public_key
-                .try_into()
-                .map_err(|_| ParseError::InvalidField("reality-public-key"))?;
+            let public_key = reality_public_key_decode(&public_key)?;
             let short_id = query_value(url, "sid")
-                .map(|value| decode_hex(&value))
+                .map(|value| reality_short_id_decode(&value))
                 .transpose()?
                 .unwrap_or_default();
-            if short_id.len() > 8 {
-                return Err(ParseError::InvalidField("reality-short-id"));
-            }
             Ok(SecurityOptions::Reality(RealityOptions {
                 public_key,
                 short_id,
                 spider_x: query_value(url, "spx").filter(|value| !value.is_empty()),
                 fingerprint: query_value(url, "fp").filter(|value| !value.is_empty()),
+                mldsa65_verify: query_value(url, "pqv").filter(|value| !value.is_empty()),
             }))
         }
         _ => Err(ParseError::UnsupportedCapability("security")),
@@ -796,7 +828,10 @@ fn reject_inapplicable_transport_parameters(
     transport: Transport,
 ) -> Result<(), ParseError> {
     let only = [
-        ("mode", matches!(transport, Transport::XHttp)),
+        (
+            "mode",
+            matches!(transport, Transport::XHttp | Transport::Grpc),
+        ),
         ("maxEarlyData", matches!(transport, Transport::WebSocket)),
         ("ed", matches!(transport, Transport::WebSocket)),
         (
@@ -835,7 +870,7 @@ fn reject_inapplicable_security_parameters(
     security: Security,
 ) -> Result<(), ParseError> {
     if security != Security::Reality
-        && ["pbk", "sid", "spx"]
+        && ["pbk", "sid", "spx", "pqv"]
             .iter()
             .any(|name| query_value(url, name).is_some())
     {
@@ -898,6 +933,24 @@ fn decode_base64_url_bytes(value: &str) -> Result<Vec<u8>, ParseError> {
         .or_else(|_| URL_SAFE.decode(value))
         .or_else(|_| STANDARD.decode(value))
         .map_err(|_| ParseError::InvalidEncoding)
+}
+
+pub fn reality_public_key_decode(value: &str) -> Result<[u8; 32], ParseError> {
+    decode_base64_url_bytes(value)?
+        .try_into()
+        .map_err(|_| ParseError::InvalidField("reality-public-key"))
+}
+
+pub fn reality_public_key_encode(value: &[u8; 32]) -> String {
+    URL_SAFE_NO_PAD.encode(value)
+}
+
+pub fn reality_short_id_decode(value: &str) -> Result<Vec<u8>, ParseError> {
+    let bytes = decode_hex(value)?;
+    if bytes.len() > 8 {
+        return Err(ParseError::InvalidField("reality-short-id"));
+    }
+    Ok(bytes)
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, ParseError> {
@@ -965,6 +1018,20 @@ fn normalize_uuid(value: &str) -> Result<String, ParseError> {
         return Err(ParseError::InvalidField("uuid"));
     }
     Ok(value.to_ascii_lowercase())
+}
+
+pub fn normalize_node_credential(
+    protocol: core_ir::Protocol,
+    value: &str,
+) -> Result<Zeroizing<String>, ParseError> {
+    if value.is_empty() {
+        return Err(ParseError::MissingField("credential"));
+    }
+    let value = match protocol {
+        core_ir::Protocol::Vless | core_ir::Protocol::Vmess => normalize_uuid(value)?,
+        _ => value.to_owned(),
+    };
+    Ok(Zeroizing::new(value))
 }
 
 fn parse_bool(value: &str, default: bool) -> Result<bool, ParseError> {

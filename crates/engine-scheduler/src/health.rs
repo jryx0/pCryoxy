@@ -53,18 +53,31 @@ impl NodeHealth {
         self.last_observed_at
     }
 
+    pub fn consecutive_failures(&self) -> u8 {
+        self.consecutive_failures
+    }
+
+    pub fn recovery_successes(&self) -> u8 {
+        self.recovery_successes
+    }
+
     pub fn success(&mut self, now: Duration, rtt: Duration) {
+        self.success_with_threshold(now, rtt, SUCCESSES_TO_HEALTHY);
+    }
+
+    pub(crate) fn success_with_threshold(&mut self, now: Duration, rtt: Duration, threshold: u8) {
         self.last_observed_at = Some(now);
         self.last_rtt = Some(rtt);
         self.consecutive_failures = 0;
         self.state = match self.state {
+            HealthState::Unhealthy if threshold == 1 => HealthState::Healthy,
             HealthState::Unhealthy => {
                 self.recovery_successes = 1;
                 HealthState::Recovering
             }
             HealthState::Recovering => {
                 self.recovery_successes = self.recovery_successes.saturating_add(1);
-                if self.recovery_successes >= SUCCESSES_TO_HEALTHY {
+                if self.recovery_successes >= threshold {
                     self.recovery_successes = 0;
                     HealthState::Healthy
                 } else {
@@ -79,11 +92,15 @@ impl NodeHealth {
     }
 
     pub fn failure(&mut self, now: Duration) {
+        self.failure_with_threshold(now, FAILURES_TO_UNHEALTHY);
+    }
+
+    pub(crate) fn failure_with_threshold(&mut self, now: Duration, threshold: u8) {
         self.last_observed_at = Some(now);
         self.recovery_successes = 0;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.state = if matches!(self.state, HealthState::Unhealthy | HealthState::Recovering)
-            || self.consecutive_failures >= FAILURES_TO_UNHEALTHY
+            || self.consecutive_failures >= threshold
         {
             HealthState::Unhealthy
         } else if self.state == HealthState::Healthy {
@@ -166,14 +183,13 @@ impl Default for ProbePolicy {
 }
 
 impl ProbePolicy {
-    pub const fn is_g5_default(self) -> bool {
-        self.period.as_secs() == 30
-            && self.period.subsec_nanos() == 0
-            && self.timeout.as_secs() == 5
-            && self.timeout.subsec_nanos() == 0
-            && self.concurrency == 16
-            && self.failures_to_unhealthy == 3
-            && self.successes_to_healthy == 2
+    pub fn is_valid(self) -> bool {
+        (Duration::from_millis(5_000)..=Duration::from_millis(3_600_000)).contains(&self.period)
+            && (Duration::from_millis(500)..=Duration::from_millis(30_000)).contains(&self.timeout)
+            && self.timeout < self.period
+            && (1..=MAX_CONCURRENCY).contains(&self.concurrency)
+            && (1..=10).contains(&self.failures_to_unhealthy)
+            && (1..=10).contains(&self.successes_to_healthy)
     }
 }
 
@@ -223,5 +239,37 @@ mod tests {
         assert!(!health.eligible_for_round_robin());
         health.success(Duration::ZERO, Duration::from_millis(12));
         assert!(health.eligible_for_round_robin());
+    }
+
+    #[test]
+    fn configured_thresholds_include_one_step_recovery() {
+        let mut health = NodeHealth::default();
+        health.failure_with_threshold(Duration::ZERO, 1);
+        assert_eq!(health.state(), HealthState::Unhealthy);
+        health.success_with_threshold(Duration::ZERO, Duration::from_millis(1), 1);
+        assert_eq!(health.state(), HealthState::Healthy);
+        health.failure_with_threshold(Duration::ZERO, 2);
+        assert_eq!(health.state(), HealthState::Degraded);
+        health.failure_with_threshold(Duration::ZERO, 2);
+        health.success_with_threshold(Duration::ZERO, Duration::from_millis(1), 3);
+        health.success_with_threshold(Duration::ZERO, Duration::from_millis(1), 3);
+        assert_eq!(health.state(), HealthState::Recovering);
+        health.success_with_threshold(Duration::ZERO, Duration::from_millis(1), 3);
+        assert_eq!(health.state(), HealthState::Healthy);
+    }
+
+    #[test]
+    fn policy_bounds_and_timeout_order_are_checked() {
+        let mut policy = ProbePolicy::default();
+        assert!(policy.is_valid());
+        policy.period = Duration::from_millis(5_000);
+        assert!(!policy.is_valid());
+        policy.timeout = Duration::from_millis(500);
+        assert!(policy.is_valid());
+        policy.concurrency = 17;
+        assert!(!policy.is_valid());
+        policy.concurrency = 1;
+        policy.failures_to_unhealthy = 0;
+        assert!(!policy.is_valid());
     }
 }

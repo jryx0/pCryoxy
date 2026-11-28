@@ -15,4 +15,4 @@ pub use health::{
 };
 pub use probe::{Http204Prober, ProbeFailure, ProbeResult, ProbeTransport};
 pub use scheduler::{CycleResult, HealthObservation, Scheduler, SchedulerCore};
-pub use subscription::{FetchError, HttpSubscriptionFetcher};
+pub use subscription::{FetchError, HttpSubscriptionFetcher, valid_subscription_headers};

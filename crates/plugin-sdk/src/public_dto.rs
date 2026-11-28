@@ -108,10 +108,10 @@ dto! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[serde(rename_all = "snake_case")]
     pub enum Command {
-        AppSnapshot, NodesList, ImportSubmit, ImportFromFile, ConflictsList, ConflictResolve,
-        NodeCredentialsReplace, NodesRemove, SubscriptionsList, SubscriptionSettingsSet,
-        SubscriptionRefresh, GroupsList, GroupUpsert, GroupRemove, RulesGet, RulesReplace,
-        HealthSettingsSet, ProbeStart, RuntimeSet, UpdatesCheck, UpdateApply, CoreRollback,
+        AppSnapshot, AppOpenDataDir, RuntimeLogsSnapshot, NodesList, NodeTrafficSnapshot, NodeTrafficReset, ImportSubmit, ImportFromFile, ConflictsList, ConflictResolve,
+        NodeCredentialsReplace, NodeCredentialsReveal, NodeDetailGet, NodeUpdate, NodesRemove, SubscriptionsList, SubscriptionUpsert, SubscriptionNodesSet, SubscriptionSettingsSet,
+        SubscriptionRefresh, GroupsList, GroupUpsert, GroupRemove, RulesGet, RulesReplace, RoutingRulesetsGet, RoutingRulesetsSet, ActiveProxyTargetGet, ActiveProxyTargetSet,
+        HealthSettingsSet, CoreSettingsGet, CoreSettingsSet, TunSettingsGet, TunSettingsSet, ProbeStart, RuntimeSet, RuntimeRestartCore, ConfigExportBackup, ConfigImportBackup, UpdatesCheck, UpdateApply, CoreRollback,
         OperationGet, OperationCancel, ConfirmationOpen, EventsOpen, EventsClose,
     }
 }
@@ -163,7 +163,35 @@ dto! {
 }
 dto! {
     #[serde(rename_all = "camelCase")]
-    pub struct Accepted { pub operation_id: Id }
+    pub struct SubscriptionSkipReason {
+        pub code: String,
+        pub count: u32,
+    }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct Accepted {
+        pub operation_id: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub imported_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub skipped_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub skip_reasons: Option<Vec<SubscriptionSkipReason>>,
+    }
+}
+impl Accepted {
+    pub fn new(operation_id: Id) -> Self {
+        Self {
+            operation_id,
+            imported_count: None,
+            skipped_count: None,
+            skip_reasons: None,
+        }
+    }
 }
 dto! {
     #[serde(rename_all = "camelCase")]
@@ -186,7 +214,368 @@ dto! {
         pub has_credentials: bool,
         pub health: Health,
         pub latency_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub subscription_id: Option<Id>,
     }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct NodeCredentialsDto {
+        pub value: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub username: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub wireguard_preshared_keys: Option<Vec<NodeWireguardPresharedKeyDto>>,
+    }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct NodeWireguardPresharedKeyDto {
+        pub public_key: [u8; 32],
+        pub value: String,
+    }
+}
+dto! {
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeTransport { Raw, Xhttp, Websocket, Httpupgrade, Grpc, Quic, Native }
+}
+dto! {
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeSecurity { None, Tls, Reality }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct NodeWireguardPeer {
+        pub public_key: [u8; 32],
+        pub address: String,
+        pub port: u16,
+        pub allowed_ips: Vec<String>,
+        pub has_preshared_key: bool,
+        pub keep_alive_seconds: u16,
+    }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct NodeWireguardConfig {
+        pub addresses: Vec<String>,
+        pub peers: Vec<NodeWireguardPeer>,
+        pub mtu: Option<u16>,
+        pub reserved: Option<[u8; 3]>,
+    }
+}
+dto! {
+    #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+    pub enum NodeProtocolOptions {
+        Vless { flow: NodeVlessFlow, encryption: String },
+        Vmess { alter_id: u16, cipher: NodeVmessCipher },
+        Trojan,
+        Shadowsocks { cipher: NodeShadowsocksCipher },
+        Hysteria2 { congestion_control: NodeCongestionControl, hop_interval_seconds: Option<u16> },
+        Wireguard { config: Option<NodeWireguardConfig>, legacy_peer_ips: Option<Vec<String>>, legacy_reserved: Option<[u8; 3]> },
+        Masque { congestion_control: NodeCongestionControl, remote_dns: Vec<String>, has_basic_authentication: bool },
+    }
+}
+dto! {
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeVlessFlow { None, #[serde(rename = "xtls-rprx-vision")] XtlsRprxVision }
+}
+dto! {
+    #[serde(rename_all = "kebab-case")]
+    pub enum NodeVmessCipher { Auto, #[serde(rename = "aes-128-gcm")] Aes128Gcm, #[serde(rename = "chacha20-poly1305")] Chacha20Poly1305, #[serde(rename = "none")] Zero }
+}
+dto! {
+    pub enum NodeShadowsocksCipher {
+        #[serde(rename = "aes-128-gcm")] Aes128Gcm,
+        #[serde(rename = "aes-256-gcm")] Aes256Gcm,
+        #[serde(rename = "chacha20-poly1305")] Chacha20Poly1305,
+        #[serde(rename = "2022-blake3-aes-128-gcm")] Ss2022Blake3Aes128Gcm,
+        #[serde(rename = "2022-blake3-aes-256-gcm")] Ss2022Blake3Aes256Gcm,
+        #[serde(rename = "2022-blake3-chacha20-poly1305")] Ss2022Blake3Chacha20Poly1305,
+    }
+}
+dto! {
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeCongestionControl { Cubic, Bbr, Brutal }
+}
+dto! {
+    #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+    pub enum NodeTransportOptions {
+        Raw,
+        Xhttp { mode: NodeXhttpMode, keep_alive_period_ms: Option<u32> },
+        Websocket { max_early_data: u32, early_data_header: Option<String> },
+        Httpupgrade,
+        Grpc { multi_mode: bool },
+        Quic,
+        Native,
+    }
+}
+dto! {
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeXhttpMode { Auto, PacketUp, StreamUp, StreamOne }
+}
+dto! {
+    #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+    pub enum NodeSecurityOptions {
+        None,
+        Tls { alpn: Vec<String>, fingerprint: Option<String>, allow_insecure: bool },
+        Reality {
+            public_key: String,
+            short_id: String,
+            spider_x: Option<String>,
+            fingerprint: Option<String>,
+            mldsa65_verify: Option<String>,
+        },
+    }
+}
+dto! {
+    pub struct NodeMaskRange { pub from: i32, pub to: i32 }
+}
+dto! {
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    pub enum NodeFragmentPackets { All, TlsHello, Range { from: String, to: String } }
+}
+dto! {
+    #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+    pub enum NodeFinalMask {
+        None,
+        TcpFragment { packets: NodeFragmentPackets, length: NodeMaskRange, delay: NodeMaskRange, max_split: NodeMaskRange },
+        UdpMkcpHeader { id: u8, domain: Option<String> },
+        UdpMkcpOriginal,
+        Unsupported { mask_type: String },
+    }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct NodeDetailDto {
+        pub id: Id,
+        pub label: String,
+        pub address: String,
+        pub port: u16,
+        pub protocol: Protocol,
+        pub protocol_options: NodeProtocolOptions,
+        pub transport: NodeTransport,
+        pub security: NodeSecurity,
+        pub sni: Option<String>,
+        pub path_or_service_name: Option<String>,
+        pub transport_options: NodeTransportOptions,
+        pub security_options: NodeSecurityOptions,
+        pub final_mask: Option<Vec<NodeFinalMask>>,
+        pub subscription_id: Option<Id>,
+        pub has_credentials: bool,
+    }
+}
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SecondaryInboundProtocol { Socks, Http }
+}
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CoreSniffProtocol { Http, Tls, Quic }
+}
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum DomainStrategy {
+        #[default]
+        AsIs,
+        IPIfNonMatch,
+        IPOnDemand,
+    }
+}
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RuntimeLogLevel {
+        None,
+        Error,
+        Warning,
+        #[default]
+        Info,
+        Debug,
+    }
+}
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    pub enum DnsQueryStrategy {
+        #[default]
+        UseIP,
+        UseIPv4,
+        UseIPv6,
+    }
+}
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct DirectDnsServerDto {
+        pub address: String,
+        pub domains: Vec<String>,
+    }
+}
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase", default)]
+    pub struct DnsSettingsDto {
+        pub direct_servers: Vec<DirectDnsServerDto>,
+        pub remote_servers: Vec<String>,
+        pub query_strategy: DnsQueryStrategy,
+        pub disable_cache: bool,
+    }
+}
+impl Default for DnsSettingsDto {
+    fn default() -> Self {
+        Self {
+            direct_servers: vec![DirectDnsServerDto {
+                address: "localhost".to_owned(),
+                domains: vec![],
+            }],
+            remote_servers: vec![],
+            query_strategy: DnsQueryStrategy::UseIP,
+            disable_cache: false,
+        }
+    }
+}
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase", default)]
+    pub struct CoreSettingsDto {
+        pub primary_port: u16,
+        pub secondary_enabled: bool,
+        pub secondary_port: u16,
+        pub secondary_protocol: SecondaryInboundProtocol,
+        pub enable_udp: bool,
+        pub sniffing_enabled: bool,
+        pub sniff_dest_override: Vec<CoreSniffProtocol>,
+        pub sniff_route_only: bool,
+        pub allow_lan: bool,
+        pub lan_port_enabled: bool,
+        pub lan_port: u16,
+        pub lan_auth_enabled: bool,
+        pub has_lan_auth_password: bool,
+        pub default_fingerprint: Option<String>,
+        pub default_user_agent: Option<String>,
+        pub mux_enabled: bool,
+        pub mux_concurrency: u16,
+        pub mux_xudp_concurrency: u16,
+        pub domain_strategy: DomainStrategy,
+        pub dns: DnsSettingsDto,
+        pub log_level: RuntimeLogLevel,
+        pub log_to_file: bool,
+    }
+}
+impl Default for CoreSettingsDto {
+    fn default() -> Self {
+        Self {
+            primary_port: 10810,
+            secondary_enabled: false,
+            secondary_port: 10811,
+            secondary_protocol: SecondaryInboundProtocol::Http,
+            enable_udp: true,
+            sniffing_enabled: true,
+            sniff_dest_override: vec![CoreSniffProtocol::Http, CoreSniffProtocol::Tls],
+            sniff_route_only: false,
+            allow_lan: false,
+            lan_port_enabled: false,
+            lan_port: 10812,
+            lan_auth_enabled: false,
+            has_lan_auth_password: false,
+            default_fingerprint: None,
+            default_user_agent: None,
+            mux_enabled: false,
+            mux_concurrency: 8,
+            mux_xudp_concurrency: 16,
+            domain_strategy: DomainStrategy::AsIs,
+            dns: DnsSettingsDto::default(),
+            log_level: RuntimeLogLevel::Info,
+            log_to_file: false,
+        }
+    }
+}
+input! {
+    #[serde(rename_all = "camelCase")]
+    pub struct LanCredentialsInput {
+        #[cfg_attr(feature = "typescript", ts(type = "string"))]
+        pub username: SecretString,
+        #[cfg_attr(feature = "typescript", ts(type = "string"))]
+        pub password: SecretString,
+    }
+}
+input! {
+    #[serde(rename_all = "camelCase")]
+    pub struct CoreSettingsSetRequest {
+        pub settings: CoreSettingsDto,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional, type = "LanCredentialsInput | null"))]
+        pub lan_credentials: Option<LanCredentialsInput>,
+    }
+}
+input! {
+    #[serde(rename_all = "camelCase")]
+    pub struct MasqueCredentialsInput {
+        #[cfg_attr(feature = "typescript", ts(type = "string"))]
+        pub username: SecretString,
+        #[cfg_attr(feature = "typescript", ts(type = "string"))]
+        pub password: SecretString,
+    }
+}
+input! {
+    #[serde(rename_all = "camelCase")]
+    pub struct WireguardPresharedKeyInput {
+        pub public_key: [u8; 32],
+        #[cfg_attr(feature = "typescript", ts(type = "string | null"))]
+        pub value: Option<SecretString>,
+    }
+}
+input! {
+    #[serde(rename_all = "camelCase")]
+    pub struct WireguardCredentialsInput {
+        #[cfg_attr(feature = "typescript", ts(type = "string | null"))]
+        pub private_key: Option<SecretString>,
+        pub preshared_keys: Vec<WireguardPresharedKeyInput>,
+    }
+}
+input! {
+    #[serde(rename_all = "camelCase")]
+    pub struct NodeUpdateRequest {
+        pub id: Id,
+        pub label: String,
+        pub address: String,
+        pub port: u16,
+        #[serde(default)]
+        pub protocol_options: Option<NodeProtocolOptions>,
+        #[serde(default, deserialize_with = "present_nullable")]
+        #[cfg_attr(feature = "typescript", ts(optional, type = "string | null"))]
+        pub sni: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present_nullable")]
+        #[cfg_attr(feature = "typescript", ts(optional, type = "string | null"))]
+        pub path_or_service_name: Option<Option<String>>,
+        #[serde(default)]
+        pub transport_options: Option<NodeTransportOptions>,
+        #[serde(default)]
+        pub security_options: Option<NodeSecurityOptions>,
+        #[serde(default, deserialize_with = "present_nullable")]
+        #[cfg_attr(feature = "typescript", ts(optional, type = "Array<NodeFinalMask> | null"))]
+        pub final_mask: Option<Option<Vec<NodeFinalMask>>>,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(type = "string | null"))]
+        pub credentials: Option<SecretString>,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub masque_credentials: Option<MasqueCredentialsInput>,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub wireguard_credentials: Option<WireguardCredentialsInput>,
+    }
+}
+fn present_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
 }
 dto! {
     #[serde(rename_all = "camelCase")]
@@ -200,12 +589,63 @@ dto! {
     }
 }
 dto! {
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SubscriptionFetchMode { #[default] Direct, Proxy, Auto }
+}
+dto! {
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SubscriptionFilterMode { #[default] Exclude, Include }
+}
+#[derive(Clone)]
+pub struct SubscriptionHeaderValue(zeroize::Zeroizing<String>);
+
+impl SubscriptionHeaderValue {
+    pub fn new(value: String) -> Self {
+        Self(zeroize::Zeroizing::new(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Serialize for SubscriptionHeaderValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SubscriptionHeaderValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
+
+dto! {
+    #[derive(Clone)]
+    pub struct SubscriptionHeader {
+        pub name: String,
+        #[cfg_attr(feature = "typescript", ts(type = "string"))]
+        pub value: SubscriptionHeaderValue,
+    }
+}
+dto! {
     #[serde(rename_all = "camelCase")]
     pub struct SubscriptionDto {
         pub id: Id,
         pub label: String,
+        pub url: String,
         pub enabled: bool,
         pub interval_seconds: u32,
+        pub fetch_mode: SubscriptionFetchMode,
+        pub remark_filter: String,
+        pub filter_mode: SubscriptionFilterMode,
+        pub sort_order: i32,
+        pub memo: String,
+        pub user_agent: Option<String>,
+        pub custom_headers: Vec<SubscriptionHeader>,
         pub last_refresh_at: Option<String>,
         pub node_count: u32,
     }
@@ -255,6 +695,7 @@ dto! {
     }
 }
 dto! {
+    #[derive(Clone, PartialEq, Eq)]
     #[serde(tag = "kind", rename_all = "snake_case")]
     pub enum DomainDto {
         Exact { value: String },
@@ -264,30 +705,53 @@ dto! {
     }
 }
 dto! {
+    #[derive(Clone, PartialEq, Eq)]
     #[serde(tag = "kind", rename_all = "snake_case")]
     pub enum IpDto { Cidr { value: String }, Geoip { tag: String } }
 }
 dto! {
+    #[derive(Clone, PartialEq, Eq)]
     #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
     pub enum ActionDto {
         Direct,
         Reject,
+        Proxy,
         Node { node_id: Id },
         Group { group_id: Id },
     }
 }
 dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+    pub enum ActiveProxyTarget {
+        Node { node_id: Id },
+        Group { group_id: Id },
+    }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct ActiveProxyTargetResponse { pub target: Option<ActiveProxyTarget> }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct ActiveProxyTargetSetRequest { pub target: ActiveProxyTarget }
+}
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
     #[serde(rename_all = "snake_case")]
     pub enum Network { Tcp, Udp }
 }
 dto! {
+    #[derive(Clone, PartialEq, Eq)]
     #[serde(rename_all = "snake_case")]
     pub enum Sniff { Http, Tls, Quic, Bittorrent }
 }
 dto! {
+    #[derive(Clone, PartialEq, Eq)]
     pub struct PortRangeDto { pub first: u16, pub last: u16 }
 }
 dto! {
+    #[derive(Clone, PartialEq, Eq)]
     #[serde(rename_all = "camelCase")]
     pub struct RuleDto {
         pub id: Id,
@@ -298,6 +762,23 @@ dto! {
         pub networks: Vec<Network>,
         pub sniff: Vec<Sniff>,
         pub action: ActionDto,
+    }
+}
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RoutingRulesetDto {
+        pub id: Id,
+        pub name: String,
+        pub rules: Vec<RuleDto>,
+    }
+}
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RoutingRulesetsDto {
+        pub active_ruleset_id: Id,
+        pub items: Vec<RoutingRulesetDto>,
     }
 }
 dto! {
@@ -318,6 +799,39 @@ dto! {
         pub concurrency: u32,
         pub failures_to_isolate: u32,
         pub successes_to_recover: u32,
+    }
+}
+dto! {
+    #[derive(Clone, Copy)]
+    #[serde(rename_all = "snake_case")]
+    pub enum TunStack { System, Gvisor, Mixed }
+}
+dto! {
+    #[derive(Clone)]
+    #[serde(rename_all = "camelCase")]
+    pub struct TunSettingsDto {
+        pub auto_route: bool,
+        pub strict_route: bool,
+        pub stack: TunStack,
+        pub mtu: u16,
+        pub enable_ipv6: bool,
+        pub route_exclude_cidrs: Vec<String>,
+        pub ipv4_cidr: Option<String>,
+        pub ipv6_cidr: Option<String>,
+    }
+}
+impl Default for TunSettingsDto {
+    fn default() -> Self {
+        Self {
+            auto_route: false,
+            strict_route: false,
+            stack: TunStack::System,
+            mtu: 1500,
+            enable_ipv6: false,
+            route_exclude_cidrs: Vec::new(),
+            ipv4_cidr: None,
+            ipv6_cidr: None,
+        }
     }
 }
 dto! {
@@ -422,6 +936,30 @@ dto! {
         ReplaceConflict { conflict_id: Id },
         ApplyUpdate { offer_id: Id },
         RollbackCore { version_id: Id },
+        ExportBackupWithCredentials,
+        ImportBackup,
+    }
+}
+input! {
+    #[serde(rename_all = "camelCase")]
+    pub struct ConfigExportBackupRequest {
+        pub include_credentials: bool,
+        #[cfg_attr(feature = "typescript", ts(type = "string | null"))]
+        pub password: Option<SecretString>,
+        pub confirmation_id: Option<Id>,
+    }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct ConfigExportBackupResponse { pub export_ticket: Id }
+}
+input! {
+    #[serde(rename_all = "camelCase")]
+    pub struct ConfigImportBackupRequest {
+        pub import_ticket: Id,
+        #[cfg_attr(feature = "typescript", ts(type = "string | null"))]
+        pub password: Option<SecretString>,
+        pub confirmation_id: Id,
     }
 }
 dto! {
@@ -461,10 +999,56 @@ dto! {
     pub struct NodeHealthDto { pub node_id: Id, pub health: Health, pub latency_ms: Option<f64> }
 }
 dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct NodeTrafficDto {
+        pub node_id: Id,
+        pub uplink_bytes: U64,
+        pub downlink_bytes: U64,
+        pub uplink_bps: f64,
+        pub downlink_bps: f64,
+    }
+}
+dto! {
+    #[derive(Clone)]
+    #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+    pub enum RuntimeLogRecord {
+        CoreStarted { socks_port: u16 },
+        CoreStopped,
+        CoreStartFailed,
+        LogStorageFailed,
+        Health { node_id: Id, state: RuntimeLogHealth, latency_ms: Option<f64>, consecutive_failures: u8, recovery_successes: u8 },
+        GroupSwitch { group_id: Id, previous_node_id: Option<Id>, node_id: Option<Id>, reason: RuntimeLogSwitchReason },
+        SubscriptionSummary { imported_count: u32, skipped_count: u32 },
+        SubscriptionFailed { reason: SubscriptionFailure },
+    }
+}
+dto! {
+    #[derive(Clone, Copy)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SubscriptionFailure { InvalidInput, CoreUnavailable, DeadlineUnknown, PreflightFailed, RevisionConflict, InternalError }
+}
+dto! {
+    #[derive(Clone, Copy)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RuntimeLogHealth { Unknown, Healthy, Degraded, Unhealthy, Recovering }
+}
+dto! {
+    #[derive(Clone, Copy)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RuntimeLogSwitchReason { HealthProbe }
+}
+dto! {
+    #[derive(Clone)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RuntimeLogEntry { pub timestamp: String, pub record: RuntimeLogRecord }
+}
+dto! {
     #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
     pub enum EventPayload {
         RuntimeChanged { runtime: RuntimeDto },
         NodeHealthBatch { items: Vec<NodeHealthDto> },
+        NodeTrafficBatch { items: Vec<NodeTrafficDto> },
+        RuntimeLog { entry: RuntimeLogEntry },
         Traffic { uplink_bytes: U64, downlink_bytes: U64, sample_at: String },
         OperationChanged { operation: OperationDto },
         ConfigurationChanged { stamp: Stamp },
@@ -512,8 +1096,40 @@ dto! {
 dto! { pub struct IdRequest { pub id: Id } }
 dto! {
     #[serde(rename_all = "camelCase")]
+    pub struct SubscriptionDraftDto {
+        pub id: Option<Id>, pub label: String, pub url: String, pub enabled: bool,
+        pub interval_seconds: u32, pub fetch_mode: SubscriptionFetchMode,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub remark_filter: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub filter_mode: Option<SubscriptionFilterMode>,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub sort_order: Option<i32>,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub memo: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub user_agent: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub custom_headers: Option<Vec<SubscriptionHeader>>,
+    }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct SubscriptionNodesSetRequest { pub id: Id, pub node_ids: Vec<Id> }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
     pub struct SubscriptionSettingsRequest {
         pub id: Id, pub enabled: bool, pub interval_seconds: u32,
+        #[serde(default)]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub fetch_mode: Option<SubscriptionFetchMode>,
     }
 }
 dto! {
@@ -579,14 +1195,23 @@ macro_rules! command_contracts {
 
 command_contracts! {
     AppSnapshotCommand: AppSnapshot => Empty, AppSnapshotDto;
+    AppOpenDataDirCommand: AppOpenDataDir => Empty, Empty;
+    RuntimeLogsSnapshotCommand: RuntimeLogsSnapshot => Empty, Items<RuntimeLogEntry>;
     NodesListCommand: NodesList => NodesListRequest, NodesListResponse;
+    NodeTrafficSnapshotCommand: NodeTrafficSnapshot => Empty, Items<NodeTrafficDto>;
+    NodeTrafficResetCommand: NodeTrafficReset => Empty, Accepted;
     ImportSubmitCommand: ImportSubmit => ImportRequest, Accepted;
     ImportFromFileCommand: ImportFromFile => ImportFileRequest, Accepted;
     ConflictsListCommand: ConflictsList => OperationRequest, Items<ConflictDto>;
     ConflictResolveCommand: ConflictResolve => ResolveConflict, Accepted;
     NodeCredentialsReplaceCommand: NodeCredentialsReplace => SecretReplaceRequest, Accepted;
+    NodeCredentialsRevealCommand: NodeCredentialsReveal => IdRequest, NodeCredentialsDto;
+    NodeDetailGetCommand: NodeDetailGet => IdRequest, NodeDetailDto;
+    NodeUpdateCommand: NodeUpdate => NodeUpdateRequest, Accepted;
     NodesRemoveCommand: NodesRemove => NodesRemoveRequest, Accepted;
     SubscriptionsListCommand: SubscriptionsList => Empty, Items<SubscriptionDto>;
+    SubscriptionUpsertCommand: SubscriptionUpsert => SubscriptionDraftDto, Accepted;
+    SubscriptionNodesSetCommand: SubscriptionNodesSet => SubscriptionNodesSetRequest, Accepted;
     SubscriptionSettingsSetCommand: SubscriptionSettingsSet => SubscriptionSettingsRequest, Accepted;
     SubscriptionRefreshCommand: SubscriptionRefresh => IdRequest, Accepted;
     GroupsListCommand: GroupsList => Empty, Items<GroupDto>;
@@ -594,9 +1219,20 @@ command_contracts! {
     GroupRemoveCommand: GroupRemove => GroupRemoveRequest, Accepted;
     RulesGetCommand: RulesGet => Empty, RulesResponse;
     RulesReplaceCommand: RulesReplace => ReplaceRules, Accepted;
+    RoutingRulesetsGetCommand: RoutingRulesetsGet => Empty, RoutingRulesetsDto;
+    RoutingRulesetsSetCommand: RoutingRulesetsSet => RoutingRulesetsDto, Accepted;
+    ActiveProxyTargetGetCommand: ActiveProxyTargetGet => Empty, ActiveProxyTargetResponse;
+    ActiveProxyTargetSetCommand: ActiveProxyTargetSet => ActiveProxyTargetSetRequest, Accepted;
     HealthSettingsSetCommand: HealthSettingsSet => HealthSettingsDto, Accepted;
+    CoreSettingsGetCommand: CoreSettingsGet => Empty, CoreSettingsDto;
+    CoreSettingsSetCommand: CoreSettingsSet => CoreSettingsSetRequest, Accepted;
+    TunSettingsGetCommand: TunSettingsGet => Empty, TunSettingsDto;
+    TunSettingsSetCommand: TunSettingsSet => TunSettingsDto, Accepted;
     ProbeStartCommand: ProbeStart => ProbeRequest, Accepted;
     RuntimeSetCommand: RuntimeSet => RuntimeRequest, Accepted;
+    RuntimeRestartCoreCommand: RuntimeRestartCore => Empty, Accepted;
+    ConfigExportBackupCommand: ConfigExportBackup => ConfigExportBackupRequest, ConfigExportBackupResponse;
+    ConfigImportBackupCommand: ConfigImportBackup => ConfigImportBackupRequest, Accepted;
     UpdatesCheckCommand: UpdatesCheck => UpdatesCheckRequest, UpdatesCheckResponse;
     UpdateApplyCommand: UpdateApply => UpdateApplyRequest, Accepted;
     CoreRollbackCommand: CoreRollback => CoreRollbackRequest, Accepted;
@@ -612,6 +1248,7 @@ pub enum ErrorField {
     Rules,
     ExpectedRevision,
     RequestId,
+    SubscriptionFetch,
 }
 
 pub const EVENT_NAME: &str = "pcryoxy://event";
@@ -666,16 +1303,25 @@ impl EventCursor {
 }
 
 impl Command {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 47] = [
         Self::AppSnapshot,
+        Self::AppOpenDataDir,
+        Self::RuntimeLogsSnapshot,
         Self::NodesList,
+        Self::NodeTrafficSnapshot,
+        Self::NodeTrafficReset,
         Self::ImportSubmit,
         Self::ImportFromFile,
         Self::ConflictsList,
         Self::ConflictResolve,
         Self::NodeCredentialsReplace,
+        Self::NodeCredentialsReveal,
+        Self::NodeDetailGet,
+        Self::NodeUpdate,
         Self::NodesRemove,
         Self::SubscriptionsList,
+        Self::SubscriptionUpsert,
+        Self::SubscriptionNodesSet,
         Self::SubscriptionSettingsSet,
         Self::SubscriptionRefresh,
         Self::GroupsList,
@@ -683,9 +1329,20 @@ impl Command {
         Self::GroupRemove,
         Self::RulesGet,
         Self::RulesReplace,
+        Self::RoutingRulesetsGet,
+        Self::RoutingRulesetsSet,
+        Self::ActiveProxyTargetGet,
+        Self::ActiveProxyTargetSet,
         Self::HealthSettingsSet,
+        Self::CoreSettingsGet,
+        Self::CoreSettingsSet,
+        Self::TunSettingsGet,
+        Self::TunSettingsSet,
         Self::ProbeStart,
         Self::RuntimeSet,
+        Self::RuntimeRestartCore,
+        Self::ConfigExportBackup,
+        Self::ConfigImportBackup,
         Self::UpdatesCheck,
         Self::UpdateApply,
         Self::CoreRollback,
@@ -699,14 +1356,23 @@ impl Command {
     pub const fn name(self) -> &'static str {
         match self {
             Self::AppSnapshot => "app_snapshot",
+            Self::AppOpenDataDir => "app_open_data_dir",
+            Self::RuntimeLogsSnapshot => "runtime_logs_snapshot",
             Self::NodesList => "nodes_list",
+            Self::NodeTrafficSnapshot => "node_traffic_snapshot",
+            Self::NodeTrafficReset => "node_traffic_reset",
             Self::ImportSubmit => "import_submit",
             Self::ImportFromFile => "import_from_file",
             Self::ConflictsList => "conflicts_list",
             Self::ConflictResolve => "conflict_resolve",
             Self::NodeCredentialsReplace => "node_credentials_replace",
+            Self::NodeCredentialsReveal => "node_credentials_reveal",
+            Self::NodeDetailGet => "node_detail_get",
+            Self::NodeUpdate => "node_update",
             Self::NodesRemove => "nodes_remove",
             Self::SubscriptionsList => "subscriptions_list",
+            Self::SubscriptionUpsert => "subscription_upsert",
+            Self::SubscriptionNodesSet => "subscription_nodes_set",
             Self::SubscriptionSettingsSet => "subscription_settings_set",
             Self::SubscriptionRefresh => "subscription_refresh",
             Self::GroupsList => "groups_list",
@@ -714,9 +1380,20 @@ impl Command {
             Self::GroupRemove => "group_remove",
             Self::RulesGet => "rules_get",
             Self::RulesReplace => "rules_replace",
+            Self::RoutingRulesetsGet => "routing_rulesets_get",
+            Self::RoutingRulesetsSet => "routing_rulesets_set",
+            Self::ActiveProxyTargetGet => "active_proxy_target_get",
+            Self::ActiveProxyTargetSet => "active_proxy_target_set",
             Self::HealthSettingsSet => "health_settings_set",
+            Self::CoreSettingsGet => "core_settings_get",
+            Self::CoreSettingsSet => "core_settings_set",
+            Self::TunSettingsGet => "tun_settings_get",
+            Self::TunSettingsSet => "tun_settings_set",
             Self::ProbeStart => "probe_start",
             Self::RuntimeSet => "runtime_set",
+            Self::RuntimeRestartCore => "runtime_restart_core",
+            Self::ConfigExportBackup => "config_export_backup",
+            Self::ConfigImportBackup => "config_import_backup",
             Self::UpdatesCheck => "updates_check",
             Self::UpdateApply => "update_apply",
             Self::CoreRollback => "core_rollback",
@@ -739,13 +1416,23 @@ impl Command {
                 | Self::ImportFromFile
                 | Self::ConflictResolve
                 | Self::NodeCredentialsReplace
+                | Self::NodeUpdate
                 | Self::NodesRemove
+                | Self::SubscriptionUpsert
+                | Self::SubscriptionNodesSet
                 | Self::SubscriptionSettingsSet
                 | Self::SubscriptionRefresh
                 | Self::GroupUpsert
                 | Self::GroupRemove
                 | Self::RulesReplace
+                | Self::RoutingRulesetsSet
+                | Self::ActiveProxyTargetSet
                 | Self::HealthSettingsSet
+                | Self::CoreSettingsSet
+                | Self::TunSettingsSet
+                | Self::RuntimeRestartCore
+                | Self::ConfigExportBackup
+                | Self::ConfigImportBackup
         )
     }
 
@@ -753,11 +1440,19 @@ impl Command {
         matches!(
             self,
             Self::AppSnapshot
+                | Self::RuntimeLogsSnapshot
                 | Self::NodesList
+                | Self::NodeTrafficSnapshot
+                | Self::NodeCredentialsReveal
+                | Self::NodeDetailGet
                 | Self::ConflictsList
                 | Self::SubscriptionsList
                 | Self::GroupsList
                 | Self::RulesGet
+                | Self::RoutingRulesetsGet
+                | Self::ActiveProxyTargetGet
+                | Self::CoreSettingsGet
+                | Self::TunSettingsGet
                 | Self::UpdatesCheck
                 | Self::OperationGet
         )
@@ -820,6 +1515,7 @@ impl ApiError {
                 ErrorField::Rules => "rules",
                 ErrorField::ExpectedRevision => "expectedRevision",
                 ErrorField::RequestId => "requestId",
+                ErrorField::SubscriptionFetch => "subscriptionFetch",
             }
             .to_owned()
         });
@@ -890,9 +1586,10 @@ impl NodeViewDto {
             label: format!("Node {}", node.id.0),
             protocol,
             endpoint_display,
-            has_credentials: true,
+            has_credentials: !node.has_missing_secrets(),
             health,
             latency_ms: None,
+            subscription_id: None,
         }
     }
 }
@@ -1018,7 +1715,7 @@ mod tests {
             endpoint: Endpoint::new("example.invalid", 443).unwrap(),
             protocol: core_ir::Protocol::Trojan,
             options: ProtocolOptions::Trojan,
-            credentials: SecretRef(77),
+            credentials: SecretRef::from_stored(77),
             credential_id: CredentialId::from_bytes([1; 32]),
             fingerprint: Fingerprint::from_bytes([2; 32]),
             link: LinkOptions {

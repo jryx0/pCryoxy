@@ -111,7 +111,7 @@ impl StoredSnapshot {
             groups: self.groups.iter().map(StoredGroup::restore).collect(),
             rules: self.rules.iter().map(StoredRule::restore).collect(),
         };
-        validate_candidate(&snapshot, None)?;
+        validate_candidate(&snapshot, None, None)?;
         Ok(snapshot)
     }
 }
@@ -410,7 +410,7 @@ fn write_wireguard_peer(writer: &mut WireWriter, peer: &WireGuardPeer) -> Result
     writer.u16(peer.endpoint.port().get());
     writer.items(&peer.allowed_ips, write_cidr)?;
     writer.option(&peer.preshared_key, |writer, value| {
-        writer.u64(value.0);
+        writer.u64(value.stored());
         Ok(())
     })?;
     writer.u16(peer.keep_alive_seconds);
@@ -426,7 +426,7 @@ fn read_wireguard_peer(reader: &mut WireReader<'_>) -> Result<WireGuardPeer, Inp
             Endpoint::new(address, port).map_err(|_| InputError::InvalidStoredData)?
         },
         allowed_ips: reader.items(read_cidr)?,
-        preshared_key: reader.option(|reader| reader.u64().map(SecretRef))?,
+        preshared_key: reader.option(|reader| reader.u64().map(SecretRef::from_stored))?,
         keep_alive_seconds: reader.u16()?,
     })
 }
@@ -487,7 +487,7 @@ impl From<&Node> for StoredNode {
             endpoint_port: node.endpoint.port().get(),
             protocol: node.protocol,
             options: StoredProtocolOptions::from(&node.options),
-            credentials: node.credentials.0,
+            credentials: node.credentials.stored(),
             credential_id: *node.credential_id.as_bytes(),
             link: StoredLink::from(&node.link),
             fingerprint: *node.fingerprint.as_bytes(),
@@ -589,7 +589,7 @@ impl StoredNode {
             endpoint,
             protocol: self.protocol,
             options: self.options.restore(),
-            credentials: SecretRef(self.credentials),
+            credentials: SecretRef::from_stored(self.credentials),
             credential_id: CredentialId::from_bytes(self.credential_id),
             link: self.link.restore(),
             fingerprint: Fingerprint::from_bytes(self.fingerprint),
@@ -726,7 +726,7 @@ impl StoredProtocolOptions {
             Self::WireGuardV1(options) => {
                 writer.byte(6);
                 let config = options.config().ok_or(InputError::InvalidStoredData)?;
-                write_u64(writer, config.private_key.0);
+                write_u64(writer, config.private_key.stored());
                 writer.items(&config.addresses, write_cidr)?;
                 writer.items(&config.peers, write_wireguard_peer)?;
                 writer.option(&config.mtu, |writer, value| {
@@ -749,8 +749,8 @@ impl StoredProtocolOptions {
                     MasqueAuthentication::Legacy => writer.byte(0),
                     MasqueAuthentication::Basic { user, pass } => {
                         writer.byte(1);
-                        writer.u64(user.0);
-                        writer.u64(pass.0);
+                        writer.u64(user.stored());
+                        writer.u64(pass.stored());
                     }
                 }
                 writer.items(&options.remote_dns, |writer, ip| {
@@ -807,7 +807,7 @@ impl StoredProtocolOptions {
             }),
             6 => Ok(Self::WireGuardV1(WireGuardOptions::configured(
                 WireGuardConfig {
-                    private_key: SecretRef(reader.u64()?),
+                    private_key: SecretRef::from_stored(reader.u64()?),
                     addresses: reader.items(read_cidr)?,
                     peers: reader.items(read_wireguard_peer)?,
                     mtu: reader.option(WireReader::u16)?,
@@ -822,8 +822,8 @@ impl StoredProtocolOptions {
                 authentication: match reader.byte()? {
                     0 => MasqueAuthentication::Legacy,
                     1 => MasqueAuthentication::Basic {
-                        user: SecretRef(reader.u64()?),
-                        pass: SecretRef(reader.u64()?),
+                        user: SecretRef::from_stored(reader.u64()?),
+                        pass: SecretRef::from_stored(reader.u64()?),
                     },
                     _ => return Err(InputError::InvalidStoredData),
                 },
@@ -1169,6 +1169,7 @@ enum StoredSecurityOptions {
         short_id: Vec<u8>,
         spider_x: Option<String>,
         fingerprint: Option<String>,
+        mldsa65_verify: Option<String>,
     },
 }
 
@@ -1186,6 +1187,7 @@ impl From<&SecurityOptions> for StoredSecurityOptions {
                 short_id: options.short_id.clone(),
                 spider_x: options.spider_x.clone(),
                 fingerprint: options.fingerprint.clone(),
+                mldsa65_verify: options.mldsa65_verify.clone(),
             },
         }
     }
@@ -1210,8 +1212,16 @@ impl StoredSecurityOptions {
                 short_id,
                 spider_x,
                 fingerprint,
+                mldsa65_verify,
             } => {
-                if let Some(fingerprint) = fingerprint {
+                if let Some(mldsa65_verify) = mldsa65_verify {
+                    writer.byte(4);
+                    writer.0.extend_from_slice(public_key);
+                    writer.bytes(short_id)?;
+                    writer.option(spider_x, |writer, value| writer.string(value))?;
+                    writer.option(fingerprint, |writer, value| writer.string(value))?;
+                    writer.string(mldsa65_verify)?;
+                } else if let Some(fingerprint) = fingerprint {
                     writer.byte(3);
                     writer.0.extend_from_slice(public_key);
                     writer.bytes(short_id)?;
@@ -1241,12 +1251,21 @@ impl StoredSecurityOptions {
                 short_id: reader.bytes()?.to_vec(),
                 spider_x: reader.option(WireReader::string)?,
                 fingerprint: None,
+                mldsa65_verify: None,
             }),
             3 => Ok(Self::Reality {
                 public_key: reader.array()?,
                 short_id: reader.bytes()?.to_vec(),
                 spider_x: reader.option(WireReader::string)?,
                 fingerprint: Some(reader.string()?),
+                mldsa65_verify: None,
+            }),
+            4 => Ok(Self::Reality {
+                public_key: reader.array()?,
+                short_id: reader.bytes()?.to_vec(),
+                spider_x: reader.option(WireReader::string)?,
+                fingerprint: reader.option(WireReader::string)?,
+                mldsa65_verify: Some(reader.string()?),
             }),
             _ => Err(InputError::InvalidStoredData),
         }
@@ -1269,11 +1288,13 @@ impl StoredSecurityOptions {
                 short_id,
                 spider_x,
                 fingerprint,
+                mldsa65_verify,
             } => SecurityOptions::Reality(RealityOptions {
                 public_key: *public_key,
                 short_id: short_id.clone(),
                 spider_x: spider_x.clone(),
                 fingerprint: fingerprint.clone(),
+                mldsa65_verify: mldsa65_verify.clone(),
             }),
         }
     }
@@ -1320,7 +1341,7 @@ impl StoredFinalMaskOption {
                 name: reader.string()?,
                 value: reader.string()?,
             }),
-            value @ 2..=11 => Ok(Self::V1(read_final_mask(reader, value)?)),
+            value @ 2..=14 => Ok(Self::V1(read_final_mask(reader, value)?)),
             _ => Err(InputError::InvalidStoredData),
         }
     }
@@ -1399,7 +1420,7 @@ fn read_fragment_packets(reader: &mut WireReader<'_>) -> Result<FragmentPackets,
 }
 
 fn write_sudoku(writer: &mut WireWriter, value: &SudokuMask) -> Result<(), InputError> {
-    writer.u64(value.password.0);
+    writer.u64(value.password.stored());
     writer.byte(tag(
         &[
             SudokuAscii::Default,
@@ -1421,7 +1442,7 @@ fn write_sudoku(writer: &mut WireWriter, value: &SudokuMask) -> Result<(), Input
 
 fn read_sudoku(reader: &mut WireReader<'_>) -> Result<SudokuMask, InputError> {
     Ok(SudokuMask {
-        password: SecretRef(reader.u64()?),
+        password: SecretRef::from_stored(reader.u64()?),
         ascii: from_tag(
             &[
                 SudokuAscii::Default,
@@ -1508,6 +1529,10 @@ fn write_final_mask(writer: &mut WireWriter, option: &FinalMaskOption) -> Result
             writer.string(name)?;
             writer.string(value)?;
         }
+        FinalMaskOption::RedactedHeader { name } => {
+            writer.byte(12);
+            writer.string(name)?;
+        }
         FinalMaskOption::TcpFragment {
             packets,
             length,
@@ -1530,7 +1555,7 @@ fn write_final_mask(writer: &mut WireWriter, option: &FinalMaskOption) -> Result
             profiles,
         } => {
             writer.byte(4);
-            writer.u64(password.0);
+            writer.u64(password.stored());
             writer.string(hostname)?;
             writer.items(profiles, |writer, profile| {
                 writer.string(&profile.username)?;
@@ -1540,9 +1565,13 @@ fn write_final_mask(writer: &mut WireWriter, option: &FinalMaskOption) -> Result
                 Ok(())
             })?;
         }
+        FinalMaskOption::RedactedTcpXmc { hostname } => {
+            writer.byte(13);
+            writer.string(hostname)?;
+        }
         FinalMaskOption::UdpMkcpAes128Gcm { password } => {
             writer.byte(5);
-            writer.u64(password.0);
+            writer.u64(password.stored());
         }
         FinalMaskOption::UdpMkcpHeader { id, domain } => {
             writer.byte(6);
@@ -1562,9 +1591,13 @@ fn write_final_mask(writer: &mut WireWriter, option: &FinalMaskOption) -> Result
                 write_range(writer, item.delay)
             })?;
         }
+        FinalMaskOption::RedactedUdpNoise { reset } => {
+            writer.byte(14);
+            write_range(writer, *reset)?;
+        }
         FinalMaskOption::UdpSalamander { password } => {
             writer.byte(9);
-            writer.u64(password.0);
+            writer.u64(password.stored());
         }
         FinalMaskOption::UdpSalamanderGecko {
             password,
@@ -1572,7 +1605,7 @@ fn write_final_mask(writer: &mut WireWriter, option: &FinalMaskOption) -> Result
             max_packet_size,
         } => {
             writer.byte(10);
-            writer.u64(password.0);
+            writer.u64(password.stored());
             writer.u16(*min_packet_size);
             writer.u16(*max_packet_size);
         }
@@ -1599,7 +1632,7 @@ fn read_final_mask(reader: &mut WireReader<'_>, tag: u8) -> Result<FinalMaskOpti
         }),
         3 => Ok(FinalMaskOption::TcpSudoku(read_sudoku(reader)?)),
         4 => Ok(FinalMaskOption::TcpXmc {
-            password: SecretRef(reader.u64()?),
+            password: SecretRef::from_stored(reader.u64()?),
             hostname: reader.string()?,
             profiles: reader.items(|reader| {
                 Ok(XmcProfile {
@@ -1611,7 +1644,7 @@ fn read_final_mask(reader: &mut WireReader<'_>, tag: u8) -> Result<FinalMaskOpti
             })?,
         }),
         5 => Ok(FinalMaskOption::UdpMkcpAes128Gcm {
-            password: SecretRef(reader.u64()?),
+            password: SecretRef::from_stored(reader.u64()?),
         }),
         6 => Ok(FinalMaskOption::UdpMkcpHeader {
             id: reader.byte()?,
@@ -1630,14 +1663,23 @@ fn read_final_mask(reader: &mut WireReader<'_>, tag: u8) -> Result<FinalMaskOpti
             })?,
         }),
         9 => Ok(FinalMaskOption::UdpSalamander {
-            password: SecretRef(reader.u64()?),
+            password: SecretRef::from_stored(reader.u64()?),
         }),
         10 => Ok(FinalMaskOption::UdpSalamanderGecko {
-            password: SecretRef(reader.u64()?),
+            password: SecretRef::from_stored(reader.u64()?),
             min_packet_size: reader.u16()?,
             max_packet_size: reader.u16()?,
         }),
         11 => Ok(FinalMaskOption::UdpSudoku(read_sudoku(reader)?)),
+        12 => Ok(FinalMaskOption::RedactedHeader {
+            name: reader.string()?,
+        }),
+        13 => Ok(FinalMaskOption::RedactedTcpXmc {
+            hostname: reader.string()?,
+        }),
+        14 => Ok(FinalMaskOption::RedactedUdpNoise {
+            reset: read_range(reader)?,
+        }),
         _ => Err(InputError::InvalidStoredData),
     }
 }
@@ -2055,7 +2097,7 @@ pub enum InputError {
 }
 
 pub fn validate_snapshot(snapshot: Snapshot) -> Result<ValidatedSnapshot, InputError> {
-    validate_candidate(&snapshot, None)?;
+    validate_candidate(&snapshot, None, None)?;
     Ok(ValidatedSnapshot(snapshot))
 }
 
@@ -2064,7 +2106,7 @@ pub fn validate_change(
     change: ParsedChange,
 ) -> Result<ValidatedChange, InputError> {
     let ParsedChange::Replace(candidate) = change;
-    validate_candidate(&candidate, Some(current))?;
+    validate_candidate(&candidate, Some(current), None)?;
     let affected = affected_ids(current, &candidate);
     Ok(ValidatedChange {
         snapshot: ValidatedSnapshot(candidate),
@@ -2072,7 +2114,33 @@ pub fn validate_change(
     })
 }
 
-fn validate_candidate(snapshot: &Snapshot, current: Option<&Snapshot>) -> Result<(), InputError> {
+pub fn validate_node_edit(
+    current: &Snapshot,
+    node: Node,
+    revision: NonZeroU64,
+) -> Result<ValidatedChange, InputError> {
+    let node_id = node.id;
+    let mut candidate = current.clone();
+    let existing = candidate
+        .nodes
+        .iter_mut()
+        .find(|existing| existing.id == node_id)
+        .ok_or(InputError::MissingNodeReference(node_id))?;
+    *existing = node;
+    candidate.revision = revision;
+    validate_candidate(&candidate, Some(current), Some(node_id))?;
+    let affected = affected_ids(current, &candidate);
+    Ok(ValidatedChange {
+        snapshot: ValidatedSnapshot(candidate),
+        affected,
+    })
+}
+
+fn validate_candidate(
+    snapshot: &Snapshot,
+    current: Option<&Snapshot>,
+    edited_node: Option<NodeId>,
+) -> Result<(), InputError> {
     if current.is_some_and(|existing| snapshot.revision.get() <= existing.revision.get()) {
         return Err(InputError::RevisionNotIncreased);
     }
@@ -2097,7 +2165,7 @@ fn validate_candidate(snapshot: &Snapshot, current: Option<&Snapshot>) -> Result
     }
 
     if let Some(current) = current {
-        validate_fingerprint_conflicts(current, snapshot)?;
+        validate_fingerprint_conflicts(current, snapshot, edited_node)?;
     }
 
     let mut group_ids = HashSet::new();
@@ -2281,7 +2349,9 @@ fn noise_segments_length(segments: &[NoiseSegment]) -> Option<u64> {
 fn validate_final_mask(mask: &FinalMaskOption) -> Result<(), MaskError> {
     // Product resource limits are human rulings; passwords are checked when the host resolves SecretRef.
     match mask {
-        FinalMaskOption::None | FinalMaskOption::Header { .. } => Ok(()),
+        FinalMaskOption::None
+        | FinalMaskOption::Header { .. }
+        | FinalMaskOption::RedactedHeader { .. } => Ok(()),
         FinalMaskOption::TcpFragment {
             packets,
             length,
@@ -2320,6 +2390,12 @@ fn validate_final_mask(mask: &FinalMaskOption) -> Result<(), MaskError> {
                 {
                     return Err("xmc-profile".into());
                 }
+            }
+            Ok(())
+        }
+        FinalMaskOption::RedactedTcpXmc { hostname } => {
+            if !valid_hostname(hostname) {
+                return Err("xmc-hostname".into());
             }
             Ok(())
         }
@@ -2377,6 +2453,12 @@ fn validate_final_mask(mask: &FinalMaskOption) -> Result<(), MaskError> {
                         }
                     }
                 }
+            }
+            Ok(())
+        }
+        FinalMaskOption::RedactedUdpNoise { reset } => {
+            if !valid_range(*reset) {
+                return Err("noise-range".into());
             }
             Ok(())
         }
@@ -2454,6 +2536,7 @@ fn validate_rule(
 fn validate_fingerprint_conflicts(
     current: &Snapshot,
     candidate: &Snapshot,
+    edited_node: Option<NodeId>,
 ) -> Result<(), InputError> {
     let existing: HashMap<&Fingerprint, &Node> = current
         .nodes
@@ -2462,6 +2545,7 @@ fn validate_fingerprint_conflicts(
         .collect();
     for candidate_node in &candidate.nodes {
         if let Some(existing_node) = existing.get(&candidate_node.fingerprint)
+            && !(Some(candidate_node.id) == edited_node && existing_node.id == candidate_node.id)
             && !same_non_display_semantics(existing_node, candidate_node)?
         {
             return Err(InputError::FingerprintConflict {
@@ -2664,7 +2748,7 @@ mod tests {
             endpoint,
             protocol,
             options,
-            credentials: SecretRef(id),
+            credentials: SecretRef::from_stored(id),
             credential_id,
             fingerprint,
             link: LinkOptions {
@@ -2678,6 +2762,151 @@ mod tests {
             },
             state: NodeState::Unknown,
         }
+    }
+
+    #[test]
+    fn fingerprint_conflict_allows_same_node_edit_but_rejects_replacement() {
+        let node = legacy_node(
+            1,
+            ProtocolOptions::Masque(MasqueOptions {
+                congestion_control: CongestionControl::Cubic,
+                authentication: MasqueAuthentication::Legacy,
+                remote_dns: Vec::new(),
+            }),
+        );
+        let current = Snapshot {
+            revision: NonZeroU64::new(1).unwrap(),
+            nodes: vec![node.clone()],
+            groups: Vec::new(),
+            rules: Vec::new(),
+        };
+        let mut candidate = current.clone();
+        candidate.revision = NonZeroU64::new(2).unwrap();
+        let ProtocolOptions::Masque(options) = &mut candidate.nodes[0].options else {
+            panic!("expected MASQUE options");
+        };
+        options.congestion_control = CongestionControl::Bbr;
+        assert!(
+            validate_node_edit(&current, candidate.nodes[0].clone(), candidate.revision).is_ok()
+        );
+        candidate.nodes[0].id = NodeId(2);
+        assert!(matches!(
+            validate_change(&current, ParsedChange::Replace(candidate)),
+            Err(InputError::FingerprintConflict { .. })
+        ));
+        let mut duplicate = current.nodes[0].clone();
+        duplicate.id = NodeId(2);
+        let mut with_duplicate = current.clone();
+        with_duplicate.nodes.push(duplicate);
+        let mut edited = with_duplicate.nodes[0].clone();
+        let ProtocolOptions::Masque(options) = &mut edited.options else {
+            panic!("expected MASQUE options");
+        };
+        options.congestion_control = CongestionControl::Bbr;
+        assert!(matches!(
+            validate_node_edit(&with_duplicate, edited, NonZeroU64::new(2).unwrap()),
+            Err(InputError::FingerprintConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn remaps_all_nested_secrets_without_mutating_the_source() {
+        let mut node = legacy_node(
+            1,
+            ProtocolOptions::WireGuard(WireGuardOptions::configured(WireGuardConfig {
+                private_key: SecretRef::from_stored(2),
+                addresses: Vec::new(),
+                peers: vec![WireGuardPeer {
+                    public_key: [0; 32],
+                    endpoint: Endpoint::new("peer.invalid", 1234).unwrap(),
+                    allowed_ips: Vec::new(),
+                    preshared_key: Some(SecretRef::from_stored(3)),
+                    keep_alive_seconds: 0,
+                }],
+                mtu: None,
+                reserved: None,
+            })),
+        );
+        let sudoku = |id| SudokuMask {
+            password: SecretRef::from_stored(id),
+            ascii: SudokuAscii::Default,
+            custom_table: None,
+            padding_min: 0,
+            padding_max: 0,
+        };
+        node.link.final_mask = Some(vec![
+            FinalMaskOption::TcpSudoku(sudoku(4)),
+            FinalMaskOption::UdpSudoku(sudoku(5)),
+            FinalMaskOption::TcpXmc {
+                password: SecretRef::from_stored(6),
+                hostname: String::new(),
+                profiles: Vec::new(),
+            },
+            FinalMaskOption::UdpMkcpAes128Gcm {
+                password: SecretRef::from_stored(7),
+            },
+            FinalMaskOption::UdpSalamander {
+                password: SecretRef::from_stored(8),
+            },
+            FinalMaskOption::UdpSalamanderGecko {
+                password: SecretRef::from_stored(9),
+                min_packet_size: 0,
+                max_packet_size: 0,
+            },
+        ]);
+        let original = node.clone();
+        let failed = node.try_remap_secret_refs(|reference| {
+            if reference.stored() == 3 {
+                Err(())
+            } else {
+                Ok(SecretRef::from_stored(reference.stored() + 100))
+            }
+        });
+        assert!(failed.is_err());
+        assert!(node == original);
+        let mapped = node
+            .try_remap_secret_refs(|reference| {
+                Ok::<_, ()>(SecretRef::from_stored(reference.stored() + 100))
+            })
+            .ok()
+            .unwrap();
+        let mut seen = Vec::new();
+        let _ = mapped
+            .try_remap_secret_refs(|reference| {
+                seen.push(reference.stored());
+                Ok::<_, ()>(reference)
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(seen, (101..=109).collect::<Vec<_>>());
+        assert!(node == original);
+
+        let masque = legacy_node(
+            1,
+            ProtocolOptions::Masque(MasqueOptions {
+                congestion_control: CongestionControl::Cubic,
+                authentication: MasqueAuthentication::Basic {
+                    user: SecretRef::from_stored(2),
+                    pass: SecretRef::from_stored(3),
+                },
+                remote_dns: Vec::new(),
+            }),
+        );
+        let mut seen = Vec::new();
+        let mapped = masque
+            .try_remap_secret_refs(|reference| {
+                seen.push(reference.stored());
+                Ok::<_, ()>(SecretRef::from_stored(reference.stored() + 100))
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(seen, vec![1, 2, 3]);
+        let rekeyed = mapped
+            .with_credential_id(CredentialId::from_bytes([7; 32]))
+            .ok()
+            .unwrap();
+        assert!(rekeyed.expected_fingerprint().ok().as_ref() == Some(&rekeyed.fingerprint));
+        assert!(rekeyed.fingerprint != masque.fingerprint);
     }
 
     #[test]
@@ -2788,9 +3017,33 @@ mod tests {
             short_id: vec![id as u8],
             spider_x: Some("https://example.invalid".to_owned()),
             fingerprint: Some("chrome".to_owned()),
+            mldsa65_verify: Some("fixture-verification-value".to_owned()),
         });
         node.link.final_mask = Some(masks);
         StoredNode::from(&node)
+    }
+
+    #[test]
+    fn reality_security_codec_preserves_legacy_tags_and_new_verifier() {
+        for (fingerprint, verifier, tag) in [
+            (None, None, 2),
+            (Some("chrome"), None, 3),
+            (None, Some("fixture-verifier"), 4),
+            (Some("chrome"), Some("fixture-verifier"), 4),
+        ] {
+            let original = StoredSecurityOptions::Reality {
+                public_key: [0; 32],
+                short_id: vec![1],
+                spider_x: None,
+                fingerprint: fingerprint.map(str::to_owned),
+                mldsa65_verify: verifier.map(str::to_owned),
+            };
+            let mut writer = WireWriter(Vec::new());
+            original.write(&mut writer).unwrap();
+            assert_eq!(writer.0[0], tag);
+            let decoded = StoredSecurityOptions::read(&mut WireReader::new(&writer.0)).unwrap();
+            assert!(decoded == original);
+        }
     }
 
     #[test]
@@ -2813,13 +3066,13 @@ mod tests {
                 hop_interval_seconds: NonZeroU16::new(30),
             }),
             ProtocolOptions::WireGuard(WireGuardOptions::configured(WireGuardConfig {
-                private_key: SecretRef(51),
+                private_key: SecretRef::from_stored(51),
                 addresses: vec![IpCidr::new("10.0.0.1".parse().unwrap(), 24).ok().unwrap()],
                 peers: vec![WireGuardPeer {
                     public_key: [6; 32],
                     endpoint: Endpoint::new("peer.invalid", 51820).unwrap(),
                     allowed_ips: vec![IpCidr::new("0.0.0.0".parse().unwrap(), 0).ok().unwrap()],
-                    preshared_key: Some(SecretRef(52)),
+                    preshared_key: Some(SecretRef::from_stored(52)),
                     keep_alive_seconds: 20,
                 }],
                 mtu: Some(1280),
@@ -2828,8 +3081,8 @@ mod tests {
             ProtocolOptions::Masque(MasqueOptions {
                 congestion_control: CongestionControl::Cubic,
                 authentication: MasqueAuthentication::Basic {
-                    user: SecretRef(61),
-                    pass: SecretRef(62),
+                    user: SecretRef::from_stored(61),
+                    pass: SecretRef::from_stored(62),
                 },
                 remote_dns: vec!["1.1.1.1".parse().unwrap()],
             }),
@@ -2847,14 +3100,14 @@ mod tests {
                 max_split: MaskRange { from: 2, to: 5 },
             },
             FinalMaskOption::TcpSudoku(SudokuMask {
-                password: SecretRef(1),
+                password: SecretRef::from_stored(1),
                 ascii: SudokuAscii::PreferAscii,
                 custom_table: Some([1, 2, 3, 4, 5, 6, 7, 8]),
                 padding_min: 1,
                 padding_max: 4,
             }),
             FinalMaskOption::TcpXmc {
-                password: SecretRef(2),
+                password: SecretRef::from_stored(2),
                 hostname: "host.invalid".to_owned(),
                 profiles: vec![XmcProfile {
                     username: "user".to_owned(),
@@ -2864,7 +3117,7 @@ mod tests {
                 }],
             },
             FinalMaskOption::UdpMkcpAes128Gcm {
-                password: SecretRef(3),
+                password: SecretRef::from_stored(3),
             },
             FinalMaskOption::UdpMkcpHeader {
                 id: 7,
@@ -2889,15 +3142,15 @@ mod tests {
                 }],
             },
             FinalMaskOption::UdpSalamander {
-                password: SecretRef(4),
+                password: SecretRef::from_stored(4),
             },
             FinalMaskOption::UdpSalamanderGecko {
-                password: SecretRef(5),
+                password: SecretRef::from_stored(5),
                 min_packet_size: 20,
                 max_packet_size: 80,
             },
             FinalMaskOption::UdpSudoku(SudokuMask {
-                password: SecretRef(6),
+                password: SecretRef::from_stored(6),
                 ascii: SudokuAscii::Entropy,
                 custom_table: None,
                 padding_min: 0,

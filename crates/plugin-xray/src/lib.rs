@@ -8,7 +8,7 @@ pub mod replay;
 pub mod rpc;
 pub mod supervisor;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
@@ -40,6 +40,68 @@ use crate::supervisor::{
 
 const READY_POLL: Duration = Duration::from_millis(25);
 const READY_PROBE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboundTrafficCounter {
+    pub node_id: NodeId,
+    pub tag: String,
+    pub uplink_bytes: u64,
+    pub downlink_bytes: u64,
+}
+
+fn pool_traffic(counters: &[rpc::StatCounter]) -> Result<Vec<OutboundTrafficCounter>, CoreError> {
+    let mut result = BTreeMap::<String, OutboundTrafficCounter>::new();
+    for counter in counters {
+        let Some(rest) = counter.name.strip_prefix("outbound>>>") else {
+            continue;
+        };
+        let Some((tag, direction)) = rest.split_once(">>>traffic>>>") else {
+            continue;
+        };
+        let mut parts = tag.split('/');
+        let (Some("pool"), Some(scope), Some(node), Some(revision), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let Ok(node_id) = node.parse::<u64>() else {
+            continue;
+        };
+        if node_id == 0
+            || revision
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value != 0)
+                .is_none()
+            || !(scope.parse::<u64>().ok().is_some_and(|value| value != 0)
+                || scope.strip_prefix("node-") == Some(node))
+        {
+            continue;
+        }
+        if direction != "uplink" && direction != "downlink" {
+            continue;
+        }
+        let value = u64::try_from(counter.value).map_err(|_| CoreError::Unavailable)?;
+        let entry = result
+            .entry(tag.to_owned())
+            .or_insert_with(|| OutboundTrafficCounter {
+                node_id: NodeId(node_id),
+                tag: tag.to_owned(),
+                uplink_bytes: 0,
+                downlink_bytes: 0,
+            });
+        if direction == "uplink" {
+            entry.uplink_bytes = value;
+        } else {
+            entry.downlink_bytes = value;
+        }
+    }
+    Ok(result.into_values().collect())
+}
 
 /// Growable byte buffer for plaintext secrets. Growth copies into a fresh
 /// allocation and erases the old one, so no stale copy outlives a reallocation.
@@ -379,8 +441,14 @@ fn probe_outbound<S: SecretStore>(
         rules: Vec::new(),
     })
     .map_err(|_| CoreError::InvalidConfig)?;
+    let mut outbound_defaults = context.outbound_defaults.clone();
+    outbound_defaults.dns = Default::default();
+    outbound_defaults.dns_target = None;
     let probe = BuildContext {
         platform: context.platform,
+        allow_lan: false,
+        inbound_options: context.inbound_options.clone(),
+        outbound_defaults,
         inbounds: vec![InboundSpec {
             tag: inbound.tag.clone(),
             listen: inbound.listen,
@@ -389,6 +457,7 @@ fn probe_outbound<S: SecretStore>(
             sniffing: inbound.sniffing,
             probe_only: true,
             probe_credentials: inbound.probe_credentials,
+            auth_credentials: None,
         }],
         probe: Some(ProbeSpec {
             inbound_tag: inbound.tag.clone(),
@@ -447,6 +516,32 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
         self.instance.as_ref().map(Instance::version)
     }
 
+    pub fn configure_inbounds(
+        &mut self,
+        inbounds: Vec<config::InboundSpec>,
+        allow_lan: bool,
+        options: config::InboundOptions,
+        outbound_defaults: config::OutboundDefaults,
+    ) -> Result<(), CoreError> {
+        if self.instance.is_some() {
+            return Err(CoreError::Unavailable);
+        }
+        self.context.inbounds = inbounds;
+        self.context.allow_lan = allow_lan;
+        self.context.inbound_options = options;
+        let dns_target = self.context.outbound_defaults.dns_target;
+        self.context.outbound_defaults = outbound_defaults;
+        self.context.outbound_defaults.dns_target = dns_target;
+        Ok(())
+    }
+
+    pub fn set_dns_target(&mut self, target: Option<core_ir::Action>) {
+        self.context.outbound_defaults.dns_target = target;
+        if let Some(desired) = &mut self.desired {
+            desired.dns_target = target;
+        }
+    }
+
     /// Whether `stamp` was issued by the instance that is running now. A
     /// receipt from an earlier instance must be discarded by its holder.
     pub fn is_current(&self, stamp: &VersionStamp) -> bool {
@@ -490,6 +585,15 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
     /// Managed and system outbound tags the core reports.
     pub async fn outbound_tags(&mut self) -> Result<BTreeSet<String>, CoreError> {
         Ok(self.running()?.client.list_outbound_tags().await?)
+    }
+
+    pub async fn outbound_traffic(&mut self) -> Result<Vec<OutboundTrafficCounter>, CoreError> {
+        let counters = self
+            .running()?
+            .client
+            .query_stats("outbound>>>pool/")
+            .await?;
+        pool_traffic(&counters)
     }
 
     /// Override and candidates the core reports for a group's balancer.
@@ -580,10 +684,15 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
         self.context.scheduling = scheduling;
         let selected_probe_nodes = self.selected_probe_nodes()?;
         let mut context = self.context.clone();
+        context.outbound_defaults.dns_target = desired.dns_target;
         context.probe = None;
         let mut config = SecretJson(
-            build_startup_config(&desired.snapshot, &context, &self.secrets)
-                .map_err(|_| CoreError::InvalidConfig)?,
+            build_startup_config(&desired.snapshot, &context, &self.secrets).map_err(|error| {
+                match error {
+                    config::BuildError::MissingGeoLabel(_) => CoreError::GeoTagMissing,
+                    _ => CoreError::InvalidConfig,
+                }
+            })?,
         );
         let (prefix, _) = if selected_probe_nodes.is_empty() {
             (Zeroizing::new(String::new()), Zeroizing::new(String::new()))
@@ -672,7 +781,10 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
         });
         config["stats"] = json!({});
         config["policy"] = json!({
-            "system": { "statsInboundUplink": true, "statsInboundDownlink": true }
+            "system": {
+                "statsInboundUplink": true, "statsInboundDownlink": true,
+                "statsOutboundUplink": true, "statsOutboundDownlink": true
+            }
         });
         config["log"] = json!({ "access": "none", "loglevel": "none" });
         let document = config.serialize()?;
@@ -910,7 +1022,9 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
 impl<S: SecretStore + Send> ProxyCorePlugin for XrayCoreAdapter<S> {
     async fn start(&mut self, snapshot: &ValidatedSnapshot) -> Result<VersionStamp, CoreError> {
         if self.desired.is_none() {
-            self.desired = Some(Desired::new(snapshot.clone()));
+            let mut desired = Desired::new(snapshot.clone());
+            desired.dns_target = self.context.outbound_defaults.dns_target;
+            self.desired = Some(desired);
         }
         let built = self.desire(|desired| {
             desired.snapshot = snapshot.clone();
@@ -932,6 +1046,9 @@ impl<S: SecretStore + Send> ProxyCorePlugin for XrayCoreAdapter<S> {
         };
         let built = self.desire(|desired| {
             desired.snapshot = plan.snapshot().clone();
+            if let Some(target) = plan.dns_target() {
+                desired.dns_target = target;
+            }
             Ok(())
         })?;
         self.apply(routing, built).await
@@ -990,7 +1107,91 @@ impl<S: SecretStore + Send> ProxyCorePlugin for XrayCoreAdapter<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_ir::{Action, DomainMatch, Match, RoutingRule, RuleId};
     use std::io::Write;
+    use std::num::NonZeroU64;
+
+    struct NoSecrets;
+
+    impl SecretStore for NoSecrets {
+        type Error = ();
+
+        fn put(&mut self, _: &[u8]) -> Result<core_ir::SecretRef, Self::Error> {
+            Err(())
+        }
+
+        fn with_secret<T>(
+            &self,
+            _: core_ir::SecretRef,
+            _: impl FnOnce(&[u8]) -> T,
+        ) -> Result<T, Self::Error> {
+            Err(())
+        }
+    }
+
+    #[test]
+    fn missing_geo_asset_returns_specific_error_before_launch() {
+        let snapshot = validate_snapshot(Snapshot {
+            revision: NonZeroU64::new(1).unwrap(),
+            nodes: vec![],
+            groups: vec![],
+            rules: vec![RoutingRule {
+                id: RuleId(1),
+                enabled: true,
+                when: Match {
+                    domains: vec![DomainMatch::GeoSite("missing".to_owned())],
+                    ..Default::default()
+                },
+                action: Action::Direct,
+            }],
+        })
+        .unwrap_or_else(|_| panic!("valid routing snapshot"));
+        let context = BuildContext {
+            platform: config::RuntimePlatform::Windows,
+            allow_lan: false,
+            inbound_options: Default::default(),
+            outbound_defaults: Default::default(),
+            inbounds: vec![],
+            probe: None,
+            geo_labels: BTreeSet::new(),
+            scheduling: SchedulingInput::default(),
+        };
+        let mut adapter = XrayCoreAdapter::new(AdapterOptions::new("unused"), context, NoSecrets);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(adapter.start(&snapshot)),
+            Err(CoreError::GeoTagMissing)
+        ));
+        assert!(adapter.stamp().is_none());
+    }
+
+    #[test]
+    fn outbound_traffic_accepts_only_pool_node_tags() {
+        let counter = |name: &str, value| rpc::StatCounter {
+            name: name.to_owned(),
+            value,
+        };
+        let result = pool_traffic(&[
+            counter("outbound>>>pool/5/7/2>>>traffic>>>uplink", 10),
+            counter("outbound>>>pool/5/7/2>>>traffic>>>downlink", 20),
+            counter("outbound>>>pool/node-7/7/2>>>traffic>>>uplink", 30),
+            counter("outbound>>>probe/7/2>>>traffic>>>uplink", 900),
+            counter("outbound>>>pool/node-8/7/2>>>traffic>>>uplink", 900),
+            counter("outbound>>>pool/5/7/2/extra>>>traffic>>>uplink", 900),
+        ])
+        .ok()
+        .unwrap();
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().all(|item| item.node_id == NodeId(7)));
+        assert_eq!(result.iter().map(|item| item.uplink_bytes).sum::<u64>(), 40);
+        assert_eq!(
+            result.iter().map(|item| item.downlink_bytes).sum::<u64>(),
+            20
+        );
+        assert!(pool_traffic(&[counter("outbound>>>pool/5/7/2>>>traffic>>>uplink", -1)]).is_err());
+    }
 
     #[test]
     fn secret_buffer_keeps_its_content_across_growth() {

@@ -6,6 +6,30 @@
 
 use std::time::Duration;
 
+pub fn valid_subscription_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 8192 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    url::Url::parse(raw)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+pub fn resolve_subscription_redirect(
+    base: &str,
+    location: &str,
+) -> Option<(Zeroizing<String>, bool)> {
+    if location.is_empty() || location.len() > 8192 || location.chars().any(char::is_control) {
+        return None;
+    }
+    let base = url::Url::parse(base).ok()?;
+    let next = base.join(location).ok()?;
+    if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
+        return None;
+    }
+    let same_origin = base.origin() == next.origin();
+    Some((Zeroizing::new(next.to_string()), same_origin))
+}
+
 use core_ir::Snapshot;
 use zeroize::Zeroizing;
 
@@ -41,7 +65,7 @@ pub trait SubscriptionFetcher {
     -> Result<Zeroizing<Vec<u8>>, Self::Error>;
 }
 
-/// Fetch through the host and then parse atomically.
+/// Fetch through the host and parse supported subscription entries.
 ///
 /// The fetcher's concrete error and any URL it owns are intentionally discarded.
 pub fn prepare_subscription<S: StagingSecretStore, F: SubscriptionFetcher>(
@@ -67,5 +91,5 @@ pub fn prepare_subscription_with_limits<S: StagingSecretStore, F: SubscriptionFe
     if body.len() > limits.max_bytes {
         return Err(ParseError::InputTooLarge);
     }
-    prepare_import(current, &body, store, BatchPolicy::Atomic)
+    prepare_import(current, &body, store, BatchPolicy::ValidOnly)
 }

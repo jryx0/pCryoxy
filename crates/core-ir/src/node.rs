@@ -8,7 +8,27 @@ use crate::routing::IpCidr;
 pub struct NodeId(pub u64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SecretRef(pub u64);
+pub enum SecretRef {
+    Present(std::num::NonZeroU64),
+    Missing,
+}
+
+impl SecretRef {
+    pub fn from_stored(value: u64) -> Self {
+        std::num::NonZeroU64::new(value).map_or(Self::Missing, Self::Present)
+    }
+
+    pub fn stored(self) -> u64 {
+        match self {
+            Self::Present(value) => value.get(),
+            Self::Missing => 0,
+        }
+    }
+
+    pub fn is_missing(self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CredentialId([u8; 32]);
@@ -194,7 +214,7 @@ impl WireGuardOptions {
         }
     }
 
-    pub(crate) fn legacy_reserved(&self) -> Option<[u8; 3]> {
+    pub fn legacy_reserved(&self) -> Option<[u8; 3]> {
         self.legacy.as_ref().and_then(|(_, reserved)| *reserved)
     }
 }
@@ -333,6 +353,7 @@ pub struct RealityOptions {
     pub short_id: Vec<u8>,
     pub spider_x: Option<String>,
     pub fingerprint: Option<String>,
+    pub mldsa65_verify: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -376,6 +397,9 @@ pub enum FinalMaskOption {
         name: String,
         value: String,
     },
+    RedactedHeader {
+        name: String,
+    },
     TcpFragment {
         packets: FragmentPackets,
         length: MaskRange,
@@ -388,6 +412,9 @@ pub enum FinalMaskOption {
         hostname: String,
         profiles: Vec<XmcProfile>,
     },
+    RedactedTcpXmc {
+        hostname: String,
+    },
     UdpMkcpAes128Gcm {
         password: SecretRef,
     },
@@ -399,6 +426,9 @@ pub enum FinalMaskOption {
     UdpNoise {
         reset: MaskRange,
         items: Vec<NoiseItem>,
+    },
+    RedactedUdpNoise {
+        reset: MaskRange,
     },
     UdpSalamander {
         password: SecretRef,
@@ -500,6 +530,94 @@ pub struct Node {
 }
 
 impl Node {
+    pub fn has_missing_secrets(&self) -> bool {
+        self.link.final_mask.as_ref().is_some_and(|masks| {
+            masks.iter().any(|mask| {
+                matches!(
+                    mask,
+                    FinalMaskOption::RedactedHeader { .. }
+                        | FinalMaskOption::RedactedTcpXmc { .. }
+                        | FinalMaskOption::RedactedUdpNoise { .. }
+                )
+            })
+        }) || self
+            .try_remap_secret_refs(|reference| {
+                if reference.is_missing() {
+                    Err(())
+                } else {
+                    Ok(reference)
+                }
+            })
+            .is_err()
+    }
+
+    /// Returns a copy with every secret reference remapped.
+    pub fn try_remap_secret_refs<E>(
+        &self,
+        mut map: impl FnMut(SecretRef) -> Result<SecretRef, E>,
+    ) -> Result<Self, E> {
+        let mut node = self.clone();
+        node.credentials = map(node.credentials)?;
+        match &mut node.options {
+            ProtocolOptions::WireGuard(options) => {
+                if let Some(config) = &mut options.config {
+                    config.private_key = map(config.private_key)?;
+                    for peer in &mut config.peers {
+                        if let Some(key) = &mut peer.preshared_key {
+                            *key = map(*key)?;
+                        }
+                    }
+                }
+            }
+            ProtocolOptions::Masque(options) => {
+                if let MasqueAuthentication::Basic { user, pass } = &mut options.authentication {
+                    *user = map(*user)?;
+                    *pass = map(*pass)?;
+                }
+            }
+            ProtocolOptions::Vless(_)
+            | ProtocolOptions::Vmess(_)
+            | ProtocolOptions::Trojan
+            | ProtocolOptions::Shadowsocks(_)
+            | ProtocolOptions::Hysteria2(_) => {}
+        }
+        if let Some(masks) = &mut node.link.final_mask {
+            for mask in masks {
+                match mask {
+                    FinalMaskOption::TcpSudoku(mask) | FinalMaskOption::UdpSudoku(mask) => {
+                        mask.password = map(mask.password)?;
+                    }
+                    FinalMaskOption::TcpXmc { password, .. }
+                    | FinalMaskOption::UdpMkcpAes128Gcm { password }
+                    | FinalMaskOption::UdpSalamander { password }
+                    | FinalMaskOption::UdpSalamanderGecko { password, .. } => {
+                        *password = map(*password)?;
+                    }
+                    FinalMaskOption::None
+                    | FinalMaskOption::Header { .. }
+                    | FinalMaskOption::RedactedHeader { .. }
+                    | FinalMaskOption::RedactedTcpXmc { .. }
+                    | FinalMaskOption::RedactedUdpNoise { .. }
+                    | FinalMaskOption::TcpFragment { .. }
+                    | FinalMaskOption::UdpMkcpHeader { .. }
+                    | FinalMaskOption::UdpMkcpOriginal
+                    | FinalMaskOption::UdpNoise { .. } => {}
+                }
+            }
+        }
+        Ok(node)
+    }
+
+    /// Recomputes the fingerprint after a credential identity changes.
+    pub fn with_credential_id(
+        mut self,
+        credential_id: CredentialId,
+    ) -> Result<Self, InputFieldError> {
+        self.credential_id = credential_id;
+        self.fingerprint = self.expected_fingerprint()?;
+        Ok(self)
+    }
+
     pub(crate) fn expected_fingerprint(&self) -> Result<Fingerprint, InputFieldError> {
         Fingerprint::compute(&CanonicalNodeKey {
             protocol: self.protocol,

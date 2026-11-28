@@ -82,6 +82,8 @@ export function RoutingView() {
         return "直连 (direct)";
       case "reject":
         return "拒绝 (reject)";
+      case "proxy":
+        return "默认代理 (proxy)";
       case "node":
         return `节点: ${nodeLabel(a.nodeId)}`;
       case "group":
@@ -658,6 +660,7 @@ export function RoutingView() {
                         if (!prev) return prev;
                         if (kind === "direct") return { ...prev, action: { kind: "direct" } };
                         if (kind === "reject") return { ...prev, action: { kind: "reject" } };
+                        if (kind === "proxy") return { ...prev, action: { kind: "proxy" } };
                         if (kind === "node") {
                           return {
                             ...prev,
@@ -673,6 +676,7 @@ export function RoutingView() {
                   >
                     <option value="direct">直连 (direct)</option>
                     <option value="reject">拒绝阻断 (reject)</option>
+                    <option value="proxy">默认代理 (proxy)</option>
                     <option value="group">转发至策略组 (group)</option>
                     <option value="node">转发至单节点 (node)</option>
                   </select>

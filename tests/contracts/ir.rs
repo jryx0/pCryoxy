@@ -58,7 +58,7 @@ fn node(id: u64, display_name: &str) -> Node {
             flow: VlessFlow::XtlsRprxVision,
             encryption: VlessEncryption::None,
         }),
-        credentials: SecretRef(id + 100),
+        credentials: SecretRef::from_stored(id + 100),
         credential_id,
         link,
         fingerprint,
@@ -131,13 +131,13 @@ fn wireguard_config() -> WireGuardConfig {
     let address =
         IpCidr::new("192.0.2.1".parse().unwrap(), 32).unwrap_or_else(|_| panic!("valid address"));
     WireGuardConfig {
-        private_key: SecretRef(10),
+        private_key: SecretRef::from_stored(10),
         addresses: vec![address.clone()],
         peers: vec![WireGuardPeer {
             public_key: [1; 32],
             endpoint: Endpoint::new("example.invalid", 51820).unwrap(),
             allowed_ips: vec![address],
-            preshared_key: Some(SecretRef(11)),
+            preshared_key: Some(SecretRef::from_stored(11)),
             keep_alive_seconds: 65535,
         }],
         mtu: Some(1280),
@@ -209,8 +209,8 @@ fn masque_remote_dns_is_bounded_and_round_trips_secret_references() {
     let options = MasqueOptions {
         congestion_control: CongestionControl::Cubic,
         authentication: MasqueAuthentication::Basic {
-            user: SecretRef(20),
-            pass: SecretRef(21),
+            user: SecretRef::from_stored(20),
+            pass: SecretRef::from_stored(21),
         },
         remote_dns: vec![dns; 8],
     };
@@ -245,7 +245,7 @@ fn range(from: i32, to: i32) -> MaskRange {
 #[test]
 fn final_mask_variants_round_trip_without_exposing_secrets() {
     let sudoku = SudokuMask {
-        password: SecretRef(77),
+        password: SecretRef::from_stored(77),
         ascii: SudokuAscii::PreferEntropy,
         custom_table: Some(*b"xpxvvpvv"),
         padding_min: 0,
@@ -260,7 +260,7 @@ fn final_mask_variants_round_trip_without_exposing_secrets() {
         },
         FinalMaskOption::TcpSudoku(sudoku.clone()),
         FinalMaskOption::TcpXmc {
-            password: SecretRef(78),
+            password: SecretRef::from_stored(78),
             hostname: "example.invalid".into(),
             profiles: vec![XmcProfile {
                 username: "test_user".into(),
@@ -270,7 +270,7 @@ fn final_mask_variants_round_trip_without_exposing_secrets() {
             }],
         },
         FinalMaskOption::UdpMkcpAes128Gcm {
-            password: SecretRef(79),
+            password: SecretRef::from_stored(79),
         },
         FinalMaskOption::UdpMkcpHeader {
             id: 0,
@@ -287,10 +287,10 @@ fn final_mask_variants_round_trip_without_exposing_secrets() {
             }],
         },
         FinalMaskOption::UdpSalamander {
-            password: SecretRef(80),
+            password: SecretRef::from_stored(80),
         },
         FinalMaskOption::UdpSalamanderGecko {
-            password: SecretRef(81),
+            password: SecretRef::from_stored(81),
             min_packet_size: 1,
             max_packet_size: 2048,
         },
@@ -438,7 +438,7 @@ fn fingerprint_uses_versioned_length_encoding_and_known_vector() {
 fn fingerprint_ignores_display_name_and_secret_reference() {
     let first = node(1, "Tokyo");
     let mut second = node(1, "Singapore");
-    second.credentials = SecretRef(999);
+    second.credentials = SecretRef::from_stored(999);
 
     assert!(first.fingerprint == second.fingerprint);
 }

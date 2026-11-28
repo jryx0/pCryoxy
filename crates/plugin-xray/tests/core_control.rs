@@ -69,7 +69,7 @@ impl SecretStore for TestSecret {
         f: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, Self::Error> {
         if self.available.load(Ordering::SeqCst) {
-            if reference == SecretRef(2) {
+            if reference == SecretRef::from_stored(2) {
                 Ok(f(b"probe-slot"))
             } else {
                 Ok(f(NODE_CREDENTIAL.as_bytes()))
@@ -196,7 +196,7 @@ fn node(id: NodeId, port: u16, name: &str) -> Node {
             flow: VlessFlow::None,
             encryption: VlessEncryption::None,
         }),
-        credentials: SecretRef(1),
+        credentials: SecretRef::from_stored(1),
         credential_id,
         link: LinkOptions {
             transport: Transport::Raw,
@@ -254,6 +254,9 @@ fn context(socks: u16, geo_labels: &[&str]) -> BuildContext {
         } else {
             RuntimePlatform::Linux
         },
+        allow_lan: false,
+        inbound_options: Default::default(),
+        outbound_defaults: Default::default(),
         inbounds: vec![InboundSpec {
             tag: "user-socks".to_owned(),
             listen: Ipv4Addr::LOCALHOST.into(),
@@ -262,9 +265,13 @@ fn context(socks: u16, geo_labels: &[&str]) -> BuildContext {
             sniffing: false,
             probe_only: false,
             probe_credentials: None,
+            auth_credentials: None,
         }],
         probe: None,
-        geo_labels: geo_labels.iter().map(|label| (*label).to_owned()).collect(),
+        geo_labels: geo_labels
+            .iter()
+            .flat_map(|label| [format!("geoip:{label}"), format!("geosite:{label}")])
+            .collect(),
         scheduling: SchedulingInput::default(),
     }
 }
@@ -278,6 +285,7 @@ fn error_name(error: CoreError) -> &'static str {
         CoreError::Rejected => "rejected",
         CoreError::VerificationFailed => "verification_failed",
         CoreError::IncompatibleVersion => "incompatible_version",
+        CoreError::GeoTagMissing => "geo_tag_missing",
         CoreError::DiskMemoryDiverged => "disk_memory_diverged",
     }
 }
@@ -880,7 +888,8 @@ fn probe_outbounds_are_synced_and_replayed() {
             protocol: InboundProtocol::Socks,
             sniffing: false,
             probe_only: true,
-            probe_credentials: Some((SecretRef(2), SecretRef(3))),
+            probe_credentials: Some((SecretRef::from_stored(2), SecretRef::from_stored(3))),
+            auth_credentials: None,
         });
         context.probe = Some(ProbeSpec {
             inbound_tag: "probe-socks".to_owned(),

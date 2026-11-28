@@ -14,8 +14,9 @@ pub(crate) fn build_snapshot<S: StagingSecretStore>(
     store: &mut S,
     revision: NonZeroU64,
     staged: &mut Vec<SecretRef>,
-) -> Result<ValidatedChange, ParseError> {
+) -> Result<(ValidatedChange, Vec<NodeId>), ParseError> {
     let mut nodes = current.nodes.clone();
+    let mut matched = Vec::new();
     for candidate in candidates {
         let credential_id = store
             .credential_id(&candidate.credential)
@@ -40,6 +41,9 @@ pub(crate) fn build_snapshot<S: StagingSecretStore>(
                     .delete_staged(credentials)
                     .map_err(|_| ParseError::StagingCleanup)?;
                 staged.pop();
+                if !matched.contains(&existing.id) {
+                    matched.push(existing.id);
+                }
                 continue;
             }
             return Err(ParseError::BatchRejected(vec![crate::LineError {
@@ -50,6 +54,7 @@ pub(crate) fn build_snapshot<S: StagingSecretStore>(
         }
 
         let id = next_node_id(&nodes, fingerprint.as_bytes())?;
+        matched.push(id);
         let display_name = match candidate.display_name {
             Some(name) => {
                 DisplayName::new(name).map_err(|_| ParseError::InvalidField("display-name"))?
@@ -76,7 +81,9 @@ pub(crate) fn build_snapshot<S: StagingSecretStore>(
         groups: current.groups.clone(),
         rules: current.rules.clone(),
     };
-    validate_change(current, ParsedChange::Replace(candidate)).map_err(|_| ParseError::Validation)
+    let change = validate_change(current, ParsedChange::Replace(candidate))
+        .map_err(|_| ParseError::Validation)?;
+    Ok((change, matched))
 }
 
 fn fingerprint_for(

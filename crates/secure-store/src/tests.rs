@@ -546,7 +546,7 @@ fn actual_windows_large_secret_restart_hmac_and_staging() {
         ])
         .env("PC03_TEST_ROOT", &fixture.root)
         .env("PC03_TEST_VERSION", version_text)
-        .env("PC03_TEST_REF", id.0.to_string())
+        .env("PC03_TEST_REF", id.stored().to_string())
         .output()
         .unwrap();
     if !output.status.success() {
@@ -573,7 +573,7 @@ fn restart_child() {
     for (i, byte) in version.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap();
     }
-    let id = SecretRef(std::env::var("PC03_TEST_REF").unwrap().parse().unwrap());
+    let id = SecretRef::from_stored(std::env::var("PC03_TEST_REF").unwrap().parse().unwrap());
     let vault = Vault::reopen(Windows::open(root).unwrap(), VaultVersion(version)).unwrap();
     assert!(vault.with_secret(id, |s| s == vec![b'Q'; 4097]).unwrap());
     println!("pc03-restart-verified");
@@ -608,6 +608,36 @@ fn missing_master_key_preserves_old_ciphertext_and_does_not_reprovision() {
     );
     assert_eq!(std::fs::read(path).unwrap(), old);
     drop(vault);
+}
+
+#[test]
+fn restore_version_is_authenticated_and_discards_only_unpublished_state() {
+    let fixture = Fixture::new();
+    let mut vault = fixture.vault();
+    let old_secret = vault.put(b"fixture-old").unwrap();
+    let old_version = vault.commit_staged().unwrap();
+    let new_secret = vault.put(b"fixture-new").unwrap();
+    vault.commit_staged().unwrap();
+    let staged = vault.put(b"fixture-staged").unwrap();
+
+    assert!(
+        vault
+            .restore_version(VaultVersion::from_bytes([0; 16]))
+            .is_err()
+    );
+    assert!(
+        vault
+            .with_secret(new_secret, |bytes| bytes == b"fixture-new")
+            .unwrap()
+    );
+    vault.restore_version(old_version).unwrap();
+    assert!(
+        vault
+            .with_secret(old_secret, |bytes| bytes == b"fixture-old")
+            .unwrap()
+    );
+    assert!(vault.with_secret(new_secret, |_| ()).is_err());
+    assert!(vault.with_secret(staged, |_| ()).is_err());
 }
 
 #[test]
@@ -1273,7 +1303,7 @@ fn w5_write_own_impl(id: &str, account: &str, sid: &str) -> Result<Vec<W5Check>,
         ),
         ("credentialTarget".to_owned(), credential_target.clone()),
         ("versionHex".to_owned(), version_hex),
-        ("secretRef".to_owned(), secret_ref.0.to_string()),
+        ("secretRef".to_owned(), secret_ref.stored().to_string()),
         ("secretSha256".to_owned(), read_hash),
     ];
     w5_write_manifest(&exchange_root.join("fixture.manifest"), &fields)?;
@@ -1469,7 +1499,7 @@ fn w5_read_foreign_impl(
             .map_err(|_| "fixture-version-invalid".to_owned())?;
     }
     let version = VaultVersion::from_bytes(version_bytes);
-    let secret_ref = SecretRef(secret_ref);
+    let secret_ref = SecretRef::from_stored(secret_ref);
     let secure_store_result = match Windows::open(&read_vault) {
         Err(error) => Err(error),
         Ok(backend) => match Vault::reopen(backend, version) {

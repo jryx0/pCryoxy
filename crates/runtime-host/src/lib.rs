@@ -1,5 +1,6 @@
 //! GUI-independent M2 runtime coordinator.
 
+mod backup;
 mod confirmation;
 mod events;
 mod host;

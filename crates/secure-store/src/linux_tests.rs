@@ -62,7 +62,7 @@ fn linux_real_roundtrip_restart_permissions_and_missing_key() {
             "--nocapture",
         ])
         .env("PCRYOXY_PC03_LINUX_CHILD_ROOT", &fixture.0)
-        .env("PCRYOXY_PC03_LINUX_CHILD_REF", id.0.to_string())
+        .env("PCRYOXY_PC03_LINUX_CHILD_REF", id.stored().to_string())
         .env("PCRYOXY_PC03_LINUX_CHILD_VERSION", version.name())
         .output()
         .unwrap();
@@ -108,7 +108,7 @@ fn linux_restart_child() {
     for (i, value) in version.iter_mut().enumerate() {
         *value = u8::from_str_radix(&name[i * 2..i * 2 + 2], 16).unwrap();
     }
-    let id = SecretRef(
+    let id = SecretRef::from_stored(
         std::env::var("PCRYOXY_PC03_LINUX_CHILD_REF")
             .unwrap()
             .parse()
@@ -135,7 +135,7 @@ fn linux_prepare_service_uid_fixture() {
         "pc03-service-fixture|{}|{}|{}",
         fixture.0.display(),
         version.name().trim_end_matches(".vault"),
-        id.0
+        id.stored()
     );
     std::mem::forget(fixture);
 }

@@ -1,4 +1,4 @@
-use core_ir::{NodeId, ValidatedChange, ValidatedSnapshot};
+use core_ir::{Action, NodeId, ValidatedChange, ValidatedSnapshot};
 
 pub struct VersionStamp {
     pub instance_id: String,
@@ -25,6 +25,7 @@ pub enum ReloadMode {
 pub struct RoutePlan {
     mode: ReloadMode,
     snapshot: ValidatedSnapshot,
+    dns_target: Option<Option<Action>>,
 }
 
 pub struct OutboundDelta {
@@ -43,6 +44,7 @@ impl RoutePlan {
         Self {
             mode,
             snapshot: change.snapshot().clone(),
+            dns_target: None,
         }
     }
 
@@ -52,6 +54,15 @@ impl RoutePlan {
 
     pub fn snapshot(&self) -> &ValidatedSnapshot {
         &self.snapshot
+    }
+
+    pub fn with_dns_target(mut self, target: Option<Action>) -> Self {
+        self.dns_target = Some(target);
+        self
+    }
+
+    pub fn dns_target(&self) -> Option<Option<Action>> {
+        self.dns_target
     }
 }
 
@@ -130,7 +141,7 @@ mod tests {
             endpoint,
             protocol: Protocol::Trojan,
             options: ProtocolOptions::Trojan,
-            credentials: SecretRef(1),
+            credentials: SecretRef::from_stored(1),
             credential_id,
             fingerprint,
             link: LinkOptions {

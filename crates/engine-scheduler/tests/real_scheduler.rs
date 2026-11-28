@@ -53,7 +53,7 @@ impl SecretStore for TestSecret {
         if self.failed {
             return Err(());
         }
-        if reference == SecretRef(2) {
+        if reference == SecretRef::from_stored(2) {
             Ok(f(b"probe-slot"))
         } else {
             Ok(f(CREDENTIAL.as_bytes()))
@@ -218,7 +218,7 @@ fn node(id: NodeId, port: u16) -> Node {
             flow: VlessFlow::None,
             encryption: VlessEncryption::None,
         }),
-        credentials: SecretRef(1),
+        credentials: SecretRef::from_stored(1),
         credential_id,
         fingerprint,
         link: LinkOptions {
@@ -342,6 +342,9 @@ fn http204_failover_recovery_and_fail_closed_use_one_core_instance() {
     let target_port = free_port();
     let context = BuildContext {
         platform: RuntimePlatform::Windows,
+        allow_lan: false,
+        inbound_options: Default::default(),
+        outbound_defaults: Default::default(),
         inbounds: vec![
             InboundSpec {
                 tag: "user-socks".to_owned(),
@@ -351,6 +354,7 @@ fn http204_failover_recovery_and_fail_closed_use_one_core_instance() {
                 sniffing: false,
                 probe_only: false,
                 probe_credentials: None,
+                auth_credentials: None,
             },
             InboundSpec {
                 tag: "probe-socks".to_owned(),
@@ -359,7 +363,8 @@ fn http204_failover_recovery_and_fail_closed_use_one_core_instance() {
                 protocol: InboundProtocol::Socks,
                 sniffing: false,
                 probe_only: true,
-                probe_credentials: Some((SecretRef(2), SecretRef(3))),
+                probe_credentials: Some((SecretRef::from_stored(2), SecretRef::from_stored(3))),
+                auth_credentials: None,
             },
         ],
         probe: None,

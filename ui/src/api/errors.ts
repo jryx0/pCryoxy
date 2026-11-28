@@ -33,9 +33,15 @@ const FIELD_TEXT: Record<string, string> = {
   expectedRevision: "配置版本",
   request_id: "请求编号",
   requestId: "请求编号",
+  subscriptionFetch: "订阅拉取",
 };
 
 export function errorText(error: Pick<ApiError, "code" | "field">): string {
+  if (error.field === "subscriptionFetch") {
+    if (error.code === "deadline_unknown") return "订阅请求超时";
+    if (error.code === "preflight_failed") return "订阅 TLS 连接失败";
+    if (error.code === "core_unavailable") return "订阅网络请求失败";
+  }
   const base = CODE_TEXT[error.code] ?? `未知错误（${error.code}）`;
   if (!error.field) return base;
   const field = FIELD_TEXT[error.field] ?? error.field;

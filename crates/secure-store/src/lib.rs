@@ -15,6 +15,7 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod backup;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod redact;
@@ -182,13 +183,7 @@ impl Vault {
 
     pub fn reopen(backend: impl Into<Platform>, version: VaultVersion) -> Result<Self, StoreError> {
         let backend = backend.into();
-        let bytes = backend.backend().read_version(version)?;
-        let decoded = backend.backend().unseal(&bytes, &version_aad(version))?;
-        let committed = decode(&decoded)?;
-        // Authenticate every entry before allowing this version to be used.
-        for (&id, ciphertext) in &committed {
-            let _ = backend.backend().unseal(ciphertext, &record_aad(id))?;
-        }
+        let committed = Self::read_authenticated_version(&backend, version)?;
         Ok(Self {
             backend,
             committed,
@@ -197,12 +192,35 @@ impl Vault {
         })
     }
 
+    /// Restores a previously published version after a failed coordinated transaction.
+    /// The caller must ensure the durable pointer still references that version.
+    pub fn restore_version(&mut self, version: VaultVersion) -> Result<(), StoreError> {
+        let committed = Self::read_authenticated_version(&self.backend, version)?;
+        self.committed = committed;
+        self.staged.clear();
+        self.unknown = None;
+        Ok(())
+    }
+
     /// The caller supplies canonical credential bytes; no URL/syntax normalization.
     pub fn credential_id(&self, value: &[u8]) -> Result<CredentialId, StoreError> {
         if value.len() > MAX_SECRET {
             return Err(StoreError::TooLarge);
         }
         self.backend.backend().credential_id(value)
+    }
+
+    fn read_authenticated_version(
+        backend: &Platform,
+        version: VaultVersion,
+    ) -> Result<BTreeMap<u64, Vec<u8>>, StoreError> {
+        let bytes = backend.backend().read_version(version)?;
+        let decoded = backend.backend().unseal(&bytes, &version_aad(version))?;
+        let committed = decode(&decoded)?;
+        for (&id, ciphertext) in &committed {
+            let _ = backend.backend().unseal(ciphertext, &record_aad(id))?;
+        }
+        Ok(committed)
     }
 
     pub fn put(&mut self, value: &[u8]) -> Result<SecretRef, StoreError> {
@@ -222,7 +240,7 @@ impl Vault {
         };
         let ciphertext = self.backend.backend().seal(value, &record_aad(id))?;
         self.staged.insert(id, ciphertext);
-        Ok(SecretRef(id))
+        Ok(SecretRef::from_stored(id))
     }
 
     pub fn with_secret<T>(
@@ -230,15 +248,16 @@ impl Vault {
         id: SecretRef,
         f: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, StoreError> {
+        let SecretRef::Present(id) = id else {
+            return Err(StoreError::NotFound);
+        };
+        let id = id.get();
         let ciphertext = self
             .staged
-            .get(&id.0)
-            .or_else(|| self.committed.get(&id.0))
+            .get(&id)
+            .or_else(|| self.committed.get(&id))
             .ok_or(StoreError::NotFound)?;
-        let plaintext = self
-            .backend
-            .backend()
-            .unseal(ciphertext, &record_aad(id.0))?;
+        let plaintext = self.backend.backend().unseal(ciphertext, &record_aad(id))?;
         Ok(f(&plaintext))
     }
 
@@ -247,8 +266,11 @@ impl Vault {
         if self.unknown.is_some() {
             return Err(StoreError::CommitUnknown);
         }
+        let SecretRef::Present(id) = id else {
+            return Err(StoreError::NotFound);
+        };
         self.staged
-            .remove(&id.0)
+            .remove(&id.get())
             .map(|_| ())
             .ok_or(StoreError::NotFound)
     }

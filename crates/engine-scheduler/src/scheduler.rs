@@ -12,9 +12,7 @@ use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::clock::Clock;
-use crate::health::{
-    HealthState, HealthTable, LOWEST_LATENCY_TOLERANCE, MAX_CONCURRENCY, ProbePolicy,
-};
+use crate::health::{HealthState, HealthTable, MAX_CONCURRENCY, ProbePolicy};
 use crate::probe::{ProbeFailure, ProbeResult, ProbeTransport};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -45,7 +43,20 @@ enum WinnerTarget {
 }
 
 pub trait SchedulerCore: ProxyCorePlugin {
+    fn set_dns_target(&mut self, _target: Option<core_ir::Action>) {}
+    fn configure_inbounds(
+        &mut self,
+        _inbounds: Vec<plugin_xray::config::InboundSpec>,
+        _allow_lan: bool,
+        _options: plugin_xray::config::InboundOptions,
+        _outbound_defaults: plugin_xray::config::OutboundDefaults,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::UnsupportedCapability)
+    }
     fn current_stamp(&self) -> Option<VersionStamp>;
+    fn outbound_traffic(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<plugin_xray::OutboundTrafficCounter>, CoreError>> + Send;
     fn probe_routes(&self) -> Result<Vec<ProbeRoute>, CoreError>;
     fn replace_probe_nodes(
         &mut self,
@@ -60,8 +71,28 @@ pub trait SchedulerCore: ProxyCorePlugin {
 }
 
 impl<S: SecretStore + Send> SchedulerCore for XrayCoreAdapter<S> {
+    fn set_dns_target(&mut self, target: Option<core_ir::Action>) {
+        XrayCoreAdapter::set_dns_target(self, target);
+    }
+    fn configure_inbounds(
+        &mut self,
+        inbounds: Vec<plugin_xray::config::InboundSpec>,
+        allow_lan: bool,
+        options: plugin_xray::config::InboundOptions,
+        outbound_defaults: plugin_xray::config::OutboundDefaults,
+    ) -> Result<(), CoreError> {
+        XrayCoreAdapter::configure_inbounds(self, inbounds, allow_lan, options, outbound_defaults)
+    }
+
     fn current_stamp(&self) -> Option<VersionStamp> {
         self.stamp()
+    }
+
+    fn outbound_traffic(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<plugin_xray::OutboundTrafficCounter>, CoreError>> + Send
+    {
+        XrayCoreAdapter::outbound_traffic(self)
     }
 
     fn probe_routes(&self) -> Result<Vec<ProbeRoute>, CoreError> {
@@ -98,6 +129,9 @@ pub struct HealthObservation {
     pub node_id: NodeId,
     pub state: HealthState,
     pub latency: Option<Duration>,
+    pub observed_at: Option<Duration>,
+    pub consecutive_failures: u8,
+    pub recovery_successes: u8,
 }
 
 /// Single-writer scheduling actor. The core remains the only traffic-plane
@@ -157,7 +191,7 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
     }
 
     pub fn set_policy(&mut self, policy: ProbePolicy) -> Result<(), CoreError> {
-        if !policy.is_g5_default() {
+        if !policy.is_valid() {
             return Err(CoreError::InvalidConfig);
         }
         self.policy = policy;
@@ -177,6 +211,9 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
                             node_id: node.id,
                             state: health.state(),
                             latency: health.last_rtt(),
+                            observed_at: health.last_observed_at(),
+                            consecutive_failures: health.consecutive_failures(),
+                            recovery_successes: health.recovery_successes(),
                         })
                     })
                     .collect()
@@ -223,15 +260,24 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
                     .nodes
                     .iter()
                     .find(|entry| entry.id == node.id)
-                    .is_some_and(|entry| entry.fingerprint != node.fingerprint);
+                    .is_some_and(|entry| {
+                        entry.fingerprint != node.fingerprint
+                            || entry.has_missing_secrets() != node.has_missing_secrets()
+                    });
                 if changed {
                     self.health.reset_node(node.id);
                 }
             }
         }
         self.config_revision = stamp.config_revision;
-        self.health
-            .retain_nodes(snapshot.as_snapshot().nodes.iter().map(|node| node.id));
+        self.health.retain_nodes(
+            snapshot
+                .as_snapshot()
+                .nodes
+                .iter()
+                .filter(|node| !node.has_missing_secrets())
+                .map(|node| node.id),
+        );
         self.snapshot = Some(snapshot);
         if changed_instance {
             self.fail_closed().await?;
@@ -243,10 +289,12 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
             .as_snapshot()
             .nodes
             .iter()
+            .filter(|node| !node.has_missing_secrets())
             .map(|node| node.id)
             .take(MAX_CONCURRENCY)
             .collect();
         self.core.replace_probe_nodes(nodes).await?;
+        self.reconcile().await?;
         self.instance = Some(InstanceKey::from(stamp));
         Ok(())
     }
@@ -308,7 +356,20 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
 
     async fn probe_nodes(&mut self, due: Vec<NodeId>) -> Result<CycleResult, CoreError> {
         let mut probed = 0;
-        let wanted: BTreeSet<_> = due.into_iter().collect();
+        let available: BTreeSet<_> = self
+            .snapshot
+            .as_ref()
+            .ok_or(CoreError::Unavailable)?
+            .as_snapshot()
+            .nodes
+            .iter()
+            .filter(|node| !node.has_missing_secrets())
+            .map(|node| node.id)
+            .collect();
+        let wanted: BTreeSet<_> = due
+            .into_iter()
+            .filter(|id| available.contains(id))
+            .collect();
         let timeout = self.policy.timeout;
         let due: Vec<_> = wanted.into_iter().collect();
         for batch in due.chunks(self.policy.concurrency) {
@@ -326,7 +387,13 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
             }
             while let Some(result) = tasks.join_next().await {
                 let (node, result) = result.map_err(|_| CoreError::Unavailable)?;
-                Self::record(&mut self.health, node, self.clock.now(), result);
+                Self::record(
+                    &mut self.health,
+                    node,
+                    self.clock.now(),
+                    result,
+                    self.policy,
+                );
                 probed += 1;
             }
         }
@@ -351,12 +418,18 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
         self.core.stop().await
     }
 
-    fn record(health: &mut HealthTable, node: NodeId, observed_at: Duration, result: ProbeResult) {
+    fn record(
+        health: &mut HealthTable,
+        node: NodeId,
+        observed_at: Duration,
+        result: ProbeResult,
+        policy: ProbePolicy,
+    ) {
         let entry = health.get_mut(node);
         match result {
-            Ok(rtt) => entry.success(observed_at, rtt),
+            Ok(rtt) => entry.success_with_threshold(observed_at, rtt, policy.successes_to_healthy),
             Err(ProbeFailure::Timeout | ProbeFailure::Rejected | ProbeFailure::Transport) => {
-                entry.failure(observed_at)
+                entry.failure_with_threshold(observed_at, policy.failures_to_unhealthy)
             }
         }
     }
@@ -399,7 +472,7 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
                     }
                 }
                 Strategy::LowestLatency { tolerance } => {
-                    if tolerance != LOWEST_LATENCY_TOLERANCE {
+                    if tolerance > Duration::from_millis(5_000) {
                         return Err(CoreError::InvalidConfig);
                     }
                     let next = self.lowest_latency_target(&group)?;
@@ -475,8 +548,11 @@ impl<C: SchedulerCore + Send> Scheduler<C> {
         let Some(current_node) = current else {
             return Err(CoreError::DiskMemoryDiverged);
         };
+        let Strategy::LowestLatency { tolerance } = group.strategy else {
+            return Err(CoreError::InvalidConfig);
+        };
         let improve_by_more_than_tolerance = best_rtt
-            .checked_add(LOWEST_LATENCY_TOLERANCE)
+            .checked_add(tolerance)
             .is_none_or(|bound| bound < current_rtt);
         if best == current_node || !improve_by_more_than_tolerance {
             self.lowest_candidate.remove(&group.id);
@@ -547,7 +623,7 @@ mod tests {
             Some(Duration::from_millis(50)),
             Duration::ZERO,
         );
-        let group = core_ir::ProxyGroup {
+        let mut group = core_ir::ProxyGroup {
             id: GroupId(1),
             name: "latency".to_owned(),
             strategy: Strategy::LowestLatency {
@@ -586,6 +662,18 @@ mod tests {
             scheduler.lowest_latency_target(&group).ok().unwrap(),
             WinnerTarget::Node(node) if node == NodeId(2)
         ));
+        scheduler
+            .winner
+            .insert(group.id, WinnerTarget::Node(NodeId(1)));
+        group.strategy = Strategy::LowestLatency {
+            tolerance: Duration::from_millis(100),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                scheduler.lowest_latency_target(&group).ok().unwrap(),
+                WinnerTarget::Node(node) if node == NodeId(1)
+            ));
+        }
     }
 
     #[test]
@@ -719,6 +807,12 @@ mod tests {
             })
         }
 
+        async fn outbound_traffic(
+            &mut self,
+        ) -> Result<Vec<plugin_xray::OutboundTrafficCounter>, CoreError> {
+            Ok(Vec::new())
+        }
+
         fn probe_routes(&self) -> Result<Vec<ProbeRoute>, CoreError> {
             Ok(self
                 .bound
@@ -778,7 +872,7 @@ mod tests {
             endpoint,
             protocol: Protocol::Trojan,
             options: ProtocolOptions::Trojan,
-            credentials: SecretRef(id),
+            credentials: SecretRef::from_stored(id),
             credential_id,
             fingerprint,
             link: LinkOptions {
@@ -924,6 +1018,57 @@ mod tests {
                 .get(&GroupId(2))
                 .is_some_and(BTreeSet::is_empty)
         );
+    }
+
+    #[test]
+    fn missing_secrets_remove_healthy_nodes_from_groups_and_probes() {
+        let groups = vec![ProxyGroup {
+            id: GroupId(1),
+            name: "failover".to_owned(),
+            strategy: Strategy::Failover,
+            members: vec![Member::Node(NodeId(1))],
+        }];
+        let previous = snapshot(1, groups);
+        let mut next = previous.as_snapshot().clone();
+        next.revision = NonZeroU64::new(2).unwrap();
+        next.nodes[0].credentials = SecretRef::Missing;
+        let next = core_ir::validate_snapshot(next).unwrap();
+        let mut health = HealthTable::default();
+        health
+            .get_mut(NodeId(1))
+            .success(Duration::ZERO, Duration::from_millis(10));
+        let mut scheduler = Scheduler {
+            core: DummyCore::running(1, 2),
+            snapshot: Some(previous),
+            health,
+            prober: Arc::new(NoopProber),
+            clock: Arc::new(FakeClock),
+            target_url: Zeroizing::new("https://fixture.invalid/204".to_owned()),
+            policy: ProbePolicy::default(),
+            instance: Some(InstanceKey {
+                instance_id: "instance-1".to_owned(),
+                epoch: 1,
+            }),
+            config_revision: 1,
+            winner: BTreeMap::from([(GroupId(1), WinnerTarget::Node(NodeId(1)))]),
+            round_robin: BTreeMap::new(),
+            lowest_candidate: BTreeMap::new(),
+        };
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let stamp = scheduler.core.current_stamp().unwrap();
+        assert!(
+            runtime
+                .block_on(scheduler.accept_snapshot(next, &stamp))
+                .is_ok()
+        );
+        assert!(scheduler.core.bound.is_empty());
+        assert!(scheduler.health.get(NodeId(1)).is_none());
+        assert!(scheduler.core.targets.get(&GroupId(1)) == Some(&RecordedTarget::Reject));
+        let cycle = runtime
+            .block_on(scheduler.probe_round_for([NodeId(1)]))
+            .ok()
+            .unwrap();
+        assert_eq!(cycle.probed, 0);
     }
 
     #[test]

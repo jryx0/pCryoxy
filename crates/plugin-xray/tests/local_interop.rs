@@ -147,7 +147,7 @@ fn start_core(
     }
 }
 
-fn run_interop(protocol: Protocol, websocket: bool) {
+fn run_interop(protocol: Protocol, websocket: bool, use_defaults: bool) {
     let binary = std::env::var("PC07_XRAY_BIN").expect("PC07_XRAY_BIN must name the pinned core");
     let output = Command::new(&binary)
         .arg("uuid")
@@ -265,7 +265,7 @@ fn run_interop(protocol: Protocol, websocket: bool) {
             endpoint,
             protocol,
             options,
-            credentials: SecretRef(1),
+            credentials: SecretRef::from_stored(1),
             credential_id,
             link,
             fingerprint,
@@ -285,6 +285,20 @@ fn run_interop(protocol: Protocol, websocket: bool) {
     .unwrap();
     let context = BuildContext {
         platform: RuntimePlatform::Linux,
+        allow_lan: false,
+        inbound_options: Default::default(),
+        outbound_defaults: if use_defaults {
+            plugin_xray::config::OutboundDefaults {
+                fingerprint: Some("firefox".to_owned()),
+                user_agent: Some("fixture-agent".to_owned()),
+                mux_enabled: true,
+                mux_concurrency: 8,
+                mux_xudp_concurrency: 16,
+                ..Default::default()
+            }
+        } else {
+            Default::default()
+        },
         inbounds: vec![InboundSpec {
             tag: "local-socks".to_owned(),
             listen: Ipv4Addr::LOCALHOST.into(),
@@ -293,6 +307,7 @@ fn run_interop(protocol: Protocol, websocket: bool) {
             sniffing: false,
             probe_only: false,
             probe_credentials: None,
+            auth_credentials: None,
         }],
         probe: None,
         geo_labels: BTreeSet::new(),
@@ -400,53 +415,72 @@ fn run_interop(protocol: Protocol, websocket: bool) {
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn vless_raw() {
-    run_interop(Protocol::Vless, false);
+    run_interop(Protocol::Vless, false, false);
 }
 
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn vless_websocket() {
-    run_interop(Protocol::Vless, true);
+    run_interop(Protocol::Vless, true, false);
+}
+
+#[test]
+#[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
+fn vless_websocket_with_mux_and_default_user_agent() {
+    run_interop(Protocol::Vless, true, true);
+}
+
+#[test]
+#[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
+fn other_proxy_protocols_with_mux() {
+    for protocol in [
+        Protocol::Vmess,
+        Protocol::Trojan,
+        Protocol::Shadowsocks,
+        Protocol::Hysteria2,
+    ] {
+        run_interop(protocol, false, true);
+    }
 }
 
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn vmess_raw() {
-    run_interop(Protocol::Vmess, false);
+    run_interop(Protocol::Vmess, false, false);
 }
 
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn vmess_websocket() {
-    run_interop(Protocol::Vmess, true);
+    run_interop(Protocol::Vmess, true, false);
 }
 
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn trojan_raw() {
-    run_interop(Protocol::Trojan, false);
+    run_interop(Protocol::Trojan, false, false);
 }
 
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn trojan_websocket() {
-    run_interop(Protocol::Trojan, true);
+    run_interop(Protocol::Trojan, true, false);
 }
 
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn hysteria2_tls_with_fixture_trust_override() {
-    run_interop(Protocol::Hysteria2, false);
+    run_interop(Protocol::Hysteria2, false, false);
 }
 
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn shadowsocks_raw() {
-    run_interop(Protocol::Shadowsocks, false);
+    run_interop(Protocol::Shadowsocks, false, false);
 }
 
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn shadowsocks_websocket() {
-    run_interop(Protocol::Shadowsocks, true);
+    run_interop(Protocol::Shadowsocks, true, false);
 }
