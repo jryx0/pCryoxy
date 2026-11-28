@@ -14,8 +14,9 @@ body,
 
 body {
   font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
   background: var(--bg-app);
   -webkit-font-smoothing: antialiased;
@@ -81,8 +82,8 @@ button:disabled {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 12px;
+  height: 25px;
+  padding: 0 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--bg-elevated);
@@ -138,13 +139,13 @@ button:disabled {
 }
 
 .btn-sm {
-  height: 26px;
+  height: 25px;
   padding: 0 9px;
   font-size: 12px;
 }
 
 .btn-xs {
-  height: 22px;
+  height: 20px;
   padding: 0 7px;
   font-size: 11px;
 }
@@ -164,12 +165,12 @@ button:disabled {
 
 .input,
 .select {
-  height: 32px;
+  height: 25px;
 }
 
 .input-sm,
 .select-sm {
-  height: 28px;
+  height: 25px;
   padding: 3px 8px;
   font-size: 12px;
 }

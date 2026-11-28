@@ -35,7 +35,7 @@ export function Sidebar() {
   };
 
   return (
-    <aside class="sidebar" aria-label="主导航">
+    <aside class="sidebar" aria-label="主导航" hidden={store.navMode() === "hidden"}>
       <div class="sidebar-brand">
         <div class="brand-title">
           <span class="brand-mark">pC</span>
@@ -52,11 +52,12 @@ export function Sidebar() {
               <button
                 type="button"
                 class={`nav-item ${isActive() ? "active" : ""}`}
+                title={item.label}
                 onClick={() => store.setActiveTab(item.id)}
               >
                 <span class="nav-item-label">
                   <span class="sidebar-hide-narrow">{item.label}</span>
-                  <span class="mono" style={{ display: "none" }}>{item.short}</span>
+                  <span class="sidebar-icon">{item.short.slice(0, 1)}</span>
                 </span>
                 <span class="sidebar-hide-narrow">
                   <Show when={item.id === "nodes" && store.conflicts.length > 0}>

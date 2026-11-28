@@ -12,6 +12,31 @@ import type {
 } from "../api/generated";
 import { decimal } from "../api/contract";
 
+export function maskHost(host: string): string {
+  if (/^\d{1,3}\.\d{1,3}\.\*\.\*$/.test(host) || /^.{0,2}\*{3}\.[^.]+$/.test(host)) return host;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    const parts = host.split(".");
+    return `${parts[0]}.${parts[1]}.*.*`;
+  }
+  if (host.includes(":")) return `${host.split(":")[0] || ""}:…`;
+  const parts = host.split(".");
+  if (parts.length < 2) return `${host.slice(0, 2)}***`;
+  return `${parts[0]!.slice(0, 2)}***.${parts[parts.length - 1]}`;
+}
+
+export function splitEndpoint(endpoint: string): { address: string; port: string } {
+  const match = /^(.*):([0-9]+)$/.exec(endpoint);
+  const address = match ? match[1]! : endpoint;
+  const unwrapped = address.startsWith("[") && address.endsWith("]") ? address.slice(1, -1) : address;
+  const masked = maskHost(unwrapped);
+  return { address: masked.includes(":") ? `[${masked}]` : masked, port: match?.[2] ?? "—" };
+}
+
+export function maskEndpoint(endpoint: string): string {
+  const { address, port } = splitEndpoint(endpoint);
+  return port === "—" ? address : `${address}:${port}`;
+}
+
 export function formatLatency(ms: number | null): string {
   if (ms === null || ms === undefined) return "—";
   return `${ms} ms`;

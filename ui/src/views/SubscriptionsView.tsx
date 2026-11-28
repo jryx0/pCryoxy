@@ -1,279 +1,130 @@
-import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { For, Show, createSignal, onCleanup } from "solid-js";
 import { errorText } from "../api/errors";
-import type { SubscriptionDto } from "../api/generated";
-import { store } from "../state/store";
-import { formatInterval, formatTimestamp } from "../utils/format";
+import type { SubscriptionDraftDto, SubscriptionDto, SubscriptionFetchMode, SubscriptionFilterMode } from "../api/generated";
+import { apiClient, store } from "../state/store";
+import { formatTimestamp } from "../utils/format";
 
-function SubscriptionRow(props: {
-  sub: SubscriptionDto;
-  onReplaceUrl: (sub: SubscriptionDto) => void;
-}) {
-  const [enabled, setEnabled] = createSignal(props.sub.enabled);
-  const [intervalSec, setIntervalSec] = createSignal(props.sub.intervalSeconds);
-  const [saving, setSaving] = createSignal(false);
-  const [fieldErr, setFieldErr] = createSignal<string | null>(null);
-
-  createEffect(() => {
-    setEnabled(props.sub.enabled);
-    setIntervalSec(props.sub.intervalSeconds);
-  });
-
-  const dirty = () =>
-    enabled() !== props.sub.enabled || intervalSec() !== props.sub.intervalSeconds;
-
-  const save = async () => {
-    setSaving(true);
-    setFieldErr(null);
-    const res = await store.saveSubscriptionSettings(props.sub.id, enabled(), intervalSec());
-    setSaving(false);
-    if (!res.ok && res.error) {
-      setFieldErr(errorText(res.error));
-    }
+function draftFrom(sub: SubscriptionDto | null): SubscriptionDraftDto {
+  return {
+    id: sub?.id ?? null,
+    label: sub?.label ?? "",
+    url: sub?.url ?? "",
+    enabled: sub?.enabled ?? true,
+    intervalSeconds: sub?.intervalSeconds ?? 0,
+    fetchMode: sub?.fetchMode ?? "auto",
+    remarkFilter: sub?.remarkFilter ?? "",
+    filterMode: sub?.filterMode ?? "exclude",
+    sortOrder: sub?.sortOrder ?? 0,
+    memo: sub?.memo ?? "",
+    userAgent: sub?.userAgent ?? "",
+    customHeaders: sub?.customHeaders.map((header) => ({ ...header })) ?? [],
   };
-
-  return (
-    <div class="panel">
-      <div class="toolbar" style={{ "margin-bottom": "10px" }}>
-        <div>
-          <div style={{ "font-weight": 700, "font-size": "14px" }}>{props.sub.label}</div>
-          <div class="muted mono" style={{ "font-size": "11px" }}>
-            ID: {props.sub.id} · 节点数：{props.sub.nodeCount} · 上次刷新：{formatTimestamp(props.sub.lastRefreshAt)}
-          </div>
-        </div>
-        <div class="toolbar-group">
-          <span class={`badge ${enabled() ? "badge-ok" : ""}`}>
-            {enabled() ? "自动更新已开启" : "已暂停"}
-          </span>
-          <button
-            type="button"
-            class="btn btn-sm"
-            onClick={() => void store.refreshSubscription(props.sub.id)}
-          >
-            立即刷新
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            onClick={() => props.onReplaceUrl(props.sub)}
-          >
-            替换订阅地址
-          </button>
-        </div>
-      </div>
-
-      <div class="toolbar">
-        <div class="toolbar-group">
-          <label class="switch">
-            <input
-              type="checkbox"
-              checked={enabled()}
-              onChange={(e) => setEnabled(e.currentTarget.checked)}
-            />
-            <span>启用定时拉取</span>
-          </label>
-
-          <label class="toolbar-group" style={{ gap: "6px" }}>
-            <span class="secondary">定时间隔（秒）：</span>
-            <input
-              type="number"
-              min={300}
-              max={604800}
-              step={60}
-              class={`input input-sm num ${fieldErr() ? "field-invalid" : ""}`}
-              style={{ width: "110px" }}
-              value={intervalSec()}
-              onInput={(e) => setIntervalSec(Number(e.currentTarget.value) || 0)}
-            />
-            <span class="muted" style={{ "font-size": "12px" }}>
-              （约 {formatInterval(Math.max(300, intervalSec()))}）
-            </span>
-          </label>
-        </div>
-
-        <Show when={dirty()}>
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            disabled={saving()}
-            onClick={() => void save()}
-          >
-            {saving() ? "保存中…" : "保存订阅设置"}
-          </button>
-        </Show>
-      </div>
-
-      <Show when={fieldErr()}>
-        {(msg) => <div class="field-error-msg">{msg()}</div>}
-      </Show>
-    </div>
-  );
 }
 
 export function SubscriptionsView() {
-  const [modalMode, setModalMode] = createSignal<"create" | "replace" | null>(null);
-  const [replaceTarget, setReplaceTarget] = createSignal<SubscriptionDto | null>(null);
-  // Ephemeral one-way secret URL signal: cleared immediately on submit/close/cleanup.
-  const [urlInput, setUrlInput] = createSignal("");
-  const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
-  const [submitting, setSubmitting] = createSignal(false);
+  const [draft, setDraft] = createSignal<SubscriptionDraftDto | null>(null);
+  const [headers, setHeaders] = createSignal("");
+  const [error, setError] = createSignal<string | null>(null);
+  const [saving, setSaving] = createSignal(false);
 
-  const wipeUrl = () => {
-    setUrlInput("");
-    setErrorMsg(null);
+  const close = () => {
+    setDraft(null);
+    setHeaders("");
+    setError(null);
+  };
+  onCleanup(close);
+
+  const open = (sub: SubscriptionDto | null) => {
+    setDraft(draftFrom(sub));
+    setHeaders(sub?.customHeaders.map((header) => `${header.name}: ${header.value}`).join("\n") ?? "");
+    setError(null);
+  };
+  const update = (patch: Partial<SubscriptionDraftDto>) => {
+    setDraft((current) => current ? { ...current, ...patch } : null);
   };
 
-  onCleanup(() => {
-    wipeUrl();
-  });
-
-  const closeModal = () => {
-    wipeUrl();
-    setModalMode(null);
-    setReplaceTarget(null);
-  };
-
-  const openCreate = () => {
-    wipeUrl();
-    setReplaceTarget(null);
-    setModalMode("create");
-  };
-
-  const openReplace = (sub: SubscriptionDto) => {
-    wipeUrl();
-    setReplaceTarget(sub);
-    setModalMode("replace");
-  };
-
-  const handleSubmitUrl = async (e: Event) => {
-    e.preventDefault();
-    const raw = urlInput().trim();
-    if (!raw) {
-      setErrorMsg("请输入合法的 HTTP/HTTPS 订阅地址。");
+  const save = async (event: Event) => {
+    event.preventDefault();
+    const current = draft();
+    if (!current || saving()) return;
+    const lines = headers().split(/\r?\n/).filter((line) => line.trim().length > 0);
+    const customHeaders: NonNullable<SubscriptionDraftDto["customHeaders"]> = [];
+    for (const line of lines) {
+      const separator = line.indexOf(":");
+      if (separator <= 0) {
+        setError("自定义请求头每行须为「名称: 值」。");
+        return;
+      }
+      customHeaders.push({ name: line.slice(0, separator).trim(), value: line.slice(separator + 1).trim() });
+    }
+    setSaving(true);
+    setError(null);
+    const result = await apiClient.call("subscription_upsert", { ...current, customHeaders });
+    setSaving(false);
+    if (!result.ok) {
+      setError(errorText(result.error));
       return;
     }
-    setSubmitting(true);
-    setErrorMsg(null);
-    const mode = modalMode();
-    const res =
-      mode === "replace" && replaceTarget()
-        ? await store.submitImport({
-            kind: "subscription_url_replace",
-            subscriptionId: replaceTarget()!.id,
-            url: raw,
-          })
-        : await store.submitImport({ kind: "subscription_create", url: raw });
-    setSubmitting(false);
-    if (!res.ok && res.error) {
-      setErrorMsg(errorText(res.error));
-      return;
-    }
-    closeModal();
+    store.pushToast("success", "分组设置已提交；可按需刷新订阅。");
+    close();
   };
 
   return (
-    <section class="view-stack" aria-label="订阅管理">
+    <section class="view-stack" aria-label="订阅分组">
       <div class="toolbar">
-        <div>
-          <span class="secondary">
-            订阅地址受安全隔离保护，界面仅展示订阅别名、启用状态、定时周期与节点数，不回显原始 URL。
-          </span>
-        </div>
-        <button type="button" class="btn btn-sm btn-primary" onClick={openCreate}>
-          新建订阅
-        </button>
+        <span class="secondary">URL 留空可创建本地分组；保存分组不会立即拉取。</span>
+        <button type="button" class="btn btn-primary" onClick={() => open(null)}>新增分组</button>
       </div>
-
-      <Show
-        when={store.subscriptions.length > 0}
-        fallback={
-          <div class="empty-state">
-            <strong>暂无订阅</strong>
-            <span class="muted">新建订阅后将自动由安全通道拉取并脱敏登记节点。</span>
-            <button type="button" class="btn btn-primary" onClick={openCreate}>
-              新建订阅
-            </button>
-          </div>
-        }
-      >
-        <div class="view-stack">
-          <For each={store.subscriptions}>
-            {(sub) => <SubscriptionRow sub={sub} onReplaceUrl={openReplace} />}
-          </For>
-        </div>
-      </Show>
-
-      <Show when={modalMode() !== null}>
-        <div
-          class="overlay-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="sub-modal-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !submitting()) closeModal();
-          }}
-        >
-          <div class="modal-card">
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>分组</th><th>订阅地址</th><th>节点</th><th>上次更新</th><th>操作</th></tr></thead>
+          <tbody>
+            <For each={store.subscriptions}>
+              {(sub) => <tr>
+                <td>{sub.label}</td>
+                <td>{sub.url || "本地分组"}</td>
+                <td class="num">{sub.nodeCount}</td>
+                <td>{formatTimestamp(sub.lastRefreshAt)}</td>
+                <td><div class="toolbar-group">
+                  <button type="button" class="btn btn-xs" onClick={() => open(sub)}>编辑</button>
+                  <button type="button" class="btn btn-xs" disabled={!sub.url} onClick={() => void store.refreshSubscription(sub.id)}>更新</button>
+                </div></td>
+              </tr>}
+            </For>
+          </tbody>
+        </table>
+      </div>
+      <Show when={draft()}>
+        {(value) => <div class="overlay-backdrop" role="dialog" aria-modal="true" aria-labelledby="subscription-title">
+          <form class="modal-card" onSubmit={(event) => void save(event)}>
             <div class="modal-header">
-              <h2 id="sub-modal-title" class="modal-title">
-                {modalMode() === "replace"
-                  ? `替换订阅地址：${replaceTarget()?.label ?? ""}`
-                  : "新建订阅"}
-              </h2>
-              <button type="button" class="btn btn-sm btn-ghost" onClick={closeModal}>
-                关闭
-              </button>
+              <h2 class="modal-title" id="subscription-title">{value().id ? "编辑分组" : "新增分组"}</h2>
+              <button type="button" class="btn btn-ghost" onClick={close}>关闭</button>
             </div>
-
-            <form class="modal-body" onSubmit={(e) => void handleSubmitUrl(e)}>
-              <div class="alert alert-info">
-                <span>
-                  {modalMode() === "replace"
-                    ? "出于安全隔离，不回显旧订阅地址。新地址提交后立即由安全存储接管并清空输入框。"
-                    : "单向安全输入：订阅 URL 仅通过强类型命令提交至安全存储，提交或关闭后立即清空。"}
-                </span>
-              </div>
-
-              <div class="field-group">
-                <div class="toolbar">
-                  <label class="field-label" for="sub-url-input">
-                    订阅地址 (URL)
-                  </label>
-                  <Show when={store.driverKind() === "mock"}>
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      onClick={() => setUrlInput("https://sub.example.invalid/feed?token=sample")}
-                    >
-                      填入示例地址
-                    </button>
-                  </Show>
-                </div>
-                <input
-                  id="sub-url-input"
-                  type="password"
-                  class={`input mono ${errorMsg() ? "field-invalid" : ""}`}
-                  autocomplete="off"
-                  placeholder="https://..."
-                  value={urlInput()}
-                  onInput={(e) => setUrlInput(e.currentTarget.value)}
-                />
-              </div>
-
-              <Show when={errorMsg()}>
-                {(msg) => <div class="alert alert-danger">{msg()}</div>}
-              </Show>
-
-              <div class="modal-footer" style={{ margin: "4px -18px -16px" }}>
-                <button type="button" class="btn" disabled={submitting()} onClick={closeModal}>
-                  取消
-                </button>
-                <button type="submit" class="btn btn-primary" disabled={submitting()}>
-                  {submitting() ? "提交中…" : "确认提交"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+            <div class="modal-body">
+              <label class="field-group">名称<input class="input" required value={value().label} onInput={(e) => update({ label: e.currentTarget.value })} /></label>
+              <label class="field-group">订阅 URL（留空为本地分组）<input class="input" type="text" autocomplete="off" value={value().url} onInput={(e) => update({ url: e.currentTarget.value })} /></label>
+              <label><input type="checkbox" checked={value().enabled} onChange={(e) => update({ enabled: e.currentTarget.checked })} /> 启用更新</label>
+              <label class="field-group">更新间隔（秒，0 为手动）<input class="input" type="number" min="0" max="4294967295" value={value().intervalSeconds} onInput={(e) => update({ intervalSeconds: Number(e.currentTarget.value) })} /></label>
+              <label class="field-group">拉取方式<select class="select" value={value().fetchMode} onChange={(e) => update({ fetchMode: e.currentTarget.value as SubscriptionFetchMode })}>
+                <option value="auto">自动</option><option value="direct">直连</option><option value="proxy">通过代理</option>
+              </select></label>
+              <label class="field-group">备注过滤（支持字面值及 | 备选）<input class="input" value={value().remarkFilter ?? ""} onInput={(e) => update({ remarkFilter: e.currentTarget.value })} /></label>
+              <label class="field-group">过滤模式<select class="select" value={value().filterMode} onChange={(e) => update({ filterMode: e.currentTarget.value as SubscriptionFilterMode })}>
+                <option value="exclude">排除</option><option value="include">包含</option>
+              </select></label>
+              <label class="field-group">User-Agent<input class="input" value={value().userAgent ?? ""} onInput={(e) => update({ userAgent: e.currentTarget.value })} /></label>
+              <label class="field-group">自定义请求头（每行一对）<textarea class="textarea" autocomplete="off" value={headers()} onInput={(e) => setHeaders(e.currentTarget.value)} /></label>
+              <label class="field-group">排序<input class="input" type="number" value={value().sortOrder ?? 0} onInput={(e) => update({ sortOrder: Number(e.currentTarget.value) })} /></label>
+              <label class="field-group">备注<textarea class="textarea" value={value().memo ?? ""} onInput={(e) => update({ memo: e.currentTarget.value })} /></label>
+              <Show when={error()}>{(message) => <div class="alert alert-danger" role="alert">{message()}</div>}</Show>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn" onClick={close} disabled={saving()}>取消</button>
+              <button type="submit" class="btn btn-primary" disabled={saving()}>保存</button>
+            </div>
+          </form>
+        </div>}
       </Show>
     </section>
   );

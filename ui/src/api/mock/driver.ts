@@ -3,6 +3,7 @@
 import type {
   ApiError,
   ApiResult,
+  ActiveProxyTarget,
   AppEvent,
   AppSnapshotDto,
   Command,
@@ -11,6 +12,15 @@ import type {
   ErrorCode,
   EventPayload,
   NodeHealthDto,
+  NodeCredentialsDto,
+  NodeDetailDto,
+  NodeProtocolOptions,
+  NodeTrafficDto,
+  CoreSettingsDto,
+  TunSettingsDto,
+  RoutingRulesetsDto,
+  RuntimeLogEntry,
+  RuntimeLogRecord,
   OperationDto,
   OperationKind,
   Protocol,
@@ -37,6 +47,8 @@ import {
   type MockWorld,
   type ScenarioId,
 } from "./scenarios";
+import { BackupEnvelopeError, MAX_BACKUP_SIZE, openBackupEnvelope, sealBackupEnvelope } from "./backupEnvelope";
+import { isMockBackupSnapshot, type MockBackupSnapshot } from "./backupSnapshot";
 
 interface ConfirmationToken {
   id: string;
@@ -50,6 +62,15 @@ interface PendingConflict {
   operationId: string;
   replacement: MockNode;
 }
+
+interface BackupTicket {
+  bytes: Uint8Array<ArrayBuffer>;
+  expiresAt: number;
+}
+
+const MOCK_BACKUP_MAGIC = new TextEncoder().encode("PCMOCK01");
+const BACKUP_TICKET_TTL = 60_000;
+const MAX_BACKUP_TICKETS = 16;
 
 const PROTOCOL_SCHEMES: Readonly<Record<string, Protocol>> = {
   vless: "vless",
@@ -106,6 +127,28 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function initialRoutingRulesets(rules: RuleDto[]): RoutingRulesetsDto {
+  const rule = (id: string, domains: RuleDto["domains"], ips: RuleDto["ips"], action: RuleDto["action"]): RuleDto =>
+    ({ id, enabled: true, domains, ips, ports: [], networks: [], sniff: [], action });
+  return {
+    activeRulesetId: "current",
+    items: [
+      { id: "current", name: "当前规则", rules: clone(rules) },
+      { id: "whitelist", name: "绕过大陆", rules: [
+        rule("1", [{ kind: "geosite", tag: "cn" }], [], { kind: "direct" }),
+        rule("2", [], [{ kind: "geoip", tag: "private" }, { kind: "geoip", tag: "cn" }], { kind: "direct" }),
+        rule("3", [], [], { kind: "proxy" }),
+      ] },
+      { id: "blacklist", name: "黑名单", rules: [
+        rule("1", [{ kind: "geosite", tag: "geolocation-!cn" }], [], { kind: "proxy" }),
+        rule("2", [], [], { kind: "direct" }),
+      ] },
+      { id: "global", name: "全局", rules: [rule("1", [], [], { kind: "proxy" })] },
+      { id: "direct", name: "直连", rules: [rule("1", [], [], { kind: "direct" })] },
+    ],
+  };
+}
+
 function confirmationKey(req: ConfirmationRequest): string {
   switch (req.action) {
     case "remove_nodes":
@@ -123,6 +166,39 @@ function confirmationKey(req: ConfirmationRequest): string {
     case "import_backup":
       return "import_backup";
   }
+}
+
+function defaultDetail(node: MockNode): NodeDetailDto {
+  const [, address, port] = node.fingerprint.split("|");
+  let protocolOptions: NodeProtocolOptions;
+  switch (node.view.protocol) {
+    case "vless": protocolOptions = { kind: "vless", flow: "none", encryption: "none" }; break;
+    case "vmess": protocolOptions = { kind: "vmess", alterId: 0, cipher: "auto" }; break;
+    case "trojan": protocolOptions = { kind: "trojan" }; break;
+    case "shadowsocks": protocolOptions = { kind: "shadowsocks", cipher: "aes-256-gcm" }; break;
+    case "hysteria2": protocolOptions = { kind: "hysteria2", congestionControl: "cubic", hopIntervalSeconds: null }; break;
+    case "wireguard": protocolOptions = {
+      kind: "wireguard",
+      config: {
+        addresses: ["10.0.0.2/32"],
+        peers: [{
+          publicKey: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+          address: address ?? "", port: Number(port), allowedIps: ["0.0.0.0/0"], hasPresharedKey: false, keepAliveSeconds: 0,
+        }],
+        mtu: null, reserved: null,
+      },
+      legacyPeerIps: null, legacyReserved: null,
+    }; break;
+    case "masque": protocolOptions = { kind: "masque", congestionControl: "cubic", remoteDns: [], hasBasicAuthentication: false }; break;
+  }
+  const native = node.view.protocol === "hysteria2" || node.view.protocol === "wireguard" || node.view.protocol === "masque";
+  return {
+    id: node.view.id, label: node.view.label, address: address ?? "", port: Number(port),
+    protocol: node.view.protocol, protocolOptions, transport: native ? "native" : "raw", security: "none",
+    sni: null, pathOrServiceName: null, transportOptions: { kind: native ? "native" : "raw" },
+    securityOptions: { kind: "none" }, finalMask: null, subscriptionId: node.subscriptionId,
+    hasCredentials: node.view.hasCredentials,
+  };
 }
 
 export class MockDriver implements Driver {
@@ -148,9 +224,30 @@ export class MockDriver implements Driver {
   private nextOpNum = 1;
   private nextConflictNum = 1;
   private rrCursor = new Map<string, number>();
+  private activeTarget: ActiveProxyTarget | null = null;
+  private nodeDetails = new Map<string, NodeDetailDto>();
+  private nodeTraffic = new Map<string, NodeTrafficDto>();
+  private sealedCredentials = new Map<string, { iv: Uint8Array<ArrayBuffer>; ciphertext: ArrayBuffer }>();
+  private sealedLanCredential: { iv: Uint8Array<ArrayBuffer>; ciphertext: ArrayBuffer } | null = null;
+  private credentialKey: Promise<CryptoKey> | null = null;
+  private credentialGeneration = 0;
+  private backupImports = new Map<string, BackupTicket>();
+  private backupExports = new Map<string, BackupTicket>();
+  private logs: RuntimeLogEntry[] = [];
+  private coreSettings: CoreSettingsDto = {
+    primaryPort: 10810, secondaryEnabled: false, secondaryPort: 10811, secondaryProtocol: "http",
+    enableUdp: true, sniffingEnabled: true, sniffDestOverride: ["http", "tls"], sniffRouteOnly: false,
+    allowLan: false, lanPortEnabled: false, lanPort: 10812, lanAuthEnabled: false, hasLanAuthPassword: false,
+    defaultFingerprint: null, defaultUserAgent: null, muxEnabled: false, muxConcurrency: 8, muxXudpConcurrency: 16,
+    domainStrategy: "AsIs", dns: { directServers: [{ address: "localhost", domains: [] }], remoteServers: [], queryStrategy: "UseIP", disableCache: false },
+    logLevel: "info", logToFile: false,
+  };
+  private tunSettings: TunSettingsDto = { autoRoute: false, strictRoute: false, stack: "system", mtu: 1500, enableIpv6: false, routeExcludeCidrs: [], ipv4Cidr: null, ipv6Cidr: null };
+  private routingRulesets: RoutingRulesetsDto = { activeRulesetId: "current", items: [] };
 
   constructor(initial: ScenarioId = "running") {
     this.world = buildWorld(initial, "mock-inst-1", 1n);
+    this.routingRulesets = initialRoutingRulesets(this.world.rules);
     this.recomputeGroups();
     if (this.world.seedConflict) this.installSeedConflict();
     this.startBackgroundLoops();
@@ -171,8 +268,18 @@ export class MockDriver implements Driver {
   /** Switch demo scenario and notify subscribers to resync their snapshot cleanly. */
   loadScenario(scenario: ScenarioId): void {
     this.clearTimers();
+    this.clearBackupTickets();
     const nextEpoch = this.world.epoch + 1n;
     this.world = buildWorld(scenario, `mock-inst-${nextEpoch}`, nextEpoch);
+    this.activeTarget = null;
+    this.nodeDetails.clear();
+    this.nodeTraffic.clear();
+    this.clearCredentials();
+    if (this.coreSettings.lanAuthEnabled) this.coreSettings.lanPortEnabled = false;
+    this.coreSettings.lanAuthEnabled = false;
+    this.coreSettings.hasLanAuthPassword = false;
+    this.logs = [];
+    this.routingRulesets = initialRoutingRulesets(this.world.rules);
     this.ops.clear();
     this.opOrder = [];
     this.conflicts.clear();
@@ -196,11 +303,311 @@ export class MockDriver implements Driver {
 
   dispose(): void {
     this.clearTimers();
+    this.clearBackupTickets();
+    this.clearCredentials();
     if (this.trafficTimer !== null) clearInterval(this.trafficTimer);
     if (this.healthTimer !== null) clearInterval(this.healthTimer);
     this.trafficTimer = null;
     this.healthTimer = null;
     this.listeners.clear();
+  }
+
+  private clearCredentials(): void {
+    for (const value of this.sealedCredentials.values()) {
+      value.iv.fill(0);
+      new Uint8Array(value.ciphertext).fill(0);
+    }
+    this.sealedCredentials.clear();
+    if (this.sealedLanCredential) {
+      this.sealedLanCredential.iv.fill(0);
+      new Uint8Array(this.sealedLanCredential.ciphertext).fill(0);
+      this.sealedLanCredential = null;
+    }
+    this.credentialKey = null;
+    this.credentialGeneration += 1;
+  }
+
+  private clearBackupTickets(): void {
+    for (const ticket of [...this.backupImports.values(), ...this.backupExports.values()]) ticket.bytes.fill(0);
+    this.backupImports.clear();
+    this.backupExports.clear();
+  }
+
+  private stageBackup(tickets: Map<string, BackupTicket>, bytes: Uint8Array<ArrayBuffer>): string {
+    for (const [id, ticket] of tickets) {
+      if (ticket.expiresAt < Date.now()) {
+        ticket.bytes.fill(0);
+        tickets.delete(id);
+      }
+    }
+    if (!bytes.length || bytes.length > MAX_BACKUP_SIZE || tickets.size >= MAX_BACKUP_TICKETS) {
+      throw new BackupEnvelopeError("invalid_input");
+    }
+    const id = uuidV4();
+    tickets.set(id, { bytes, expiresAt: Date.now() + BACKUP_TICKET_TTL });
+    return id;
+  }
+
+  private takeBackup(tickets: Map<string, BackupTicket>, id: string): Uint8Array<ArrayBuffer> {
+    const ticket = tickets.get(id);
+    tickets.delete(id);
+    if (!ticket) throw new BackupEnvelopeError("invalid_input");
+    if (ticket.expiresAt < Date.now()) {
+      ticket.bytes.fill(0);
+      throw new BackupEnvelopeError("invalid_input");
+    }
+    return ticket.bytes;
+  }
+
+  stageBackupFile(bytes: Uint8Array<ArrayBuffer>): string {
+    const copy = bytes.slice();
+    try {
+      return this.stageBackup(this.backupImports, copy);
+    } catch (error) {
+      copy.fill(0);
+      throw error;
+    }
+  }
+
+  takeBackupExport(ticket: string): Uint8Array<ArrayBuffer> {
+    return this.takeBackup(this.backupExports, ticket);
+  }
+
+  discardBackupFile(ticket: string): void {
+    const staged = this.backupImports.get(ticket);
+    if (staged) {
+      this.backupImports.delete(ticket);
+      staged.bytes.fill(0);
+    }
+  }
+
+  private key(): Promise<CryptoKey> {
+    if (!this.credentialKey) {
+      this.credentialKey = crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    }
+    return this.credentialKey;
+  }
+
+  private async sealCredential(value: NodeCredentialsDto): Promise<{ iv: Uint8Array<ArrayBuffer>; ciphertext: ArrayBuffer }> {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    try {
+      return { iv, ciphertext: await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await this.key(), bytes) };
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
+  private async revealSealedCredential(sealed: { iv: Uint8Array<ArrayBuffer>; ciphertext: ArrayBuffer } | null | undefined): Promise<NodeCredentialsDto | null> {
+    if (!sealed) return null;
+    const bytes = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv }, await this.key(), sealed.ciphertext));
+    try {
+      return JSON.parse(new TextDecoder().decode(bytes)) as NodeCredentialsDto;
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
+  private async revealCredential(id: string): Promise<NodeCredentialsDto | null> {
+    return this.revealSealedCredential(this.sealedCredentials.get(id));
+  }
+
+  private putCredential(id: string, value: { iv: Uint8Array<ArrayBuffer>; ciphertext: ArrayBuffer }): void {
+    const previous = this.sealedCredentials.get(id);
+    if (previous) {
+      previous.iv.fill(0);
+      new Uint8Array(previous.ciphertext).fill(0);
+    }
+    this.sealedCredentials.set(id, value);
+  }
+
+  private async createBackupSnapshot(includeCredentials: boolean): Promise<MockBackupSnapshot> {
+    const nodes = clone(this.world.nodes);
+    const details = nodes.map((node) => ({
+      ...clone(this.nodeDetails.get(node.view.id) ?? defaultDetail(node)),
+      subscriptionId: node.subscriptionId,
+      hasCredentials: node.view.hasCredentials,
+    }));
+    const credentials: MockBackupSnapshot["credentials"] = [];
+    let lanCredentials: NodeCredentialsDto | null = null;
+    if (includeCredentials) {
+      for (const node of nodes) {
+        if (!node.view.hasCredentials) continue;
+        const value = await this.revealCredential(node.view.id) ??
+          { value: "mock-credential", ...(node.view.protocol === "masque" ? { username: "mock-user" } : {}) };
+        credentials.push({ id: node.view.id, value });
+      }
+      lanCredentials = await this.revealSealedCredential(this.sealedLanCredential);
+    } else {
+      for (const node of nodes) node.view.hasCredentials = false;
+      for (const item of details) {
+        item.hasCredentials = false;
+        if (item.protocolOptions.kind === "masque") item.protocolOptions.hasBasicAuthentication = false;
+        if (item.protocolOptions.kind === "wireguard") {
+          for (const peer of item.protocolOptions.config?.peers ?? []) peer.hasPresharedKey = false;
+        }
+      }
+    }
+    const subscriptions = clone(this.world.subs);
+    const core = clone(this.coreSettings);
+    if (!includeCredentials) {
+      for (const subscription of subscriptions) {
+        subscription.url = "";
+        subscription.customHeaders = [];
+      }
+      if (core.lanAuthEnabled) core.lanPortEnabled = false;
+      core.lanAuthEnabled = false;
+      core.hasLanAuthPassword = false;
+    }
+    return {
+      format: "pcryoxy-mock-v1", nodes, details, credentials, lanCredentials, subscriptions,
+      groups: clone(this.world.groups), rules: clone(this.world.rules), routing: clone(this.routingRulesets),
+      activeTarget: clone(this.activeTarget), core, tun: clone(this.tunSettings), health: clone(this.world.health),
+      nextNodeNum: this.nextNodeNum, nextGroupNum: this.nextGroupNum, nextSubNum: this.nextSubNum,
+    };
+  }
+
+  private async exportBackup(request: Envelope<"config_export_backup">): Promise<ApiResult<unknown>> {
+    const { includeCredentials, password, confirmationId } = request.payload;
+    if (!includeCredentials && (password !== null || confirmationId !== null)) return this.err("invalid_input");
+    if (includeCredentials) {
+      if (!password || [...password].length < 8 || new TextEncoder().encode(password).length > 1024) return this.err("invalid_input", "password");
+      if (!confirmationId) return this.err("confirmation_required");
+      const error = this.consumeConfirmation(confirmationId, { action: "export_backup_with_credentials" });
+      if (error) return this.err(error);
+    }
+    const generation = this.credentialGeneration;
+    const snapshot = await this.createBackupSnapshot(includeCredentials);
+    if (!isMockBackupSnapshot(snapshot)) return this.err("invalid_input");
+    const json = new TextEncoder().encode(JSON.stringify(snapshot));
+    const plaintext = new Uint8Array(MOCK_BACKUP_MAGIC.length + json.length);
+    plaintext.set(MOCK_BACKUP_MAGIC);
+    plaintext.set(json, MOCK_BACKUP_MAGIC.length);
+    json.fill(0);
+    try {
+      const bytes = includeCredentials ? await sealBackupEnvelope(password!, plaintext) : plaintext.slice();
+      const error = this.validateEnvelope("config_export_backup", request);
+      if (generation !== this.credentialGeneration || error) {
+        bytes.fill(0);
+        return this.err(error ?? "revision_conflict");
+      }
+      try {
+        return this.ok({ exportTicket: this.stageBackup(this.backupExports, bytes) });
+      } catch (error) {
+        bytes.fill(0);
+        if (error instanceof BackupEnvelopeError) return this.err(error.code);
+        throw error;
+      }
+    } catch (error) {
+      if (error instanceof BackupEnvelopeError) return this.err(error.code);
+      throw error;
+    } finally {
+      plaintext.fill(0);
+    }
+  }
+
+  private async importBackup(request: Envelope<"config_import_backup">): Promise<ApiResult<unknown>> {
+    const { importTicket, password, confirmationId } = request.payload;
+    const confirmationError = this.consumeConfirmation(confirmationId, { action: "import_backup" });
+    if (confirmationError) return this.err(confirmationError);
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      bytes = this.takeBackup(this.backupImports, importTicket);
+    } catch (error) {
+      if (error instanceof BackupEnvelopeError) return this.err(error.code, "importTicket");
+      throw error;
+    }
+    const isPlain = MOCK_BACKUP_MAGIC.every((byte, index) => bytes[index] === byte);
+    const generation = this.credentialGeneration;
+    let plaintext: Uint8Array<ArrayBuffer> | null = null;
+    const prepared = new Map<string, { iv: Uint8Array<ArrayBuffer>; ciphertext: ArrayBuffer }>();
+    let preparedLan: { iv: Uint8Array<ArrayBuffer>; ciphertext: ArrayBuffer } | null = null;
+    let committed = false;
+    try {
+      if (isPlain) {
+        if (password !== null) return this.err("invalid_input", "password");
+        plaintext = bytes.slice();
+      } else {
+        if (!password) return this.err("invalid_input", "password");
+        plaintext = await openBackupEnvelope(password, bytes);
+      }
+      if (!MOCK_BACKUP_MAGIC.every((byte, index) => plaintext![index] === byte)) return this.err("invalid_input");
+      let raw: unknown;
+      try {
+        raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plaintext.subarray(MOCK_BACKUP_MAGIC.length)));
+      } catch (error) {
+        if (error instanceof SyntaxError || error instanceof TypeError) return this.err("invalid_input");
+        throw error;
+      }
+      if (!isMockBackupSnapshot(raw)) return this.err("invalid_input");
+      if (isPlain && (raw.credentials.length || raw.lanCredentials || raw.nodes.some((node) => node.view.hasCredentials) ||
+          raw.details.some((item) => item.hasCredentials || (item.protocolOptions.kind === "masque" && item.protocolOptions.hasBasicAuthentication) ||
+            (item.protocolOptions.kind === "wireguard" && item.protocolOptions.config?.peers.some((peer) => peer.hasPresharedKey))) ||
+          raw.subscriptions.some((subscription) => subscription.url || subscription.customHeaders.length) ||
+          raw.core.lanAuthEnabled || raw.core.hasLanAuthPassword)) return this.err("invalid_input");
+      const key = await this.key();
+      for (const item of raw.credentials) prepared.set(item.id, await this.sealCredential(item.value));
+      if (raw.lanCredentials) preparedLan = await this.sealCredential(raw.lanCredentials);
+      const error = this.validateEnvelope("config_import_backup", request);
+      if (generation !== this.credentialGeneration || error) return this.err(error ?? "revision_conflict");
+      this.clearTimers();
+      for (const op of this.ops.values()) {
+        if (op.state === "queued" || op.state === "running" || op.state === "awaiting_user") this.updateOp(op.id, { state: "cancelled" });
+      }
+      this.conflicts.clear();
+      this.confirmations.clear();
+      this.clearBackupTickets();
+      this.clearCredentials();
+      this.credentialKey = Promise.resolve(key);
+      this.sealedCredentials = prepared;
+      this.sealedLanCredential = preparedLan;
+      committed = true;
+      this.world.nodes = raw.nodes;
+      this.world.subs = raw.subscriptions;
+      this.world.groups = raw.groups;
+      this.world.rules = raw.rules;
+      this.world.health = raw.health;
+      this.world.stuckIsolated.clear();
+      this.nodeDetails = new Map(raw.details.map((item) => [item.id, item]));
+      this.nodeTraffic.clear();
+      this.routingRulesets = raw.routing;
+      this.activeTarget = raw.activeTarget;
+      this.coreSettings = raw.core;
+      this.tunSettings = raw.tun;
+      this.nextNodeNum = raw.nextNodeNum;
+      this.nextGroupNum = raw.nextGroupNum;
+      this.nextSubNum = raw.nextSubNum;
+      this.bumpRevision();
+      const op = this.recordOp("config_apply", "applied", 100);
+      this.emit({ type: "resync_required" });
+      return this.ok({ operationId: op.id });
+    } catch (error) {
+      if (error instanceof BackupEnvelopeError) return this.err(error.code);
+      throw error;
+    } finally {
+      bytes.fill(0);
+      plaintext?.fill(0);
+      if (!committed) {
+        for (const item of prepared.values()) {
+          item.iv.fill(0);
+          new Uint8Array(item.ciphertext).fill(0);
+        }
+        if (preparedLan) {
+          preparedLan.iv.fill(0);
+          new Uint8Array(preparedLan.ciphertext).fill(0);
+        }
+      }
+    }
+  }
+
+  private log(record: RuntimeLogRecord): void {
+    const level = record.kind === "core_start_failed" || record.kind === "log_storage_failed" ? 1 :
+      record.kind === "subscription_failed" || (record.kind === "health" && record.state === "unhealthy") ? 2 : 3;
+    const threshold = { none: 0, error: 1, warning: 2, info: 3, debug: 4 }[this.coreSettings.logLevel];
+    if (level > threshold) return;
+    const entry: RuntimeLogEntry = { timestamp: new Date().toISOString(), record };
+    this.logs = [...this.logs.slice(-499), entry];
+    this.emit({ type: "runtime_log", entry });
   }
 
   private clearTimers(): void {
@@ -351,6 +758,24 @@ export class MockDriver implements Driver {
       const down = BigInt(110_000 + Math.floor(Math.random() * 980_000));
       this.uplink += up;
       this.downlink += down;
+      const target = this.activeTarget;
+      const nodeId = target?.kind === "node" ? target.nodeId :
+        target?.kind === "group" ? this.world.groups.find((group) => group.id === target.groupId)?.selectedNodeId : null;
+      for (const [id, item] of this.nodeTraffic) {
+        this.nodeTraffic.set(id, { ...item, uplinkBps: 0, downlinkBps: 0 });
+      }
+      if (nodeId) {
+        const previous = this.nodeTraffic.get(nodeId);
+        const item: NodeTrafficDto = {
+          nodeId,
+          uplinkBytes: (BigInt(previous?.uplinkBytes ?? "0") + up).toString(),
+          downlinkBytes: (BigInt(previous?.downlinkBytes ?? "0") + down).toString(),
+          uplinkBps: Number(up),
+          downlinkBps: Number(down),
+        };
+        this.nodeTraffic.set(nodeId, item);
+      }
+      if (this.nodeTraffic.size) this.emit({ type: "node_traffic_batch", items: clone([...this.nodeTraffic.values()]) });
       this.emit({
         type: "traffic",
         uplinkBytes: this.uplink.toString(),
@@ -381,6 +806,7 @@ export class MockDriver implements Driver {
   private recomputeGroups(): void {
     const byId = new Map(this.world.nodes.map((n) => [n.view.id, n.view]));
     for (const g of this.world.groups) {
+      const previousNodeId = g.selectedNodeId;
       const members = g.nodeIds.map((id) => byId.get(id)).filter((v): v is NonNullable<typeof v> => !!v);
       const usable = members.filter((m) => m.health === "active" || m.health === "degraded");
       if (g.strategy === "failover") {
@@ -397,6 +823,9 @@ export class MockDriver implements Driver {
           // Sticky within toleranceMs to avoid flapping.
           g.selectedNodeId =
             current && (current.latencyMs ?? 9999) - (best.latencyMs ?? 9999) <= g.toleranceMs ? current.id : best.id;
+        }
+        if (this.streamId && previousNodeId !== g.selectedNodeId) {
+          this.log({ kind: "group_switch", groupId: g.id, previousNodeId, nodeId: g.selectedNodeId, reason: "health_probe" });
         }
       } else {
         // round_robin only includes `active` nodes; empty pool fails closed (selectedNodeId = null).
@@ -541,32 +970,160 @@ export class MockDriver implements Driver {
       }
 
       case "node_traffic_snapshot":
-        return this.ok({ items: [] });
+        return this.ok({ items: clone([...this.nodeTraffic.values()]) });
 
       case "node_traffic_reset": {
+        this.nodeTraffic.clear();
         const op = this.recordOp("config_apply", "applied", 100);
         this.emit({ type: "node_traffic_batch", items: [] });
         return this.ok({ operationId: op.id });
       }
 
-      case "node_credentials_reveal":
-      case "node_detail_get":
-      case "node_update":
-        return this.err("unsupported_capability");
+      case "node_detail_get": {
+        const { id } = request.payload as Envelope<"node_detail_get">["payload"];
+        const node = this.world.nodes.find((item) => item.view.id === id);
+        if (!node) return this.err("invalid_input", "id");
+        return this.ok({ ...clone(this.nodeDetails.get(id) ?? defaultDetail(node)), subscriptionId: node.subscriptionId, hasCredentials: node.view.hasCredentials });
+      }
 
-      case "runtime_restart_core":
-      case "config_export_backup":
-      case "config_import_backup":
-      case "app_open_data_dir":
+      case "node_credentials_reveal": {
+        const { id } = request.payload as Envelope<"node_credentials_reveal">["payload"];
+        const node = this.world.nodes.find((item) => item.view.id === id);
+        if (!node || !node.view.hasCredentials) return this.err("secret_unavailable");
+        const generation = this.credentialGeneration;
+        const value = await this.revealCredential(id);
+        if (generation !== this.credentialGeneration || !this.world.nodes.includes(node)) return this.err("secret_unavailable");
+        return this.ok(value ?? { value: "mock-credential", ...(node.view.protocol === "masque" ? { username: "mock-user" } : {}) });
+      }
+
+      case "node_update": {
+        const p = request.payload as Envelope<"node_update">["payload"];
+        const node = this.world.nodes.find((item) => item.view.id === p.id);
+        if (!node || !p.label.trim() || !p.address.trim() || !Number.isInteger(p.port) || p.port < 1 || p.port > 65535) return this.err("invalid_input");
+        const previous = this.nodeDetails.get(p.id) ?? defaultDetail(node);
+        const updated: NodeDetailDto = {
+          ...previous, label: p.label, address: p.address, port: p.port,
+          protocolOptions: clone(p.protocolOptions ?? previous.protocolOptions),
+          transportOptions: p.transportOptions ?? previous.transportOptions,
+          securityOptions: p.securityOptions ?? previous.securityOptions,
+          transport: p.transportOptions?.kind ?? previous.transport,
+          security: p.securityOptions?.kind ?? previous.security,
+          sni: p.sni === undefined ? previous.sni : p.sni,
+          pathOrServiceName: p.pathOrServiceName === undefined ? previous.pathOrServiceName : p.pathOrServiceName,
+          finalMask: p.finalMask === undefined ? previous.finalMask : p.finalMask,
+        };
+        const supplied = Number(p.credentials !== null) + Number(!!p.masqueCredentials) + Number(!!p.wireguardCredentials);
+        if (supplied > 1 || (p.masqueCredentials && node.view.protocol !== "masque") ||
+          (p.wireguardCredentials && node.view.protocol !== "wireguard")) return this.err("invalid_input", "credentials");
+        const nextCredential = p.credentials ?? p.masqueCredentials?.password ?? p.wireguardCredentials?.privateKey;
+        if (nextCredential != null && !nextCredential.trim()) return this.err("invalid_input", "credentials");
+        if (p.masqueCredentials && !p.masqueCredentials.username.trim()) return this.err("invalid_input", "credentials");
+        if (supplied) {
+          const generation = this.credentialGeneration;
+          const existing = await this.revealCredential(p.id) ?? { value: node.view.hasCredentials ? "mock-credential" : "" };
+          const keys = [...(existing.wireguardPresharedKeys ?? [])];
+          for (const change of p.wireguardCredentials?.presharedKeys ?? []) {
+            const config = updated.protocolOptions.kind === "wireguard" ? updated.protocolOptions.config : null;
+            const peer = config?.peers.find((item) => item.publicKey.every((byte, index) => byte === change.publicKey[index]));
+            if (!peer || (change.value !== null && !change.value.trim())) return this.err("invalid_input", "wireguardCredentials");
+            const index = keys.findIndex((item) => item.publicKey.every((byte, i) => byte === change.publicKey[i]));
+            if (index >= 0) keys.splice(index, 1);
+            if (change.value !== null) keys.push({ publicKey: change.publicKey, value: change.value });
+            peer.hasPresharedKey = change.value !== null;
+          }
+          const value: NodeCredentialsDto = {
+            value: nextCredential ?? existing.value,
+            ...(p.masqueCredentials ? { username: p.masqueCredentials.username } : existing.username ? { username: existing.username } : {}),
+            ...(keys.length ? { wireguardPresharedKeys: keys } : {}),
+          };
+          if (p.masqueCredentials && updated.protocolOptions.kind === "masque") updated.protocolOptions.hasBasicAuthentication = true;
+          const sealed = await this.sealCredential(value);
+          const error = this.validateEnvelope(command, request);
+          if (generation !== this.credentialGeneration || !this.world.nodes.includes(node) || error) {
+            sealed.iv.fill(0); new Uint8Array(sealed.ciphertext).fill(0);
+            return this.err(error ?? "revision_conflict");
+          }
+          this.putCredential(p.id, sealed);
+          if (nextCredential != null) { node.view.hasCredentials = true; updated.hasCredentials = true; }
+        }
+        node.view.label = p.label;
+        node.view.endpointDisplay = endpointDisplay(p.address, p.port);
+        node.fingerprint = `${node.view.protocol}|${p.address.toLowerCase()}|${p.port}`;
+        this.nodeDetails.set(p.id, clone(updated));
+        this.bumpRevision();
+        const op = this.recordOp("config_apply", "applied", 100);
+        return this.ok({ operationId: op.id });
+      }
+
       case "runtime_logs_snapshot":
-      case "tun_settings_get":
-      case "tun_settings_set":
-      case "core_settings_get":
-      case "core_settings_set":
+        return this.ok({ items: clone(this.logs) });
+
       case "active_proxy_target_get":
-      case "active_proxy_target_set":
-      case "routing_rulesets_get":
-      case "routing_rulesets_set":
+        return this.ok({ target: clone(this.activeTarget) });
+
+      case "active_proxy_target_set": {
+        const { target } = request.payload as Envelope<"active_proxy_target_set">["payload"];
+        if (target.kind === "node" ? !this.world.nodes.some((node) => node.view.id === target.nodeId) : !this.world.groups.some((group) => group.id === target.groupId)) return this.err("invalid_input");
+        this.activeTarget = clone(target);
+        this.bumpRevision();
+        const op = this.recordOp("config_apply", "applied", 100);
+        return this.ok({ operationId: op.id });
+      }
+
+      case "core_settings_get": return this.ok(clone(this.coreSettings));
+      case "core_settings_set": {
+        const p = request.payload as Envelope<"core_settings_set">["payload"];
+        const credentials = p.lanCredentials;
+        if ((p.settings.lanPortEnabled && !p.settings.allowLan) ||
+            (p.settings.lanAuthEnabled && !p.settings.lanPortEnabled) ||
+            (credentials && !p.settings.lanAuthEnabled) ||
+            (p.settings.lanAuthEnabled && !credentials && !this.sealedLanCredential)) return this.err("invalid_input", "lanCredentials");
+        if (credentials) {
+          for (const value of [credentials.username, credentials.password]) {
+            const bytes = new TextEncoder().encode(value);
+            const invalid = bytes.length === 0 || bytes.length > 255 || bytes.some((byte) => byte <= 31 || byte === 127);
+            bytes.fill(0);
+            if (invalid) return this.err("invalid_input", "lanCredentials");
+          }
+          const generation = this.credentialGeneration;
+          const sealed = await this.sealCredential({ username: credentials.username, value: credentials.password });
+          const error = this.validateEnvelope(command, request);
+          if (generation !== this.credentialGeneration || error) {
+            sealed.iv.fill(0);
+            new Uint8Array(sealed.ciphertext).fill(0);
+            return this.err(error ?? "revision_conflict");
+          }
+          if (this.sealedLanCredential) {
+            this.sealedLanCredential.iv.fill(0);
+            new Uint8Array(this.sealedLanCredential.ciphertext).fill(0);
+          }
+          this.sealedLanCredential = sealed;
+        }
+        this.coreSettings = { ...clone(p.settings), hasLanAuthPassword: this.sealedLanCredential !== null };
+        this.bumpRevision();
+        return this.ok({ operationId: this.recordOp("config_apply", "applied", 100).id });
+      }
+      case "tun_settings_get": return this.ok(clone(this.tunSettings));
+      case "tun_settings_set": {
+        this.tunSettings = clone(request.payload as Envelope<"tun_settings_set">["payload"]);
+        this.bumpRevision();
+        return this.ok({ operationId: this.recordOp("config_apply", "applied", 100).id });
+      }
+      case "routing_rulesets_get": return this.ok(clone(this.routingRulesets));
+      case "routing_rulesets_set": {
+        const next = request.payload as Envelope<"routing_rulesets_set">["payload"];
+        if (!next.items.some((item) => item.id === next.activeRulesetId)) return this.err("invalid_input");
+        this.routingRulesets = clone(next);
+        this.world.rules = clone(next.items.find((item) => item.id === next.activeRulesetId)!.rules);
+        this.bumpRevision();
+        return this.ok({ operationId: this.recordOp("config_apply", "applied", 100).id });
+      }
+
+      case "config_export_backup":
+        return this.exportBackup(request as Envelope<"config_export_backup">);
+      case "config_import_backup":
+        return this.importBackup(request as Envelope<"config_import_backup">);
+      case "app_open_data_dir":
         return this.err("unsupported_capability");
 
       case "import_submit": {
@@ -784,12 +1341,20 @@ export class MockDriver implements Driver {
         const p = request.payload as Envelope<"node_credentials_replace">["payload"];
         const node = this.world.nodes.find((n) => n.view.id === p.nodeId);
         if (!node || !p.value.trim()) return this.err("invalid_input", "value");
-        const op = this.recordOp("secret_replace", "running", 35);
-        this.schedule(240, () => {
-          node.view.hasCredentials = true;
-          this.bumpRevision();
-          this.updateOp(op.id, { state: "applied", progress: 100 });
-        });
+        const generation = this.credentialGeneration;
+        const previous = await this.revealCredential(p.nodeId);
+        const sealed = await this.sealCredential({ ...previous, value: p.value });
+        const error = this.validateEnvelope(command, request);
+        if (generation !== this.credentialGeneration || !this.world.nodes.includes(node) || error) {
+          sealed.iv.fill(0); new Uint8Array(sealed.ciphertext).fill(0);
+          return this.err(error ?? "revision_conflict");
+        }
+        this.putCredential(p.nodeId, sealed);
+        node.view.hasCredentials = true;
+        const detail = this.nodeDetails.get(p.nodeId);
+        if (detail) detail.hasCredentials = true;
+        this.bumpRevision();
+        const op = this.recordOp("secret_replace", "applied", 100);
         return this.ok({ operationId: op.id });
       }
 
@@ -808,6 +1373,12 @@ export class MockDriver implements Driver {
         const op = this.recordOp("config_apply", "running", 40);
         this.schedule(240, () => {
           this.world.nodes = this.world.nodes.filter((n) => !idSet.has(n.view.id));
+          for (const id of ids) {
+            const secret = this.sealedCredentials.get(id);
+            if (secret) { secret.iv.fill(0); new Uint8Array(secret.ciphertext).fill(0); this.sealedCredentials.delete(id); }
+            this.nodeDetails.delete(id);
+            this.nodeTraffic.delete(id);
+          }
           this.bumpRevision();
           this.updateOp(op.id, { state: "applied", progress: 100 });
         });
@@ -890,6 +1461,8 @@ export class MockDriver implements Driver {
           for (const node of this.world.nodes) {
             if (selected.has(node.view.id)) node.subscriptionId = p.id;
             else if (node.subscriptionId === p.id) node.subscriptionId = null;
+            const detail = this.nodeDetails.get(node.view.id);
+            if (detail) detail.subscriptionId = node.subscriptionId;
           }
           for (const sub of this.world.subs) {
             sub.nodeCount = this.world.nodes.filter((node) => node.subscriptionId === sub.id).length;
@@ -923,6 +1496,7 @@ export class MockDriver implements Driver {
         if (!sub) return this.err("invalid_input", "id");
         if (!sub.url) return this.err("invalid_input", "url");
         if (!sub.enabled) return this.err("unsupported_capability");
+        const importedCount = sub.nodeCount === 0 ? 1 : 0;
         const op = this.recordOp("subscription_refresh", "running", 20);
         this.schedule(520, () => {
           sub.lastRefreshAt = new Date().toISOString();
@@ -944,9 +1518,10 @@ export class MockDriver implements Driver {
             sub.nodeCount = 1;
           }
           this.bumpRevision();
+          this.log({ kind: "subscription_summary", importedCount, skippedCount: 0 });
           this.updateOp(op.id, { state: "applied", progress: 100 });
         });
-        return this.ok({ operationId: op.id });
+        return this.ok({ operationId: op.id, importedCount, skippedCount: 0, skipReasons: [] });
       }
 
       case "groups_list":
@@ -1013,10 +1588,13 @@ export class MockDriver implements Driver {
         const p = request.payload as Envelope<"rules_replace">["payload"];
         const rErr = this.validateRules(p.rules);
         if (rErr) return this.err(rErr, "rules");
+        const activeId = this.routingRulesets.activeRulesetId;
         const op = this.recordOp("config_apply", "queued", 10);
         this.schedule(260, () => this.updateOp(op.id, { state: "running", progress: 55 }));
         this.schedule(720, () => {
-          this.world.rules = clone(p.rules);
+          const active = this.routingRulesets.items.find((item) => item.id === activeId);
+          if (active) active.rules = clone(p.rules);
+          if (this.routingRulesets.activeRulesetId === activeId) this.world.rules = clone(p.rules);
           this.bumpRevision();
           this.updateOp(op.id, { state: "applied", progress: 100 });
         });
@@ -1065,6 +1643,10 @@ export class MockDriver implements Driver {
             }
             return { nodeId: n.view.id, health: n.view.health, latencyMs: n.view.latencyMs };
           });
+          for (const item of items) {
+            const state = item.health === "active" ? "healthy" : item.health === "isolated" ? "unhealthy" : item.health;
+            this.log({ kind: "health", nodeId: item.nodeId, state, latencyMs: item.latencyMs, consecutiveFailures: 0, recoverySuccesses: 0 });
+          }
           this.recomputeGroups();
           this.emit({ type: "node_health_batch", items });
           this.emit({ type: "configuration_changed", stamp: this.stamp() });
@@ -1087,15 +1669,33 @@ export class MockDriver implements Driver {
             this.world.epoch += 1n;
             this.world.runtime.phase = "ready";
             this.emit({ type: "runtime_changed", runtime: this.runtimeDto() });
+            this.log({ kind: "core_started", socksPort: this.coreSettings.primaryPort });
             this.updateOp(op.id, { state: "applied", progress: 100 });
           });
         } else {
           this.schedule(260, () => {
             this.world.runtime.phase = "stopped";
             this.emit({ type: "runtime_changed", runtime: this.runtimeDto() });
+            this.log({ kind: "core_stopped" });
             this.updateOp(op.id, { state: "applied", progress: 100 });
           });
         }
+        return this.ok({ operationId: op.id });
+      }
+
+      case "runtime_restart_core": {
+        if (this.world.runtime.connectionMode === "vpn") return this.err("unsupported_capability");
+        const op = this.recordOp("runtime", "running", 20);
+        this.world.runtime.phase = "starting";
+        this.emit({ type: "runtime_changed", runtime: this.runtimeDto() });
+        this.log({ kind: "core_stopped" });
+        this.schedule(520, () => {
+          this.world.epoch += 1n;
+          this.world.runtime.phase = "ready";
+          this.emit({ type: "runtime_changed", runtime: this.runtimeDto() });
+          this.log({ kind: "core_started", socksPort: this.coreSettings.primaryPort });
+          this.updateOp(op.id, { state: "applied", progress: 100 });
+        });
         return this.ok({ operationId: op.id });
       }
 

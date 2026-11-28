@@ -3,7 +3,7 @@
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  padding: 14px 16px;
+  padding: 8px;
 }
 
 .panel-header {
@@ -17,14 +17,14 @@
 
 .panel-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
 }
 
 .view-stack {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 8px;
 }
 
 .toolbar {
@@ -115,7 +115,7 @@
 }
 
 .data-table th {
-  padding: 9px 12px;
+  padding: 4px 6px;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
@@ -127,9 +127,15 @@
 }
 
 .data-table td {
-  padding: 9px 12px;
+  padding: 3px 6px;
+  height: 27px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
+  white-space: nowrap;
+}
+
+.data-table .toolbar-group {
+  flex-wrap: nowrap;
 }
 
 .data-table tr:last-child td {

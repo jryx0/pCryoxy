@@ -5,6 +5,7 @@ import { DemoSwitcher } from "./components/DemoSwitcher";
 import { HeaderBar } from "./components/HeaderBar";
 import { OperationBar } from "./components/OperationBar";
 import { Sidebar } from "./components/Sidebar";
+import { RuntimeLogPanel } from "./components/RuntimeLogPanel";
 import { store } from "./state/store";
 import { GroupsView } from "./views/GroupsView";
 import { NodesView } from "./views/NodesView";
@@ -15,10 +16,10 @@ import { UpdatesSettingsView } from "./views/UpdatesSettingsView";
 export function App() {
   return (
     <div class="app-shell">
-      <Sidebar />
-
-      <div class="main-column">
-        <HeaderBar />
+      <HeaderBar />
+      <div class={`workbench dock-${store.navDock()} nav-${store.navMode()}`}>
+        <Sidebar />
+        <div class="main-column">
         <main class="workspace">
           <Switch fallback={<NodesView />}>
             <Match when={store.activeTab() === "nodes"}>
@@ -38,8 +39,9 @@ export function App() {
             </Match>
           </Switch>
         </main>
+        <RuntimeLogPanel />
+        </div>
       </div>
-
       <OperationBar />
       <ConflictModal />
       <DemoSwitcher />

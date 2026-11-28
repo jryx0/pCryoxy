@@ -1,8 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { uuidV4 } from "../api/contract";
 import { errorText } from "../api/errors";
-import type { ActionDto, DomainDto, IpDto, Network, PortRangeDto, RuleDto, Sniff } from "../api/generated";
-import { store } from "../state/store";
+import type { ActionDto, DomainDto, IpDto, Network, PortRangeDto, RoutingRulesetsDto, RuleDto, Sniff } from "../api/generated";
+import { RoutingRulesetsModal } from "../components/RoutingRulesetsModal";
+import { apiClient, store } from "../state/store";
 
 const NETWORKS: ReadonlyArray<Network> = ["tcp", "udp"];
 const SNIFFS: ReadonlyArray<Sniff> = ["http", "tls", "quic", "bittorrent"];
@@ -11,9 +11,14 @@ function cloneRules(list: readonly RuleDto[]): RuleDto[] {
   return JSON.parse(JSON.stringify(list)) as RuleDto[];
 }
 
-function emptyRule(): RuleDto {
+function emptyRule(existing: readonly RuleDto[]): RuleDto {
+  let id: string;
+  do {
+    const parts = crypto.getRandomValues(new Uint32Array(2));
+    id = ((BigInt(parts[0]!) << 32n) | BigInt(parts[1]!) | 1n).toString();
+  } while (existing.some((rule) => rule.id === id));
   return {
-    id: `r-${uuidV4().slice(0, 6)}`,
+    id,
     enabled: true,
     domains: [],
     ips: [],
@@ -48,6 +53,7 @@ export function RoutingView() {
   const [submitErr, setSubmitErr] = createSignal<string | null>(null);
   const [dragIndex, setDragIndex] = createSignal<number | null>(null);
   const [dropIndex, setDropIndex] = createSignal<number | null>(null);
+  const [rulesetsDraft, setRulesetsDraft] = createSignal<{ initial: RoutingRulesetsDto; revision: string } | null>(null);
 
   // Rule drawer editor state
   const [editingIndex, setEditingIndex] = createSignal<number | null>(null);
@@ -140,7 +146,7 @@ export function RoutingView() {
   const openNewRule = () => {
     setEditingIsNew(true);
     setEditingIndex(null);
-    setEditDraft(emptyRule());
+    setEditDraft(emptyRule(draft()));
   };
 
   const openEditRule = (idx: number) => {
@@ -231,6 +237,11 @@ export function RoutingView() {
     <section class="view-stack" aria-label="分流规则">
       <div class="toolbar">
         <div>
+          <button type="button" class="btn btn-sm" disabled={dirty() || !store.routingRulesets()} onClick={() => {
+            const initial = store.routingRulesets();
+            if (initial) setRulesetsDraft({ initial: structuredClone(initial), revision: apiClient.currentStamp.configRevision });
+          }}>管理规则集</button>
+          <span class="secondary"> 当前：{store.routingRulesets()?.items.find((item) => item.id === store.routingRulesets()?.activeRulesetId)?.name ?? "不可用"}　</span>
           <span class="secondary">
             列表顺序即规则匹配优先级（支持拖拽或按钮调整顺序）。空条件兜底规则仅允许放在末尾。
           </span>
@@ -239,6 +250,9 @@ export function RoutingView() {
           新建规则
         </button>
       </div>
+      <Show when={rulesetsDraft()} keyed>
+        {(draft) => <RoutingRulesetsModal initial={draft.initial} revision={draft.revision} onClose={() => setRulesetsDraft(null)} />}
+      </Show>
 
       {/* Distinct Draft / In-Flight / Applied status banners */}
       <Show when={dirty()}>

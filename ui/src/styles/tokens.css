@@ -76,11 +76,11 @@
   --font-sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", ui-monospace, monospace;
 
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-sm: 3px;
+  --radius-md: 4px;
+  --radius-lg: 5px;
 
-  --sidebar-width: 216px;
-  --header-height: 62px;
-  --opbar-height: 38px;
+  --sidebar-width: 152px;
+  --header-height: 34px;
+  --opbar-height: 30px;
 }

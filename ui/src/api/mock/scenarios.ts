@@ -10,6 +10,7 @@ import type {
   SubscriptionDto,
   UpdateOfferDto,
 } from "../generated";
+import { maskHost } from "../../utils/format";
 
 export type ScenarioId = "empty" | "running" | "conflict" | "isolated" | "updates" | "diverged";
 
@@ -75,17 +76,6 @@ export const SAMPLE_LINKS = [
   "trojan://sample-pass@uk1.example.invalid:443#英国-伦敦",
   "hysteria2://sample-pass@fr1.example.invalid:8443#法国-巴黎",
 ].join("\n");
-
-export function maskHost(host: string): string {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
-    const p = host.split(".");
-    return `${p[0]}.${p[1]}.*.*`;
-  }
-  if (host.includes(":")) return `${host.split(":")[0] || ""}:…`;
-  const parts = host.split(".");
-  if (parts.length < 2) return `${host.slice(0, 2)}***`;
-  return `${parts[0]!.slice(0, 2)}***.${parts[parts.length - 1]}`;
-}
 
 export function endpointDisplay(host: string, port: number): string {
   const masked = maskHost(host);

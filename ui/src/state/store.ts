@@ -7,8 +7,10 @@ import { ApiClient, type ConfirmationPromptContext } from "../api/client";
 import type { DriverKind, Result } from "../api/contract";
 import { errorText } from "../api/errors";
 import { tauriAvailable } from "../api/tauri";
+import { maskEndpoint } from "../utils/format";
 import type {
   ApiError,
+  ActiveProxyTarget,
   AppEvent,
   AppSnapshotDto,
   ConflictDto,
@@ -18,9 +20,13 @@ import type {
   GroupDto,
   HealthSettingsDto,
   NodeViewDto,
+  NodeTrafficDto,
   OperationDto,
   Resolution,
   RuleDto,
+  RuntimeLogEntry,
+  RoutingRulesetsDto,
+  CoreSettingsDto,
   RuntimeAction,
   SecretInput,
   SubscriptionDto,
@@ -31,6 +37,8 @@ import type { ScenarioId } from "../api/mock/scenarios";
 
 export type NavTab = "nodes" | "subscriptions" | "groups" | "routing" | "settings";
 export type ThemeMode = "dark" | "light";
+export type NavMode = "expanded" | "icons" | "hidden";
+export type NavDock = "left" | "right";
 
 export interface ToastItem {
   id: number;
@@ -72,6 +80,28 @@ const initialTheme = loadInitialTheme();
 applyThemeAttr(initialTheme);
 
 const [activeTab, setActiveTab] = createSignal<NavTab>("nodes");
+function loadNavPreference<T extends string>(key: string, values: readonly T[], fallback: T): T {
+  try {
+    const saved = localStorage.getItem(key);
+    return values.find((value) => value === saved) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+const [navMode, setNavModeSignal] = createSignal<NavMode>(
+  loadNavPreference("pcryoxy.navMode", ["expanded", "icons", "hidden"] as const, "expanded"),
+);
+const [navDock, setNavDockSignal] = createSignal<NavDock>(
+  loadNavPreference("pcryoxy.navDock", ["left", "right"] as const, "left"),
+);
+function setNavMode(value: NavMode): void {
+  setNavModeSignal(value);
+  try { localStorage.setItem("pcryoxy.navMode", value); } catch { /* preference remains available for this session */ }
+}
+function setNavDock(value: NavDock): void {
+  setNavDockSignal(value);
+  try { localStorage.setItem("pcryoxy.navDock", value); } catch { /* preference remains available for this session */ }
+}
 const [theme, setThemeSignal] = createSignal<ThemeMode>(initialTheme);
 const initialDriver: DriverKind = tauriAvailable() ? "tauri" : "mock";
 const [driverKind, setDriverKind] = createSignal<DriverKind>(initialDriver);
@@ -86,6 +116,11 @@ const [nodes, setNodes] = createStore<NodeViewDto[]>([]);
 const [subscriptions, setSubscriptions] = createStore<SubscriptionDto[]>([]);
 const [groups, setGroups] = createStore<GroupDto[]>([]);
 const [rules, setRules] = createStore<RuleDto[]>([]);
+const [activeTarget, setActiveTarget] = createSignal<ActiveProxyTarget | null>(null);
+const [trafficByNode, setTrafficByNode] = createStore<NodeTrafficDto[]>([]);
+const [runtimeLogs, setRuntimeLogs] = createSignal<RuntimeLogEntry[]>([]);
+const [routingRulesets, setRoutingRulesets] = createSignal<RoutingRulesetsDto | null>(null);
+const [coreSettings, setCoreSettings] = createSignal<CoreSettingsDto | null>(null);
 const [operations, setOperations] = createStore<OperationDto[]>([]);
 const [conflicts, setConflicts] = createStore<ConflictDto[]>([]);
 const [offers, setOffers] = createStore<UpdateOfferDto[]>([]);
@@ -102,6 +137,8 @@ const [toasts, setToasts] = createSignal<ToastItem[]>([]);
 let lastTrafficSample: { up: bigint; down: bigint; at: number } | null = null;
 let toastSeq = 1;
 let refreshInFlight = false;
+let refreshPending = false;
+let groupRefreshSequence = 0;
 
 export function pushToast(kind: ToastItem["kind"], text: string): void {
   const id = toastSeq++;
@@ -138,56 +175,84 @@ function upsertOperation(op: OperationDto): void {
   }
 }
 
-async function fetchAllNodes(): Promise<NodeViewDto[]> {
+async function fetchAllNodes(): Promise<NodeViewDto[] | null> {
   const all: NodeViewDto[] = [];
   let cursor: string | null = null;
+  let revision: string | null = null;
+  const seen = new Set<string>();
   for (let page = 0; page < 50; page++) {
     const res: Result<"nodes_list"> = await apiClient.call("nodes_list", { cursor, limit: 100 });
-    if (!res.ok) break;
-    all.push(...res.value.items);
+    if (!res.ok) { pushToast("error", `节点列表读取失败：${errorText(res.error)}`); return null; }
+    if (revision !== null && revision !== res.stamp.configRevision) {
+      pushToast("error", "读取节点列表时配置已变化，请重试。");
+      return null;
+    }
+    revision = res.stamp.configRevision;
+    all.push(...res.value.items.map((node) => ({ ...node, endpointDisplay: maskEndpoint(node.endpointDisplay) })));
     cursor = res.value.nextCursor;
-    if (!cursor) break;
+    if (!cursor) return all;
+    if (seen.has(cursor)) { pushToast("error", "节点列表分页游标重复。"); return null; }
+    seen.add(cursor);
   }
-  return all;
+  pushToast("error", "节点列表超过分页读取上限。");
+  return null;
 }
 
 async function refreshLists(): Promise<void> {
-  if (refreshInFlight) return;
+  if (refreshInFlight) { refreshPending = true; return; }
   refreshInFlight = true;
   try {
-    const [snapRes, allNodes, subsRes, groupsRes, rulesRes] = await Promise.all([
-      apiClient.call("app_snapshot", {}),
-      fetchAllNodes(),
-      apiClient.call("subscriptions_list", {}),
-      apiClient.call("groups_list", {}),
-      apiClient.call("rules_get", {}),
-    ]);
-
-    const mock = apiClient.getMockDriver();
-    batch(() => {
-      if (snapRes.ok) {
-        setSnapshot(snapRes.value);
-        setOperations(reconcile(snapRes.value.operations));
-      }
-      setNodes(reconcile(allNodes));
-      if (subsRes.ok) setSubscriptions(reconcile(subsRes.value.items));
-      if (groupsRes.ok) setGroups(reconcile(groupsRes.value.items));
-      if (rulesRes.ok) setRules(reconcile(rulesRes.value.rules));
-      if (mock) {
-        setScenario(mock.getScenario());
-        setRollbackVersions(mock.getRollbackVersions());
-        const seeded = mock.getSeededOffers();
-        if (seeded.length > 0) setOffers(reconcile(seeded));
-      } else {
-        setRollbackVersions([]);
-      }
-    });
+    do { refreshPending = false; await refreshListsOnce(); } while (refreshPending);
   } finally {
     refreshInFlight = false;
   }
 }
 
+async function refreshListsOnce(): Promise<void> {
+  const groupSequence = groupRefreshSequence;
+  const [snapRes, allNodes, subsRes, groupsRes, rulesRes, activeRes, trafficRes, routesRes, coreRes] = await Promise.all([
+    apiClient.call("app_snapshot", {}),
+    fetchAllNodes(),
+    apiClient.call("subscriptions_list", {}),
+    apiClient.call("groups_list", {}),
+    apiClient.call("rules_get", {}),
+    apiClient.call("active_proxy_target_get", {}),
+    apiClient.call("node_traffic_snapshot", {}),
+    apiClient.call("routing_rulesets_get", {}),
+    apiClient.call("core_settings_get", {}),
+  ]);
+
+  for (const result of [snapRes, subsRes, groupsRes, rulesRes, activeRes, trafficRes, routesRes, coreRes]) {
+    if (!result.ok) pushToast("error", errorText(result.error));
+  }
+
+  const mock = apiClient.getMockDriver();
+  batch(() => {
+    if (snapRes.ok) {
+      setSnapshot(snapRes.value);
+      setOperations(reconcile(snapRes.value.operations));
+    }
+    if (allNodes) setNodes(reconcile(allNodes));
+    if (subsRes.ok) setSubscriptions(reconcile(subsRes.value.items));
+    if (groupsRes.ok && groupSequence === groupRefreshSequence) setGroups(reconcile(groupsRes.value.items));
+    if (rulesRes.ok) setRules(reconcile(rulesRes.value.rules));
+    if (activeRes.ok) setActiveTarget(activeRes.value.target);
+    if (trafficRes.ok) setTrafficByNode(reconcile(trafficRes.value.items));
+    if (routesRes.ok) setRoutingRulesets(routesRes.value);
+    if (coreRes.ok) setCoreSettings(coreRes.value);
+    if (mock) {
+      setScenario(mock.getScenario());
+      setRollbackVersions(mock.getRollbackVersions());
+      const seeded = mock.getSeededOffers();
+      if (seeded.length > 0) setOffers(reconcile(seeded));
+    } else {
+      setRollbackVersions([]);
+    }
+  });
+}
+
 function applySnapshotAndRefresh(sub: EventSubscriptionDto): void {
+  groupRefreshSequence += 1;
   lastTrafficSample = null;
   batch(() => {
     setSnapshot(sub.snapshot);
@@ -197,6 +262,14 @@ function applySnapshotAndRefresh(sub: EventSubscriptionDto): void {
     setDownlinkRateBps(0);
   });
   void refreshLists();
+}
+
+async function refreshGroupsAfterHealth(): Promise<void> {
+  const sequence = ++groupRefreshSequence;
+  const result = await apiClient.call("groups_list", {});
+  if (sequence !== groupRefreshSequence) return;
+  if (!result.ok) { pushToast("error", errorText(result.error)); return; }
+  setGroups(reconcile(result.value.items));
 }
 
 function handleEvent(event: AppEvent): void {
@@ -216,6 +289,15 @@ function handleEvent(event: AppEvent): void {
           }
         }
       });
+      void refreshGroupsAfterHealth();
+      break;
+
+    case "node_traffic_batch":
+      setTrafficByNode(reconcile(payload.items));
+      break;
+
+    case "runtime_log":
+      setRuntimeLogs((previous) => [...previous.slice(-499), payload.entry]);
       break;
 
     case "traffic": {
@@ -495,6 +577,24 @@ export async function startProbe(nodeIds: string[]): Promise<ActionResult> {
   return { ok: true, operationId: res.value.operationId };
 }
 
+export async function activateTarget(target: ActiveProxyTarget): Promise<void> {
+  const result = await apiClient.call("active_proxy_target_set", { target });
+  if (!result.ok) {
+    pushToast("error", errorText(result.error));
+    return;
+  }
+  setActiveTarget(target);
+}
+
+export async function refreshRuntimeLogs(): Promise<void> {
+  const result = await apiClient.call("runtime_logs_snapshot", {});
+  if (!result.ok) {
+    pushToast("error", errorText(result.error));
+    return;
+  }
+  setRuntimeLogs(result.value.items);
+}
+
 export async function replaceRules(nextRules: RuleDto[]): Promise<ActionResult> {
   const res = await apiClient.call("rules_replace", { rules: nextRules });
   if (!res.ok) return { ok: false, error: res.error };
@@ -585,6 +685,10 @@ export async function cancelOperation(operationId: string): Promise<void> {
 export const store = {
   activeTab,
   setActiveTab,
+  navMode,
+  setNavMode,
+  navDock,
+  setNavDock,
   theme,
   setTheme,
   toggleTheme,
@@ -602,6 +706,14 @@ export const store = {
   subscriptions,
   groups,
   rules,
+  activeTarget,
+  trafficByNode,
+  runtimeLogs,
+  clearRuntimeLogs: () => setRuntimeLogs([]),
+  refreshRuntimeLogs,
+  activateTarget,
+  routingRulesets,
+  coreSettings,
   operations,
   conflicts,
   offers,

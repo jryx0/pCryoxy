@@ -43,9 +43,10 @@ export class TauriDriver implements Driver {
   private listeners = new Set<EventListener>();
   private eventId: number | null = null;
   private disposed = false;
+  private readonly eventReady: Promise<boolean>;
 
   constructor() {
-    void this.listen();
+    this.eventReady = this.listen();
   }
 
   private get internals() {
@@ -54,8 +55,8 @@ export class TauriDriver implements Driver {
     return internals;
   }
 
-  private async listen(): Promise<void> {
-    if (!tauriAvailable()) return;
+  private async listen(): Promise<boolean> {
+    if (!tauriAvailable()) return false;
     try {
       const handler = this.internals.transformCallback<TauriEvent<AppEvent>>((evt) => {
         for (const l of this.listeners) l(evt.payload);
@@ -66,8 +67,9 @@ export class TauriDriver implements Driver {
         handler,
       });
       if (this.disposed) this.unlisten();
+      return true;
     } catch {
-      // Event plugin not available yet: commands will surface the failure to the user.
+      return false;
     }
   }
 
@@ -79,6 +81,9 @@ export class TauriDriver implements Driver {
   }
 
   async invoke<C extends Command>(command: C, request: Envelope<C>): Promise<Result<C>> {
+    if (command === "events_open" && !(await this.eventReady)) {
+      throw new TransportUnavailableError("tauri", command, "实时事件订阅失败");
+    }
     try {
       return await this.internals.invoke<Result<C>>(command, { request });
     } catch (err) {

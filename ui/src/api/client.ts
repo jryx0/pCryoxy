@@ -65,6 +65,10 @@ export class ApiClient {
     return this.driver.kind;
   }
 
+  get driverIdentity(): object {
+    return this.driver;
+  }
+
   get currentStamp(): Stamp {
     return this.stamp;
   }
@@ -89,6 +93,7 @@ export class ApiClient {
   }
 
   async call<C extends Command>(command: C, payload: Payload<C>): Promise<Result<C>> {
+    const driver = this.driver;
     const request: Envelope<C> = {
       apiVersion: 1,
       requestId: uuidV4(),
@@ -96,12 +101,18 @@ export class ApiClient {
       payload,
     };
     try {
-      const result = await this.driver.invoke(command, request);
+      const result = await driver.invoke(command, request);
+      if (this.driver !== driver) {
+        return { ok: false, error: transportError("core_unavailable", true), stamp: this.stamp };
+      }
       this.stamp = result.stamp;
       return result;
     } catch (err) {
+      if (this.driver !== driver) {
+        return { ok: false, error: transportError("core_unavailable", true), stamp: this.stamp };
+      }
       if (err instanceof TransportUnavailableError) {
-        this.callbacks.onDriverUnavailable?.(this.driver.kind, err.detail);
+        this.callbacks.onDriverUnavailable?.(driver.kind, err.detail);
         return { ok: false, error: transportError("core_unavailable", true), stamp: this.stamp };
       }
       return { ok: false, error: transportError("internal_error", true), stamp: this.stamp };
@@ -118,7 +129,9 @@ export class ApiClient {
     request: ConfirmationRequest,
     meta: Pick<ConfirmationPromptContext, "title" | "summary" | "targets" | "count">,
   ): Promise<ConfirmationOutcome> {
-    if (!this.driver.nativeConfirmation) {
+    const driver = this.driver;
+    const stamp = { ...this.stamp };
+    if (!driver.nativeConfirmation) {
       if (!this.confirmHandler) {
         return { ok: false, cancelled: false, error: transportError("confirmation_required", false) };
       }
@@ -132,6 +145,13 @@ export class ApiClient {
       });
       if (!accepted) {
         return { ok: false, cancelled: true };
+      }
+      if (this.driver !== driver) {
+        return { ok: false, cancelled: false, error: transportError("core_unavailable", true) };
+      }
+      if (this.stamp.configRevision !== stamp.configRevision || this.stamp.instanceId !== stamp.instanceId ||
+          this.stamp.epoch !== stamp.epoch) {
+        return { ok: false, cancelled: false, error: transportError("revision_conflict", true) };
       }
     }
 
