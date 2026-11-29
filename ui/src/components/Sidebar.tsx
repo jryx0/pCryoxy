@@ -1,18 +1,18 @@
 import { For, Show, createMemo } from "solid-js";
 import { store, type NavTab } from "../state/store";
+import { Icon } from "./Icon";
 
 interface NavItem {
   id: NavTab;
   label: string;
-  short: string;
 }
 
 const NAV_ITEMS: ReadonlyArray<NavItem> = [
-  { id: "nodes", label: "节点管理", short: "节点" },
-  { id: "subscriptions", label: "订阅管理", short: "订阅" },
-  { id: "groups", label: "策略组与探测", short: "策略组" },
-  { id: "routing", label: "分流规则", short: "规则" },
-  { id: "settings", label: "系统设置", short: "设置" },
+  { id: "nodes", label: "节点管理" },
+  { id: "subscriptions", label: "订阅管理" },
+  { id: "groups", label: "策略组与探测" },
+  { id: "routing", label: "分流规则" },
+  { id: "settings", label: "系统设置" },
 ];
 
 export function Sidebar() {
@@ -41,7 +41,11 @@ export function Sidebar() {
           <span class="brand-mark">pC</span>
           <span class="sidebar-hide-narrow">pCryoxy</span>
         </div>
-        <span class="badge badge-accent sidebar-hide-narrow">桌面端</span>
+        <button type="button" class="btn btn-xs" aria-expanded={store.navMode() === "expanded"}
+          aria-label={store.navMode() === "expanded" ? "收起导航" : "展开导航"}
+          onClick={() => store.setNavMode(store.navMode() === "expanded" ? "icons" : "expanded")}>
+          {(store.navMode() === "expanded") === (store.navDock() === "left") ? "◀" : "▶"}
+        </button>
       </div>
 
       <nav class="nav-list">
@@ -53,12 +57,13 @@ export function Sidebar() {
                 type="button"
                 class={`nav-item ${isActive() ? "active" : ""}`}
                 title={item.label}
+                aria-label={item.label}
                 aria-current={isActive() ? "page" : undefined}
                 onClick={() => store.setActiveTab(item.id)}
               >
                 <span class="nav-item-label">
+                  <Icon name={item.id}/>
                   <span class="sidebar-hide-narrow">{item.label}</span>
-                  <span class="sidebar-icon">{item.short.slice(0, 1)}</span>
                 </span>
                 <span class="sidebar-hide-narrow">
                   <Show when={item.id === "nodes" && store.conflicts.length > 0}>

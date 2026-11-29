@@ -7,6 +7,7 @@ import type { Health, NodeSecurity, NodeTransport, NodeViewDto, Protocol } from 
 import { apiClient, store } from "../state/store";
 import { HEALTH_LABEL, PROTOCOL_LABEL, formatLatency, formatRate } from "../utils/format";
 import { CredentialsModal } from "../components/CredentialsModal";
+import { Icon } from "../components/Icon";
 import { ImportDrawer } from "../components/ImportDrawer";
 import { NodeDetailModal } from "../components/NodeDetailModal";
 import { formatBytes } from "../utils/format";
@@ -211,7 +212,7 @@ export function NodesView() {
       </div>
       <div class="node-toolbar">
         <div class="toolbar-group">
-          <button type="button" class="btn btn-sm btn-primary" onClick={() => setImportOpen(true)}>+ 导入节点</button>
+          <button type="button" class="btn btn-sm btn-primary" onClick={() => setImportOpen(true)}><Icon name="add"/>导入节点</button>
           <Show when={store.conflicts.length > 0}>
             <button
               type="button"
@@ -228,7 +229,7 @@ export function NodesView() {
             disabled={store.nodes.length === 0}
             onClick={() => void store.startProbe([])}
           >
-            全部测延迟
+            <Icon name="probe"/>全部测延迟
           </button>
           <button type="button" class="btn btn-sm" disabled={refreshableSubscriptions().length === 0} onClick={() => void (async () => {
             for (const sub of refreshableSubscriptions()) {
@@ -240,7 +241,7 @@ export function NodesView() {
             setSelected(new Set<string>());
             setQuery(""); setProtoFilter("all"); setHealthFilter("all"); setSubscription("all");
             setMissingCredentialsOnly(true);
-          }}>清理无效</button>
+          }}><Icon name="clean"/>清理无效</button>
         </div><div class="batch-area">
           <Show when={selectedIds().length > 0} fallback={<span class="muted">勾选节点进行批量操作</span>}>
             <span class="badge badge-accent">已选 {selectedIds().length} 项</span>
@@ -336,7 +337,8 @@ export function NodesView() {
               <For each={filtered()}>
                 {(node) => (
                   <tr tabIndex={0} classList={{ "table-row-active": isActive(node.id) }} data-target-kind="node" data-target-id={node.id} title={`节点 ID: ${node.id}；双击编辑，回车设为活动主代理`}
-                    onDblClick={(e) => { if (!(e.target instanceof Element) || !e.target.closest("button, input")) setDetailId(node.id); }}
+                    onClick={(e) => { if (e.target instanceof Element && !e.target.closest("button,input,a,label,select,textarea,[data-actions]")) toggleOne(node.id); }}
+                    onDblClick={(e) => { if (e.target instanceof Element && !e.target.closest("button,input,a,label,select,textarea,[data-actions]")) setDetailId(node.id); }}
                     onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) void store.activateTarget({ kind: "node", nodeId: node.id }); }}
                     onContextMenu={(e) => { e.preventDefault(); setContext({ target: { kind: "node", nodeId: node.id }, x: e.clientX, y: e.clientY }); }}>
                     <td>
@@ -364,7 +366,7 @@ export function NodesView() {
                     <td class="num"><Show when={store.trafficByNode.find((entry) => entry.nodeId === node.id)} fallback="—">
                       {(traffic) => <>↑ {formatRate(traffic().uplinkBps)} ↓ {formatRate(traffic().downlinkBps)}<small class="cell-meta">{formatBytes(traffic().uplinkBytes)} / {formatBytes(traffic().downlinkBytes)}</small></>}
                     </Show></td>
-                    <td style={{ "text-align": "right" }}>
+                    <td data-actions="" style={{ "text-align": "right" }}>
                       <div class="toolbar-group" style={{ "justify-content": "flex-end" }}>
                         <button type="button" class="btn btn-xs" disabled={isActive(node.id)} onClick={() => void store.activateTarget({ kind: "node", nodeId: node.id })}>{isActive(node.id) ? "使用中" : "设为活动"}</button>
                         <button

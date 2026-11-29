@@ -21,6 +21,130 @@ mod desktop {
         host: Arc<Mutex<Host>>,
     }
 
+    fn show_main(app: &AppHandle) {
+        if let Some(window) = app.get_webview_window("main")
+            && window
+                .show()
+                .and_then(|()| window.unminimize())
+                .and_then(|()| window.set_focus())
+                .is_err()
+        {
+            eprintln!("failed to restore the main window");
+        }
+    }
+
+    fn tray_runtime_request(
+        phase: plugin_sdk::public_dto::RuntimePhase,
+        mode: plugin_sdk::public_dto::ConnectionMode,
+        stamp: Stamp,
+        request_id: String,
+    ) -> Option<Value> {
+        use plugin_sdk::public_dto::RuntimePhase;
+        let action = match phase {
+            RuntimePhase::Ready => "stop",
+            RuntimePhase::Stopped | RuntimePhase::Failed => "start",
+            RuntimePhase::Starting | RuntimePhase::Replaying => return None,
+        };
+        Some(serde_json::json!({
+            "apiVersion": 1, "requestId": request_id, "expectedRevision": stamp.config_revision,
+            "payload": { "action": action, "mode": mode }
+        }))
+    }
+
+    // Both operations run under the same host lock and use the same dispatch path as IPC.
+    async fn toggle_from_tray(app: AppHandle) {
+        use plugin_sdk::public_dto::AppSnapshotDto;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let next_id = || {
+            format!(
+                "70637279-6f78-4000-8000-{:012x}",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )
+        };
+        let state = app.state::<DesktopState>();
+        let mut host = state.host.lock().await;
+        let query = serde_json::json!({"apiVersion":1,"requestId":next_id(),"expectedRevision":null,"payload":{}});
+        let snapshot = host.dispatch(Command::AppSnapshot, query).await;
+        let success = if let Ok(ApiResult::Ok { value, stamp, .. }) =
+            serde_json::from_value::<ApiResult<AppSnapshotDto>>(snapshot)
+        {
+            let Some(request) = tray_runtime_request(
+                value.runtime.phase,
+                value.runtime.connection_mode,
+                stamp,
+                next_id(),
+            ) else {
+                return;
+            };
+            host.dispatch(Command::RuntimeSet, request)
+                .await
+                .get("ok")
+                .and_then(Value::as_bool)
+                == Some(true)
+        } else {
+            false
+        };
+        let events = host.drain_events();
+        drop(host);
+        emit_events(&app, events);
+        let tooltip = if success {
+            "pCryoxy"
+        } else {
+            eprintln!("tray runtime command failed");
+            "pCryoxy · 代理操作失败，请打开主界面查看运行状态"
+        };
+        if let Some(icon) = app.tray_by_id("workbench")
+            && icon.set_tooltip(Some(tooltip)).is_err()
+        {
+            eprintln!("failed to update tray status");
+        }
+        if !success {
+            show_main(&app);
+        }
+    }
+
+    fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+        use tauri::menu::{Menu, MenuItem};
+        use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+        let item = |id, label| MenuItem::with_id(app, id, label, true, None::<&str>);
+        let show = item("tray-show", "显示主界面")?;
+        let toggle = item("tray-toggle", "启动 / 停止代理")?;
+        let exit = item("tray-exit", "彻底退出")?;
+        let menu = Menu::with_items(app, &[&show, &toggle, &exit])?;
+        TrayIconBuilder::with_id("workbench")
+            .icon(
+                app.default_window_icon()
+                    .ok_or("missing desktop icon")?
+                    .clone(),
+            )
+            .tooltip("pCryoxy")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|icon, event| {
+                if matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                ) {
+                    show_main(icon.app_handle());
+                }
+            })
+            .on_menu_event(|app, event| match event.id().as_ref() {
+                "tray-show" => show_main(app),
+                "tray-toggle" => {
+                    tauri::async_runtime::spawn(toggle_from_tray(app.clone()));
+                }
+                "tray-exit" => app.exit(0),
+                _ => {}
+            })
+            .build(app)?;
+        Ok(())
+    }
+
     fn emit_events(app: &AppHandle, events: Vec<plugin_sdk::public_dto::AppEvent>) {
         for event in events {
             if let Ok(event) = serde_json::to_value(event) {
@@ -329,7 +453,9 @@ mod desktop {
         let host = Arc::clone(&state.host);
         tauri::async_runtime::block_on(async move {
             let mut host = host.lock().await;
-            let _ = host.stop_public().await;
+            if host.stop_public().await.is_err() {
+                eprintln!("runtime shutdown failed");
+            }
         });
     }
 
@@ -430,9 +556,21 @@ mod desktop {
                 app.manage(DesktopState {
                     host: host.into_shared(),
                 });
+                install_tray(app)?;
                 start_scheduler_loop(app.handle().clone());
                 start_subscription_loop(app.handle().clone());
                 Ok(())
+            })
+            .on_window_event(|window, event| {
+                if window.label() == "main"
+                    && let tauri::WindowEvent::CloseRequested { api, .. } = event
+                {
+                    if window.hide().is_ok() {
+                        api.prevent_close();
+                    } else {
+                        eprintln!("failed to hide main window; proceeding with shutdown");
+                    }
+                }
             })
             .invoke_handler(tauri::generate_handler![
                 app_snapshot,
@@ -489,10 +627,7 @@ mod desktop {
             .build(tauri::generate_context!())
             .expect("failed to build pCryoxy")
             .run(|app, event| {
-                if matches!(
-                    event,
-                    tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
-                ) {
+                if matches!(event, tauri::RunEvent::Exit) {
                     emit_and_stop(app);
                 }
             });
@@ -501,6 +636,41 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn tray_toggle_preserves_mode_and_revision_and_skips_transitions() {
+            use plugin_sdk::public_dto::{ConnectionMode, RuntimePhase, RuntimeRequest};
+            for (phase, expected) in [
+                (RuntimePhase::Ready, Some("stop")),
+                (RuntimePhase::Stopped, Some("start")),
+                (RuntimePhase::Failed, Some("start")),
+                (RuntimePhase::Starting, None),
+                (RuntimePhase::Replaying, None),
+            ] {
+                let request = tray_runtime_request(
+                    phase,
+                    ConnectionMode::SystemProxy,
+                    Stamp {
+                        config_revision: "42".into(),
+                        instance_id: None,
+                        epoch: None,
+                    },
+                    "70637279-6f78-4000-8000-000000000001".into(),
+                );
+                assert_eq!(
+                    request
+                        .as_ref()
+                        .and_then(|r| r["payload"]["action"].as_str()),
+                    expected
+                );
+                if let Some(request) = request {
+                    assert_eq!(request["payload"]["mode"], "system_proxy");
+                    assert_eq!(request["expectedRevision"], "42");
+                    let typed: Request<RuntimeRequest> = serde_json::from_value(request).unwrap();
+                    assert!(typed.validate_envelope(Command::RuntimeSet).is_ok());
+                }
+            }
+        }
 
         fn stamp() -> Stamp {
             Stamp {

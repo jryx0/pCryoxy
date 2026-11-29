@@ -1,4 +1,5 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { Icon } from "./Icon";
 import { themes, type ThemeId } from "../state/themes";
 import { errorText } from "../api/errors";
 import { apiClient, store } from "../state/store";
@@ -9,6 +10,26 @@ export function HeaderBar() {
   const [settings, setSettings] = createSignal<SettingsSection | null>(null);
   const phase = createMemo(() => store.snapshot()?.runtime.phase ?? "stopped");
   let menu: HTMLDetailsElement | undefined;
+  let themeMenu: HTMLDetailsElement | undefined;
+  onMount(() => {
+    const closeOutside = (event: PointerEvent) => {
+      for (const panel of [menu, themeMenu]) {
+        if (panel?.open && !event.composedPath().includes(panel)) panel.open = false;
+      }
+    };
+    document.addEventListener("pointerdown", closeOutside, true);
+    onCleanup(() => document.removeEventListener("pointerdown", closeOutside, true));
+  });
+  const runtime = () => store.snapshot()?.runtime;
+  const tunActive = () => phase() === "ready" && runtime()?.connectionMode === "vpn";
+  const tunUnavailable = () => !runtime() || runtime()?.platform === "windows" || phase() === "starting" || phase() === "replaying";
+  const listener = createMemo(() => {
+    if (!runtime()) return "状态未知";
+    if (phase() !== "ready") return "未监听";
+    const core = store.coreSettings();
+    if (!core) return "端口未知";
+    return `127.0.0.1:${core.primaryPort} SOCKS` + (core.secondaryEnabled ? ` · 127.0.0.1:${core.secondaryPort} ${core.secondaryProtocol.toUpperCase()}` : "");
+  });
   const currentTheme = () => themes.find((item) => item.id === store.theme())!;
   const palette = (id: ThemeId) => <span aria-hidden="true" class="palette" data-palette={id}><i/><i/><i/></span>;
   const changeRoute = async (id: string) => {
@@ -28,7 +49,7 @@ export function HeaderBar() {
         <strong>代理工作台</strong>
         <span class={`badge ${phase() === "ready" ? "badge-ok" : ""}`}>核心 · {PHASE_LABEL[phase()]}</span>
         <details class="settings-menu" ref={menu}>
-          <summary class="btn btn-ghost">设置 ▾</summary>
+          <summary class="btn btn-ghost"><Icon name="settings"/>设置 ▾</summary>
           <div class="settings-menu-list" onClick={(event) => {
             if (event.target instanceof HTMLButtonElement && menu) menu.open = false;
           }}>
@@ -47,12 +68,18 @@ export function HeaderBar() {
         </details>
       </div>
       <div class="header-right">
+        <span class="listen-pill">本地: {listener()}</span>
+        <button type="button" class="btn tun-pill" role="switch" aria-checked={tunActive()} disabled={tunUnavailable()}
+          title={runtime()?.platform === "windows" ? "当前 Windows 宿主暂不支持 TUN 网卡模式" : "切换 VPN 网卡模式"}
+          onClick={() => void store.setRuntime(tunActive() ? "stop" : "start", "vpn")}>
+          <span aria-hidden="true" class="tun-indicator" />TUN 模式{runtime()?.platform === "windows" ? " · 暂不可用" : ""}
+        </button>
         <div class="segmented route-modes" role="group" aria-label="分流模式">
           <For each={store.routingRulesets()?.items} fallback={<span class="muted">规则集不可用</span>}>{(item) =>
             <button class="seg-btn" classList={{active: item.id === store.routingRulesets()?.activeRulesetId}}
               aria-pressed={item.id === store.routingRulesets()?.activeRulesetId} onClick={() => void changeRoute(item.id)}>{item.name}</button>}</For>
         </div>
-        <details class="settings-menu theme-menu" onFocusOut={(e) => {
+        <details class="settings-menu theme-menu" ref={themeMenu} onFocusOut={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
         }} onKeyDown={(e) => { if (e.key === "Escape") { e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); } }}>
           <summary class="btn">{palette(store.theme())} {currentTheme().name} ▾</summary>

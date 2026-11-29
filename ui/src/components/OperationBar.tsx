@@ -28,11 +28,6 @@ export function OperationBar() {
   const activeCount = createMemo(
     () => store.operations.filter((o) => o.state === "queued" || o.state === "running" || o.state === "awaiting_user").length,
   );
-  const localPorts = createMemo(() => {
-    const settings = store.coreSettings();
-    if (!settings || store.snapshot()?.runtime.phase !== "ready") return [];
-    return [settings.primaryPort, ...(settings.secondaryEnabled ? [settings.secondaryPort] : [])];
-  });
   const lanPorts = createMemo(() => {
     const settings = store.coreSettings();
     if (!settings || store.snapshot()?.runtime.phase !== "ready") return [];
@@ -73,17 +68,7 @@ export function OperationBar() {
     <>
       <details class="op-disclosure"><summary class="btn btn-xs">运行控制 ({activeCount()})</summary><div class="op-bar" aria-label="后台操作状态栏">
         <div class="status-controls">
-          <span title={localPorts().map((port) => `127.0.0.1:${port}`).join("\n") || "当前无本地监听"}>本地: {localPorts().join(" / ") || "关闭"}</span>
           <span title={[...lanPorts().map(({ port, auth }) => `0.0.0.0:${port}（${auth}）`), "本机局域网 IPv4 列表：等待契约提供"].join("\n")}>局域网: {lanPorts().length ? `开启 ${lanPorts().map(({ port }) => port).join(" / ")}` : "关闭"}</span>
-          <label><input type="checkbox" checked={store.snapshot()?.runtime.connectionMode === "vpn" && store.snapshot()?.runtime.phase === "ready"} onChange={(e) => {
-            const requested = e.currentTarget.checked;
-            e.currentTarget.checked = !requested;
-            if (requested && store.snapshot()?.runtime.platform === "windows") {
-              store.pushToast("info", "Windows 暂不支持 Tun 模式。");
-            } else {
-              void store.setRuntime(requested ? "start" : "stop", "vpn");
-            }
-          }} /> 启用 Tun</label>
           <select class="select select-sm" aria-label="系统代理模式" value={store.snapshot()?.runtime.phase === "ready" ? store.snapshot()?.runtime.connectionMode : "stop"} onChange={(e) => {
             const value = e.currentTarget.value;
             const runtime = store.snapshot()?.runtime;
