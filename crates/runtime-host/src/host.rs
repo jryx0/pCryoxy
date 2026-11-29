@@ -54,7 +54,7 @@ use crate::persistence::{
     append_runtime_log, validate_core_settings, validate_tun_settings, vault_version_string,
     write_pointer, write_snapshot,
 };
-use crate::relay::{CONNECTION_LOG_CAPACITY, ConnectionRelay, OutboundTable};
+use crate::relay::{CONNECTION_LOG_CAPACITY, ConnectionRelay, OutboundLabels};
 use crate::secret_store::{CoordinatedStore, SharedSecretStore};
 use crate::system_proxy::{ProxySettings, SystemProxyBackend};
 use engine_scheduler::HttpSubscriptionFetcher;
@@ -653,6 +653,10 @@ fn unix_millis() -> Result<u64, ErrorCode> {
 }
 
 pub(crate) fn iso_utc_now() -> String {
+    iso_utc(std::time::SystemTime::now())
+}
+
+pub(crate) fn iso_utc(at: std::time::SystemTime) -> String {
     fn civil_from_days(days: i64) -> (i64, u32, u32) {
         let z = days + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -668,7 +672,7 @@ pub(crate) fn iso_utc_now() -> String {
         (year, month as u32, day as u32)
     }
 
-    let millis = std::time::SystemTime::now()
+    let millis = at
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
@@ -916,12 +920,7 @@ where
             self.relay_failed = false;
             return;
         }
-        let snapshot = self.snapshot.as_snapshot();
-        relay.set_outbounds(OutboundTable::build(
-            snapshot,
-            &self.state.core_settings,
-            |group| self.scheduler.selected_node(group),
-        ));
+        relay.set_labels(OutboundLabels::build(self.snapshot.as_snapshot()));
         let healthy = relay.sync(&self.state.core_settings);
         if !healthy && !self.relay_failed {
             self.log(RuntimeLogRecord::CoreStartFailed);

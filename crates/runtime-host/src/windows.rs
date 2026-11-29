@@ -54,6 +54,10 @@ where
     options.asset_dir = config.core_path.parent().map(ToOwned::to_owned);
     options.rpc_deadline = std::time::Duration::from_secs(5);
     options.startup_deadline = std::time::Duration::from_secs(20);
+    options.access_log = relay
+        .as_ref()
+        .and_then(|relay| relay.core_access_log())
+        .map(ToOwned::to_owned);
     let context = BuildContext {
         platform: RuntimePlatform::Windows,
         allow_lan: state.core_settings.allow_lan,

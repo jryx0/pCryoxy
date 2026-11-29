@@ -197,6 +197,9 @@ pub struct AdapterOptions {
     pub api_port: Option<u16>,
     pub rpc_deadline: Duration,
     pub startup_deadline: Duration,
+    /// When set, the core appends its access log (routed source, target and
+    /// outbound tag per request) to this file; the error log stays off.
+    pub access_log: Option<PathBuf>,
 }
 
 impl AdapterOptions {
@@ -207,6 +210,7 @@ impl AdapterOptions {
             api_port: None,
             rpc_deadline: Duration::from_secs(5),
             startup_deadline: Duration::from_secs(20),
+            access_log: None,
         }
     }
 }
@@ -786,7 +790,7 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
                 "statsOutboundUplink": true, "statsOutboundDownlink": true
             }
         });
-        config["log"] = json!({ "access": "none", "loglevel": "none" });
+        config["log"] = core_log_config(self.options.access_log.as_deref());
         let document = config.serialize()?;
         drop(config);
 
@@ -1104,6 +1108,19 @@ impl<S: SecretStore + Send> ProxyCorePlugin for XrayCoreAdapter<S> {
     }
 }
 
+/// The core silences its access log whenever `loglevel` is `none`, so an
+/// access sink keeps a non-`none` level and disables the error log instead.
+/// A path that is not valid UTF-8 cannot be passed through JSON losslessly
+/// and leaves logging off.
+fn core_log_config(access_log: Option<&std::path::Path>) -> Value {
+    match access_log.and_then(std::path::Path::to_str) {
+        Some(path) => json!({
+            "access": path, "error": "none", "loglevel": "warning", "dnsLog": false
+        }),
+        None => json!({ "access": "none", "loglevel": "none" }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,6 +1144,20 @@ mod tests {
         ) -> Result<T, Self::Error> {
             Err(())
         }
+    }
+
+    #[test]
+    fn access_log_sink_keeps_access_logging_on_and_error_log_off() {
+        let path = std::path::Path::new(r"C:\portable\data\logs\core-access.log");
+        let enabled = core_log_config(Some(path));
+        assert_eq!(enabled["access"], path.to_str().unwrap());
+        assert_eq!(enabled["error"], "none");
+        assert_ne!(enabled["loglevel"], "none");
+        assert_eq!(enabled["dnsLog"], false);
+        assert_eq!(
+            core_log_config(None),
+            json!({ "access": "none", "loglevel": "none" })
+        );
     }
 
     #[test]

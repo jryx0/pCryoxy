@@ -3,46 +3,74 @@
 //! The relay owns the user-facing proxy ports, forwards every accepted TCP
 //! connection to the core's internal loopback port and records one
 //! lifecycle entry per connection (owning process, target, outbound, exact
-//! byte counts, duration and final status). Credentials carried by the proxy
-//! handshake are forwarded verbatim but never stored.
+//! byte counts, duration and final status). SOCKS5 UDP associations are
+//! relayed through relay-owned sockets and logged once per destination.
+//!
+//! The outbound is never inferred from the rule table: it is read from the
+//! core's own access log, which names the outbound the core actually routed
+//! to, and correlated through the relay's loopback source port. Credentials
+//! carried by the proxy handshake are forwarded verbatim but never stored.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use core_ir::{Action, DomainMatch, IpCidr, IpMatch, Match, Network, Snapshot};
+use core_ir::Snapshot;
 use plugin_sdk::public_dto::{
-    ConnectionLogEntry, ConnectionNetwork, ConnectionStatus, CoreSettingsDto, DomainStrategy,
+    ConnectionLogEntry, ConnectionNetwork, ConnectionStatus, CoreSettingsDto,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use zeroize::Zeroizing;
 
-use crate::host::iso_utc_now;
+use crate::host::iso_utc;
 use crate::persistence::open_log_file;
 
 pub const CONNECTION_LOG_CAPACITY: usize = 500;
 const ACCESS_LOG_NAME: &str = "access.jsonl";
 const ACCESS_LOG_ROTATED: &str = "access.jsonl.1";
 const ACCESS_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Private sink for the core's own access log; drained and truncated by the
+/// relay so it never grows and never outlives a session.
+const CORE_ACCESS_LOG: &str = "core-access.log";
+const CORE_ACCESS_POLL: Duration = Duration::from_millis(100);
+const CORE_ACCESS_TRUNCATE: u64 = 64 * 1024;
+const CORE_ACCESS_READ_LIMIT: u64 = 1024 * 1024;
+const CORE_ACCESS_LINE_LIMIT: usize = 64 * 1024;
+/// How long a finished connection waits for its core access line before the
+/// entry is persisted with an unknown outbound.
+const OUTBOUND_GRACE: Duration = Duration::from_secs(1);
+const OUTBOUND_POLL: Duration = Duration::from_millis(25);
+const ATTRIBUTION_PRUNE: usize = 4096;
+const UDP_FLOW_IDLE: Duration = Duration::from_secs(60);
+const UDP_FLOW_LIMIT: usize = 256;
+const UDP_DATAGRAM_MAX: usize = 65_535;
+const UDP_EXPIRE_TICK: Duration = Duration::from_secs(5);
 const WRITER_QUEUE: usize = 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_HEAD_LIMIT: usize = 16 * 1024;
 const UNKNOWN: &str = "unknown";
 const DIRECT_LABEL: &str = "直连";
 const REJECT_LABEL: &str = "拒绝";
+const DIRECT_TAG: &str = "sys/direct";
+const REJECT_TAG: &str = "sys/reject";
+const USER_INBOUND_PREFIX: &str = "user-";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 struct RecordDetail {
     target: String,
     network: ConnectionNetwork,
-    outbound: String,
+    outbound: Option<String>,
     status: ConnectionStatus,
     ended_at: Option<String>,
     duration_ms: Option<u64>,
@@ -56,15 +84,15 @@ pub(crate) struct ConnectionRecord {
     pid: Option<u32>,
     uplink: AtomicU64,
     downlink: AtomicU64,
+    /// Set once the request was handed to the core, so a core access line
+    /// is expected for it.
+    dispatched: AtomicBool,
     detail: Mutex<RecordDetail>,
 }
 
 impl ConnectionRecord {
     fn view(&self) -> ConnectionLogEntry {
-        let detail = self
-            .detail
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let detail = lock(&self.detail);
         let duration = detail
             .duration_ms
             .unwrap_or_else(|| self.started.elapsed().as_millis() as u64);
@@ -77,21 +105,41 @@ impl ConnectionRecord {
             pid: self.pid,
             target: detail.target.clone(),
             network: detail.network,
-            outbound: detail.outbound.clone(),
+            outbound: detail
+                .outbound
+                .clone()
+                .unwrap_or_else(|| UNKNOWN.to_owned()),
             uplink_bytes: self.uplink.load(Ordering::Relaxed).to_string(),
             downlink_bytes: self.downlink.load(Ordering::Relaxed).to_string(),
             status: detail.status,
         }
     }
 
-    fn describe(&self, target: String, network: ConnectionNetwork, outbound: String) {
-        let mut detail = self
-            .detail
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+    fn describe(&self, target: String, network: ConnectionNetwork) {
+        let mut detail = lock(&self.detail);
         detail.target = target;
         detail.network = network;
-        detail.outbound = outbound;
+    }
+
+    /// The first attribution wins; later core lines for the same source
+    /// (HTTP keep-alive) do not rewrite history.
+    fn set_outbound(&self, label: &str) {
+        let mut detail = lock(&self.detail);
+        if detail.outbound.is_none() {
+            detail.outbound = Some(label.to_owned());
+        }
+    }
+
+    fn has_outbound(&self) -> bool {
+        lock(&self.detail).outbound.is_some()
+    }
+
+    fn add_uplink(&self, bytes: usize) {
+        self.uplink.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn add_downlink(&self, bytes: usize) {
+        self.downlink.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 }
 
@@ -127,28 +175,25 @@ impl ConnectionLog {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, LogState> {
-        self.state.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
     pub(crate) fn open(
         &self,
         process_name: Option<String>,
         pid: Option<u32>,
     ) -> Arc<ConnectionRecord> {
-        let mut state = self.lock();
+        let mut state = lock(&self.state);
         let record = Arc::new(ConnectionRecord {
             id: state.next_id,
-            started_at: iso_utc_now(),
+            started_at: iso_utc(SystemTime::now()),
             started: Instant::now(),
             process_name: process_name.unwrap_or_else(|| UNKNOWN.to_owned()),
             pid,
             uplink: AtomicU64::new(0),
             downlink: AtomicU64::new(0),
+            dispatched: AtomicBool::new(false),
             detail: Mutex::new(RecordDetail {
                 target: UNKNOWN.to_owned(),
                 network: ConnectionNetwork::Tcp,
-                outbound: UNKNOWN.to_owned(),
+                outbound: None,
                 status: ConnectionStatus::Active,
                 ended_at: None,
                 duration_ms: None,
@@ -169,16 +214,33 @@ impl ConnectionLog {
         record
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(&self, record: &ConnectionRecord, status: ConnectionStatus) {
-        {
-            let mut detail = record
-                .detail
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            detail.status = status;
-            detail.ended_at = Some(iso_utc_now());
-            detail.duration_ms = Some(record.started.elapsed().as_millis() as u64);
-        }
+        self.end(record, status, None);
+        self.persist(record);
+    }
+
+    /// Marks the entry finished. `last_active` lets idle UDP flows end at
+    /// their last datagram rather than when the idle timer noticed them.
+    fn end(
+        &self,
+        record: &ConnectionRecord,
+        status: ConnectionStatus,
+        last_active: Option<Instant>,
+    ) {
+        let now = Instant::now();
+        let ended = last_active.unwrap_or(now).max(record.started);
+        let ended_at = SystemTime::now()
+            .checked_sub(now.saturating_duration_since(ended))
+            .unwrap_or_else(SystemTime::now);
+        let mut detail = lock(&record.detail);
+        detail.status = status;
+        detail.ended_at = Some(iso_utc(ended_at));
+        detail.duration_ms =
+            Some(ended.saturating_duration_since(record.started).as_millis() as u64);
+    }
+
+    fn persist(&self, record: &ConnectionRecord) {
         if let Some(writer) = &self.writer
             && let Ok(mut line) = serde_json::to_vec(&record.view())
         {
@@ -188,9 +250,17 @@ impl ConnectionLog {
         }
     }
 
+    /// Drops an entry that only stood for a SOCKS5 UDP control channel; its
+    /// datagrams are logged as separate per-destination flows.
+    fn discard(&self, record: &Arc<ConnectionRecord>) {
+        lock(&self.state)
+            .records
+            .retain(|entry| !Arc::ptr_eq(entry, record));
+    }
+
     /// Newest entries first.
     pub fn snapshot(&self) -> Vec<ConnectionLogEntry> {
-        self.lock()
+        lock(&self.state)
             .records
             .iter()
             .rev()
@@ -199,11 +269,11 @@ impl ConnectionLog {
     }
 
     pub fn clear(&self) {
-        self.lock().records.clear();
+        lock(&self.state).records.clear();
     }
 }
 
-fn write_access_log(dir: &std::path::Path, receiver: Receiver<Vec<u8>>) {
+fn write_access_log(dir: &Path, receiver: Receiver<Vec<u8>>) {
     use std::io::{Seek, SeekFrom, Write};
     let mut file: Option<std::fs::File> = None;
     while let Ok(line) = receiver.recv() {
@@ -238,223 +308,517 @@ pub(crate) enum Destination {
     Unknown,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Verdict {
-    No,
-    Maybe,
-    Yes,
+fn format_target(destination: &Destination, port: Option<u16>) -> String {
+    let host = match destination {
+        Destination::Domain(host) => host.clone(),
+        Destination::Ip(IpAddr::V4(ip)) => ip.to_string(),
+        Destination::Ip(IpAddr::V6(ip)) => format!("[{ip}]"),
+        Destination::Unknown => return UNKNOWN.to_owned(),
+    };
+    match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    }
 }
 
-struct OutboundRule {
-    when: Match,
-    label: String,
-}
-
-/// Read-only mirror of the routing table used to name the outbound that a
-/// connection is expected to take. Conditions the relay cannot evaluate
-/// locally (geosite/geoip, sniffing, DNS resolution) never guess: every
-/// candidate that may apply is reported, joined by " / ".
+/// Readable names for the core's outbound tags. Tags encode the real route
+/// (`pool/<group>/<node>/<revision>`, `pool/node-<node>/…`, `sys/direct`,
+/// `sys/reject`), so only ids are translated; nothing is guessed.
 #[derive(Default)]
-pub struct OutboundTable {
-    rules: Vec<OutboundRule>,
-    resolves_domains: bool,
-    sniffing: bool,
+pub struct OutboundLabels {
+    nodes: HashMap<u64, String>,
+    groups: HashMap<u64, String>,
 }
 
-impl OutboundTable {
-    pub(crate) fn build(
-        snapshot: &Snapshot,
-        settings: &CoreSettingsDto,
-        selected: impl Fn(core_ir::GroupId) -> Option<core_ir::NodeId>,
-    ) -> Self {
-        let node_label = |id: core_ir::NodeId| {
-            snapshot
+impl OutboundLabels {
+    pub(crate) fn build(snapshot: &Snapshot) -> Self {
+        Self {
+            nodes: snapshot
                 .nodes
                 .iter()
-                .find(|node| node.id == id)
-                .map(|node| node.display_name.as_str().to_owned())
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| format!("node-{}", id.0))
-        };
-        let rules = snapshot
-            .rules
-            .iter()
-            .filter(|rule| rule.enabled)
-            .map(|rule| OutboundRule {
-                when: rule.when.clone(),
-                label: match rule.action {
-                    Action::Direct => DIRECT_LABEL.to_owned(),
-                    Action::Reject => REJECT_LABEL.to_owned(),
-                    Action::Node(id) => node_label(id),
-                    Action::Group(id) => {
-                        let group = snapshot
-                            .groups
-                            .iter()
-                            .find(|group| group.id == id)
-                            .map(|group| group.name.as_str().to_owned())
-                            .unwrap_or_else(|| format!("group-{}", id.0));
-                        match selected(id) {
-                            Some(node) => format!("{group} → {}", node_label(node)),
-                            None => group,
-                        }
-                    }
-                },
-            })
-            .collect();
-        Self {
-            rules,
-            resolves_domains: !matches!(settings.domain_strategy, DomainStrategy::AsIs),
-            sniffing: settings.sniffing_enabled,
+                .map(|node| (node.id.0, node.display_name.as_str().to_owned()))
+                .filter(|(_, label)| !label.is_empty())
+                .collect(),
+            groups: snapshot
+                .groups
+                .iter()
+                .map(|group| (group.id.0, group.name.as_str().to_owned()))
+                .filter(|(_, label)| !label.is_empty())
+                .collect(),
         }
     }
 
-    pub(crate) fn resolve(
-        &self,
-        destination: &Destination,
-        port: Option<u16>,
-        network: ConnectionNetwork,
-    ) -> String {
-        let mut candidates: Vec<&str> = Vec::new();
-        let mut decided = false;
-        for rule in &self.rules {
-            let verdict = self.evaluate(&rule.when, destination, port, network);
-            if verdict == Verdict::No {
+    fn node(&self, id: &str) -> Option<String> {
+        let id = id.parse::<u64>().ok()?;
+        Some(
+            self.nodes
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("node-{id}")),
+        )
+    }
+
+    fn group(&self, id: &str) -> Option<String> {
+        let id = id.parse::<u64>().ok()?;
+        Some(
+            self.groups
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("group-{id}")),
+        )
+    }
+
+    pub(crate) fn label(&self, tag: &str) -> String {
+        match tag {
+            DIRECT_TAG => return DIRECT_LABEL.to_owned(),
+            REJECT_TAG => return REJECT_LABEL.to_owned(),
+            _ => {}
+        }
+        let parts = tag.split('/').collect::<Vec<_>>();
+        let label = match parts.as_slice() {
+            ["node", node] => self.node(node),
+            ["pool", owner, node, _] => match owner.strip_prefix("node-") {
+                Some(_) => self.node(node),
+                None => self
+                    .group(owner)
+                    .zip(self.node(node))
+                    .map(|(group, node)| format!("{group} → {node}")),
+            },
+            _ => None,
+        };
+        label.unwrap_or_else(|| tag.to_owned())
+    }
+}
+
+/// One routed request from the core's access log, e.g.
+/// `… from tcp:127.0.0.1:50123 accepted tcp:example.com:443 [user-socks -> pool/1/7/3]`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AccessLine<'a> {
+    pub(crate) network: ConnectionNetwork,
+    pub(crate) source_port: u16,
+    pub(crate) outbound_tag: &'a str,
+}
+
+/// Accepts only routed lines from a user inbound with a loopback source,
+/// i.e. connections the relay itself opened towards the core.
+pub(crate) fn parse_access_line(line: &str) -> Option<AccessLine<'_>> {
+    let rest = &line[line.find("from ")? + "from ".len()..];
+    let (source, rest) = rest.split_once(' ')?;
+    let rest = rest.strip_prefix("accepted ")?;
+    let detour = rest.rsplit_once(" [")?.1.split_once(']')?.0;
+    let mut parts = detour.split(' ');
+    let (inbound, separator, outbound) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || !inbound.starts_with(USER_INBOUND_PREFIX)
+        || !matches!(separator, "->" | ">>" | "==>")
+        || outbound.is_empty()
+    {
+        return None;
+    }
+    let (network, address) = match source.split_once(':') {
+        Some(("tcp", address)) => (ConnectionNetwork::Tcp, address),
+        Some(("udp", address)) => (ConnectionNetwork::Udp, address),
+        _ => (ConnectionNetwork::Tcp, source),
+    };
+    let address = address.parse::<SocketAddr>().ok()?;
+    if !address.ip().is_loopback() {
+        return None;
+    }
+    Some(AccessLine {
+        network,
+        source_port: address.port(),
+        outbound_tag: outbound,
+    })
+}
+
+/// Maps the relay's loopback source ports to the entries they belong to.
+#[derive(Default)]
+pub(crate) struct Attribution {
+    labels: RwLock<OutboundLabels>,
+    tcp: Mutex<HashMap<u16, Weak<ConnectionRecord>>>,
+    udp: Mutex<HashMap<u16, Weak<UdpAssociation>>>,
+}
+
+impl Attribution {
+    fn register_tcp(&self, port: u16, record: &Arc<ConnectionRecord>) {
+        let mut map = lock(&self.tcp);
+        if map.len() >= ATTRIBUTION_PRUNE {
+            map.retain(|_, entry| entry.upgrade().is_some_and(|entry| !entry.has_outbound()));
+        }
+        map.insert(port, Arc::downgrade(record));
+    }
+
+    fn register_udp(&self, port: u16, association: &Arc<UdpAssociation>) {
+        let mut map = lock(&self.udp);
+        if map.len() >= ATTRIBUTION_PRUNE {
+            map.retain(|_, entry| entry.strong_count() > 0);
+        }
+        map.insert(port, Arc::downgrade(association));
+    }
+
+    pub(crate) fn apply(&self, line: &str) {
+        let Some(access) = parse_access_line(line) else {
+            return;
+        };
+        let label = self
+            .labels
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .label(access.outbound_tag);
+        match access.network {
+            ConnectionNetwork::Tcp => {
+                let record = lock(&self.tcp)
+                    .get(&access.source_port)
+                    .and_then(Weak::upgrade);
+                if let Some(record) = record {
+                    record.set_outbound(&label);
+                }
+            }
+            ConnectionNetwork::Udp => {
+                let association = lock(&self.udp)
+                    .get(&access.source_port)
+                    .and_then(Weak::upgrade);
+                if let Some(association) = association {
+                    association.set_outbound(&label);
+                }
+            }
+        }
+    }
+}
+
+fn truncate_core_access(path: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_len(0))
+        .is_ok()
+}
+
+/// Reads complete lines appended since `offset` and applies them. The core
+/// appends with `O_APPEND`, so once everything has been read the file can be
+/// truncated in place; a line racing that truncation is lost and its
+/// connection keeps an unknown outbound rather than a guessed one.
+pub(crate) fn drain_core_access(
+    path: &Path,
+    mut offset: u64,
+    partial: &mut Vec<u8>,
+    attribution: &Attribution,
+) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        partial.clear();
+        return 0;
+    };
+    let Ok(length) = file.metadata().map(|meta| meta.len()) else {
+        return offset;
+    };
+    if length < offset {
+        offset = 0;
+        partial.clear();
+    }
+    if length > offset {
+        let mut chunk = Vec::new();
+        if file.seek(SeekFrom::Start(offset)).is_err()
+            || (&mut file)
+                .take((length - offset).min(CORE_ACCESS_READ_LIMIT))
+                .read_to_end(&mut chunk)
+                .is_err()
+        {
+            return offset;
+        }
+        offset += chunk.len() as u64;
+        partial.extend_from_slice(&chunk);
+        if let Some(end) = partial.iter().rposition(|byte| *byte == b'\n') {
+            for line in partial[..end].split(|byte| *byte == b'\n') {
+                if let Ok(text) = std::str::from_utf8(line) {
+                    attribution.apply(text.trim_end_matches('\r'));
+                }
+            }
+            partial.drain(..=end);
+        }
+        if partial.len() > CORE_ACCESS_LINE_LIMIT {
+            partial.clear();
+        }
+    }
+    if offset >= CORE_ACCESS_TRUNCATE && offset == length && partial.is_empty() {
+        drop(file);
+        if truncate_core_access(path) {
+            offset = 0;
+        }
+    }
+    offset
+}
+
+fn tail_core_access(path: &Path, context: &RelayContext, stop: &AtomicBool) {
+    truncate_core_access(path);
+    let mut offset = 0;
+    let mut partial = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(CORE_ACCESS_POLL);
+        offset = drain_core_access(path, offset, &mut partial, &context.attribution);
+    }
+    truncate_core_access(path);
+}
+
+/// State shared by every relayed connection.
+pub(crate) struct RelayContext {
+    log: ConnectionLog,
+    attribution: Attribution,
+    attributing: AtomicBool,
+}
+
+impl RelayContext {
+    pub(crate) fn new(log_dir: Option<PathBuf>, attributing: bool) -> Self {
+        Self {
+            log: ConnectionLog::new(log_dir),
+            attribution: Attribution::default(),
+            attributing: AtomicBool::new(attributing),
+        }
+    }
+
+    fn attributing(&self) -> bool {
+        self.attributing.load(Ordering::Relaxed)
+    }
+
+    /// Gives the core access line of a finished connection a short grace
+    /// period so the persisted entry names the real outbound.
+    async fn await_outbound(&self, ready: impl Fn() -> bool) {
+        if !self.attributing() {
+            return;
+        }
+        let deadline = Instant::now() + OUTBOUND_GRACE;
+        while !ready() && Instant::now() < deadline {
+            tokio::time::sleep(OUTBOUND_POLL).await;
+        }
+    }
+}
+
+struct UdpFlow {
+    record: Arc<ConnectionRecord>,
+    last_active: Instant,
+}
+
+/// One SOCKS5 UDP association: datagrams are relayed between a relay-owned
+/// client-facing socket and a loopback socket towards the core's UDP port.
+/// The core routes the whole association once, so its access line (keyed by
+/// the loopback socket's port) names the outbound for every flow in it.
+pub(crate) struct UdpAssociation {
+    context: Arc<RelayContext>,
+    process_name: String,
+    pid: Option<u32>,
+    peer_ip: IpAddr,
+    outbound: Mutex<Option<String>>,
+    flows: Mutex<HashMap<String, UdpFlow>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UdpSockets {
+    client: UdpSocket,
+    core: UdpSocket,
+}
+
+impl UdpAssociation {
+    fn set_outbound(&self, label: &str) {
+        {
+            let mut outbound = lock(&self.outbound);
+            if outbound.is_some() {
+                return;
+            }
+            *outbound = Some(label.to_owned());
+        }
+        for flow in lock(&self.flows).values() {
+            flow.record.set_outbound(label);
+        }
+    }
+
+    fn flow(&self, target: String) -> Arc<ConnectionRecord> {
+        let now = Instant::now();
+        let mut flows = lock(&self.flows);
+        if let Some(flow) = flows.get_mut(&target) {
+            flow.last_active = now;
+            return flow.record.clone();
+        }
+        if flows.len() >= UDP_FLOW_LIMIT
+            && let Some(oldest) = flows
+                .iter()
+                .min_by_key(|(_, flow)| flow.last_active)
+                .map(|(key, _)| key.clone())
+            && let Some(evicted) = flows.remove(&oldest)
+        {
+            self.context.log.end(
+                &evicted.record,
+                ConnectionStatus::Closed,
+                Some(evicted.last_active),
+            );
+            self.context.log.persist(&evicted.record);
+        }
+        let record = self
+            .context
+            .log
+            .open(Some(self.process_name.clone()), self.pid);
+        record.describe(target.clone(), ConnectionNetwork::Udp);
+        record.dispatched.store(true, Ordering::Relaxed);
+        if let Some(label) = lock(&self.outbound).as_deref() {
+            record.set_outbound(label);
+        }
+        flows.insert(
+            target,
+            UdpFlow {
+                record: record.clone(),
+                last_active: now,
+            },
+        );
+        record
+    }
+
+    fn expire_idle(&self) {
+        let now = Instant::now();
+        let expired = {
+            let mut flows = lock(&self.flows);
+            let idle = flows
+                .iter()
+                .filter(|(_, flow)| {
+                    now.saturating_duration_since(flow.last_active) >= UDP_FLOW_IDLE
+                })
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            idle.into_iter()
+                .filter_map(|key| flows.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for flow in expired {
+            self.context.log.end(
+                &flow.record,
+                ConnectionStatus::Closed,
+                Some(flow.last_active),
+            );
+            self.context.log.persist(&flow.record);
+        }
+    }
+
+    /// Relays datagrams in both directions until aborted; the downstream
+    /// half and the idle sweep run as child tasks tied to this future.
+    async fn pump(self: Arc<Self>, sockets: UdpSockets) -> io::Result<()> {
+        let sockets = Arc::new(sockets);
+        let client_address = Arc::new(Mutex::new(None::<SocketAddr>));
+        let downstream = tokio::spawn(
+            self.clone()
+                .downstream(sockets.clone(), client_address.clone()),
+        );
+        let sweeper = {
+            let association = self.clone();
+            tokio::spawn(async move {
+                let mut expiry = tokio::time::interval(UDP_EXPIRE_TICK);
+                loop {
+                    expiry.tick().await;
+                    association.expire_idle();
+                }
+            })
+        };
+        let _children = AbortOnDrop(vec![downstream.abort_handle(), sweeper.abort_handle()]);
+        let mut up = vec![0u8; UDP_DATAGRAM_MAX];
+        loop {
+            let (size, source) = match sockets.client.recv_from(&mut up).await {
+                Ok(received) => received,
+                // An ICMP unreachable for an earlier send surfaces here on Windows.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(error) => return Err(error),
+            };
+            // RFC 1928: only the client that opened the association may use it.
+            if source.ip() != self.peer_ip {
                 continue;
             }
-            if !candidates.contains(&rule.label.as_str()) {
-                candidates.push(&rule.label);
-            }
-            if verdict == Verdict::Yes {
-                decided = true;
-                break;
-            }
+            let Some((target, header)) = parse_udp_header(&up[..size]) else {
+                continue;
+            };
+            *lock(&client_address) = Some(source);
+            self.flow(target).add_uplink(size - header);
+            let _ = sockets.core.send(&up[..size]).await;
         }
-        if !decided && !candidates.contains(&REJECT_LABEL) {
-            candidates.push(REJECT_LABEL);
-        }
-        candidates.join(" / ")
     }
 
-    fn evaluate(
-        &self,
-        when: &Match,
-        destination: &Destination,
-        port: Option<u16>,
-        network: ConnectionNetwork,
-    ) -> Verdict {
-        let mut verdict = Verdict::Yes;
-        if !when.domains.is_empty() {
-            verdict = verdict.min(match destination {
-                Destination::Domain(host) => {
-                    if when.domains.iter().any(|item| domain_matches(item, host)) {
-                        Verdict::Yes
-                    } else if when
-                        .domains
-                        .iter()
-                        .any(|item| matches!(item, DomainMatch::GeoSite(_)))
-                    {
-                        Verdict::Maybe
-                    } else {
-                        Verdict::No
-                    }
-                }
-                Destination::Ip(_) if self.sniffing => Verdict::Maybe,
-                Destination::Ip(_) => Verdict::No,
-                Destination::Unknown => Verdict::Maybe,
-            });
-        }
-        if !when.ips.is_empty() {
-            verdict = verdict.min(match destination {
-                Destination::Ip(ip) => {
-                    if when.ips.iter().any(|item| match item {
-                        IpMatch::Cidr(cidr) => cidr_contains(cidr, *ip),
-                        IpMatch::GeoIp(_) => false,
-                    }) {
-                        Verdict::Yes
-                    } else if when
-                        .ips
-                        .iter()
-                        .any(|item| matches!(item, IpMatch::GeoIp(_)))
-                    {
-                        Verdict::Maybe
-                    } else {
-                        Verdict::No
-                    }
-                }
-                Destination::Domain(_) if self.resolves_domains => Verdict::Maybe,
-                Destination::Domain(_) => Verdict::No,
-                Destination::Unknown => Verdict::Maybe,
-            });
-        }
-        if !when.ports.is_empty() {
-            verdict = verdict.min(match port {
-                Some(port) => {
-                    if when
-                        .ports
-                        .iter()
-                        .any(|range| (range.first()..=range.last()).contains(&port))
-                    {
-                        Verdict::Yes
-                    } else {
-                        Verdict::No
-                    }
-                }
-                None => Verdict::Maybe,
-            });
-        }
-        if !when.networks.is_empty() {
-            let network = match network {
-                ConnectionNetwork::Tcp => Network::Tcp,
-                ConnectionNetwork::Udp => Network::Udp,
+    async fn downstream(
+        self: Arc<Self>,
+        sockets: Arc<UdpSockets>,
+        client_address: Arc<Mutex<Option<SocketAddr>>>,
+    ) -> io::Result<()> {
+        let mut down = vec![0u8; UDP_DATAGRAM_MAX];
+        loop {
+            let size = match sockets.core.recv(&mut down).await {
+                Ok(size) => size,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(error) => return Err(error),
             };
-            if !when.networks.contains(&network) {
-                verdict = Verdict::No;
+            let Some(client) = *lock(&client_address) else {
+                continue;
+            };
+            let Some((target, header)) = parse_udp_header(&down[..size]) else {
+                continue;
+            };
+            self.flow(target).add_downlink(size - header);
+            let _ = sockets.client.send_to(&down[..size], client).await;
+        }
+    }
+
+    async fn finish(&self, status: ConnectionStatus) {
+        let flows = lock(&self.flows)
+            .drain()
+            .map(|(_, flow)| flow)
+            .collect::<Vec<_>>();
+        for flow in &flows {
+            self.context
+                .log
+                .end(&flow.record, status, Some(flow.last_active));
+        }
+        if !flows.is_empty() {
+            self.context
+                .await_outbound(|| lock(&self.outbound).is_some())
+                .await;
+        }
+        let outbound = lock(&self.outbound).clone();
+        for flow in &flows {
+            if let Some(label) = outbound.as_deref() {
+                flow.record.set_outbound(label);
             }
+            self.context.log.persist(&flow.record);
         }
-        if !when.sniff.is_empty() {
-            verdict = verdict.min(Verdict::Maybe);
-        }
-        verdict
     }
 }
 
-fn domain_matches(rule: &DomainMatch, host: &str) -> bool {
-    match rule {
-        DomainMatch::Exact(value) => host.eq_ignore_ascii_case(value),
-        DomainMatch::Suffix(value) => {
-            let value = value.to_ascii_lowercase();
-            host == value
-                || host
-                    .strip_suffix(value.as_str())
-                    .is_some_and(|prefix| prefix.ends_with('.'))
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
         }
-        DomainMatch::Keyword(value) => host.contains(value.to_ascii_lowercase().as_str()),
-        DomainMatch::GeoSite(_) => false,
     }
 }
 
-fn cidr_contains(cidr: &IpCidr, ip: IpAddr) -> bool {
-    match (cidr.network(), ip) {
-        (IpAddr::V4(network), IpAddr::V4(ip)) => {
-            let bits = u32::from(cidr.prefix_len());
-            let mask = if bits == 0 {
-                0
-            } else {
-                u32::MAX << (32 - bits)
-            };
-            u32::from(network) & mask == u32::from(ip) & mask
-        }
-        (IpAddr::V6(network), IpAddr::V6(ip)) => {
-            let bits = u32::from(cidr.prefix_len());
-            let mask = if bits == 0 {
-                0
-            } else {
-                u128::MAX << (128 - bits)
-            };
-            u128::from(network) & mask == u128::from(ip) & mask
-        }
-        _ => false,
+/// Parses the RFC 1928 UDP request header; fragments are not supported.
+pub(crate) fn parse_udp_header(datagram: &[u8]) -> Option<(String, usize)> {
+    if datagram.len() < 4 || datagram[..3] != [0, 0, 0] {
+        return None;
     }
+    let (destination, start) = match datagram[3] {
+        0x01 => {
+            let octets: [u8; 4] = datagram.get(4..8)?.try_into().ok()?;
+            (Destination::Ip(IpAddr::from(octets)), 8)
+        }
+        0x04 => {
+            let octets: [u8; 16] = datagram.get(4..20)?.try_into().ok()?;
+            (Destination::Ip(IpAddr::from(octets)), 20)
+        }
+        0x03 => {
+            let length = usize::from(*datagram.get(4)?);
+            let name = datagram.get(5..5 + length)?;
+            (host_destination(&String::from_utf8_lossy(name)), 5 + length)
+        }
+        _ => return None,
+    };
+    let port = datagram.get(start..start + 2)?;
+    let port = u16::from_be_bytes([port[0], port[1]]);
+    Some((format_target(&destination, Some(port)), start + 2))
 }
 
 struct ActiveListener {
@@ -464,31 +828,57 @@ struct ActiveListener {
 
 /// Owns the external business listeners while the core is running.
 pub struct ConnectionRelay {
-    log: Arc<ConnectionLog>,
-    outbounds: Arc<RwLock<OutboundTable>>,
+    context: Arc<RelayContext>,
+    core_access: Option<PathBuf>,
+    tail_stop: Arc<AtomicBool>,
     inner_ports: Mutex<HashMap<u16, u16>>,
     listeners: Mutex<HashMap<SocketAddr, ActiveListener>>,
 }
 
 impl ConnectionRelay {
+    /// With a log directory the relay also persists `access.jsonl` and tails
+    /// the core's access log there to attribute outbounds.
     pub fn new(log_dir: Option<PathBuf>) -> Arc<Self> {
+        let context = Arc::new(RelayContext::new(log_dir.clone(), false));
+        let tail_stop = Arc::new(AtomicBool::new(false));
+        let core_access = log_dir.and_then(|dir| {
+            std::fs::create_dir_all(&dir).ok()?;
+            let path = dir.join(CORE_ACCESS_LOG);
+            let (thread_path, thread_context, stop) =
+                (path.clone(), context.clone(), tail_stop.clone());
+            std::thread::Builder::new()
+                .name("pcryoxy-core-access".to_owned())
+                .spawn(move || tail_core_access(&thread_path, &thread_context, &stop))
+                .ok()?;
+            context.attributing.store(true, Ordering::Relaxed);
+            Some(path)
+        });
         Arc::new(Self {
-            log: Arc::new(ConnectionLog::new(log_dir)),
-            outbounds: Arc::new(RwLock::new(OutboundTable::default())),
+            context,
+            core_access,
+            tail_stop,
             inner_ports: Mutex::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn log(&self) -> &ConnectionLog {
-        &self.log
+        &self.context.log
     }
 
-    pub(crate) fn set_outbounds(&self, table: OutboundTable) {
+    /// Where the core must append its access log so outbounds can be
+    /// attributed; `None` when attribution is unavailable.
+    pub fn core_access_log(&self) -> Option<&Path> {
+        self.core_access.as_deref()
+    }
+
+    pub(crate) fn set_labels(&self, labels: OutboundLabels) {
         *self
-            .outbounds
+            .context
+            .attribution
+            .labels
             .write()
-            .unwrap_or_else(|error| error.into_inner()) = table;
+            .unwrap_or_else(|error| error.into_inner()) = labels;
     }
 
     /// Stable internal core port for a user-facing port. Allocated once from
@@ -587,12 +977,7 @@ impl ConnectionRelay {
                 continue;
             };
             let inner = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), inner_port);
-            let task = runtime.spawn(accept_loop(
-                listener,
-                inner,
-                self.log.clone(),
-                self.outbounds.clone(),
-            ));
+            let task = runtime.spawn(accept_loop(listener, inner, self.context.clone()));
             listeners.insert(address, ActiveListener { inner_port, task });
         }
         healthy
@@ -612,6 +997,7 @@ impl ConnectionRelay {
 impl Drop for ConnectionRelay {
     fn drop(&mut self) {
         self.stop();
+        self.tail_stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -650,34 +1036,29 @@ fn bind_listener(address: SocketAddr) -> Option<std::net::TcpListener> {
     None
 }
 
-async fn accept_loop(
-    listener: TcpListener,
-    inner: SocketAddr,
-    log: Arc<ConnectionLog>,
-    outbounds: Arc<RwLock<OutboundTable>>,
-) {
+async fn accept_loop(listener: TcpListener, inner: SocketAddr, context: Arc<RelayContext>) {
     loop {
         match listener.accept().await {
             Ok((client, peer)) => {
-                tokio::spawn(relay_connection(
-                    client,
-                    peer,
-                    inner,
-                    log.clone(),
-                    outbounds.clone(),
-                ));
+                tokio::spawn(relay_connection(client, peer, inner, context.clone()));
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     }
 }
 
+enum Outcome {
+    Closed,
+    Rejected,
+    /// A SOCKS5 UDP association; its flows were logged separately.
+    Associated,
+}
+
 pub(crate) async fn relay_connection(
     client: TcpStream,
     peer: SocketAddr,
     inner: SocketAddr,
-    log: Arc<ConnectionLog>,
-    outbounds: Arc<RwLock<OutboundTable>>,
+    context: Arc<RelayContext>,
 ) {
     let local = client.local_addr().ok();
     let (process_name, pid) = match local {
@@ -686,12 +1067,17 @@ pub(crate) async fn relay_connection(
             .unwrap_or((None, None)),
         None => (None, None),
     };
-    let record = log.open(process_name, pid);
-    let status = match forward(client, peer, local, inner, &record, &outbounds).await {
-        Ok(true) => ConnectionStatus::Closed,
-        Ok(false) | Err(_) => ConnectionStatus::Error,
+    let record = context.log.open(process_name, pid);
+    let status = match forward(client, peer, local, inner, &record, &context).await {
+        Ok(Outcome::Associated) => return,
+        Ok(Outcome::Closed) => ConnectionStatus::Closed,
+        Ok(Outcome::Rejected) | Err(_) => ConnectionStatus::Error,
     };
-    log.finish(&record, status);
+    context.log.end(&record, status, None);
+    if record.dispatched.load(Ordering::Relaxed) {
+        context.await_outbound(|| record.has_outbound()).await;
+    }
+    context.log.persist(&record);
 }
 
 async fn forward(
@@ -700,8 +1086,8 @@ async fn forward(
     local: Option<SocketAddr>,
     inner: SocketAddr,
     record: &Arc<ConnectionRecord>,
-    outbounds: &RwLock<OutboundTable>,
-) -> io::Result<bool> {
+    context: &Arc<RelayContext>,
+) -> io::Result<Outcome> {
     let _ = client.set_nodelay(true);
     let mut client = Counted {
         inner: client,
@@ -709,27 +1095,56 @@ async fn forward(
     };
     let mut upstream = TcpStream::connect(inner).await?;
     let _ = upstream.set_nodelay(true);
-    let reply_ip = match local {
-        Some(SocketAddr::V4(local)) if !peer.ip().is_loopback() => Some(*local.ip()),
-        _ => None,
-    };
+    if let Ok(source) = upstream.local_addr() {
+        context.attribution.register_tcp(source.port(), record);
+    }
+    let udp_bind = local.map(|local| local.ip());
     let handshake = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        handshake(&mut client, &mut upstream, reply_ip),
+        handshake(&mut client, &mut upstream, udp_bind),
     )
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-    let outbound = if handshake.rejected {
-        REJECT_LABEL.to_owned()
-    } else {
-        outbounds
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .resolve(&handshake.destination, handshake.port, handshake.network)
-    };
-    record.describe(handshake.target(), handshake.network, outbound);
+    record.describe(handshake.target(), handshake.network);
+    if handshake.rejected {
+        // Refused by the proxy itself (authentication or request), so no
+        // outbound was ever selected.
+        record.set_outbound(REJECT_LABEL);
+        tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+        return Ok(Outcome::Rejected);
+    }
+    if let Some(sockets) = handshake.udp {
+        let association = Arc::new(UdpAssociation {
+            context: context.clone(),
+            process_name: record.process_name.clone(),
+            pid: record.pid,
+            peer_ip: peer.ip(),
+            outbound: Mutex::new(None),
+            flows: Mutex::new(HashMap::new()),
+        });
+        if let Ok(source) = sockets.core.local_addr() {
+            context
+                .attribution
+                .register_udp(source.port(), &association);
+        }
+        context.log.discard(record);
+        let pump = tokio::spawn(association.clone().pump(sockets));
+        let result = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        pump.abort();
+        let _ = pump.await;
+        association
+            .finish(match result {
+                Ok(_) => ConnectionStatus::Closed,
+                Err(_) => ConnectionStatus::Error,
+            })
+            .await;
+        return Ok(Outcome::Associated);
+    }
+    if handshake.destination != Destination::Unknown {
+        record.dispatched.store(true, Ordering::Relaxed);
+    }
     tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-    Ok(!handshake.rejected)
+    Ok(Outcome::Closed)
 }
 
 #[derive(Debug)]
@@ -738,6 +1153,7 @@ pub(crate) struct Handshake {
     pub(crate) port: Option<u16>,
     pub(crate) network: ConnectionNetwork,
     pub(crate) rejected: bool,
+    pub(crate) udp: Option<UdpSockets>,
 }
 
 impl Handshake {
@@ -747,30 +1163,23 @@ impl Handshake {
             port: None,
             network: ConnectionNetwork::Tcp,
             rejected: false,
+            udp: None,
         }
     }
 
     pub(crate) fn target(&self) -> String {
-        let host = match &self.destination {
-            Destination::Domain(host) => host.clone(),
-            Destination::Ip(IpAddr::V4(ip)) => ip.to_string(),
-            Destination::Ip(IpAddr::V6(ip)) => format!("[{ip}]"),
-            Destination::Unknown => return UNKNOWN.to_owned(),
-        };
-        match self.port {
-            Some(port) => format!("{host}:{port}"),
-            None => host,
-        }
+        format_target(&self.destination, self.port)
     }
 }
 
 /// Forwards the proxy handshake byte-for-byte while extracting the target.
-/// `reply_ip` replaces a loopback/unspecified UDP relay address in a SOCKS5
-/// reply so LAN clients are told an address they can actually reach.
+/// A successful SOCKS5 UDP ASSOCIATE is rebound onto relay-owned sockets on
+/// `udp_bind` (the address the client reached the relay on), so datagrams
+/// are observed too and LAN clients get an address they can reach.
 pub(crate) async fn handshake<C, U>(
     client: &mut C,
     upstream: &mut U,
-    reply_ip: Option<Ipv4Addr>,
+    udp_bind: Option<IpAddr>,
 ) -> io::Result<Handshake>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -781,7 +1190,7 @@ where
         return Ok(Handshake::unknown());
     }
     match first[0] {
-        0x05 => socks5(client, upstream, reply_ip).await,
+        0x05 => socks5(client, upstream, udp_bind).await,
         0x04 => socks4(client, upstream).await,
         byte if byte.is_ascii_uppercase() => http(client, upstream, byte).await,
         byte => {
@@ -794,7 +1203,7 @@ where
 async fn socks5<C, U>(
     client: &mut C,
     upstream: &mut U,
-    reply_ip: Option<Ipv4Addr>,
+    udp_bind: Option<IpAddr>,
 ) -> io::Result<Handshake>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -861,18 +1270,26 @@ where
     let mut reply_head = [0u8; 4];
     upstream.read_exact(&mut reply_head).await?;
     let mut reply = reply_head.to_vec();
-    read_socks5_address(upstream, reply_head[3], &mut reply).await?;
+    let bound = read_socks5_address(upstream, reply_head[3], &mut reply).await?;
     let mut bound_port = [0u8; 2];
     upstream.read_exact(&mut bound_port).await?;
     reply.extend_from_slice(&bound_port);
+    let mut udp = None;
     if network == ConnectionNetwork::Udp
         && reply_head[1] == 0
-        && reply_head[3] == 0x01
-        && let Some(ip) = reply_ip
+        && let (Some(bind), Destination::Ip(core_ip)) = (udp_bind, bound)
     {
-        let bound = Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
-        if bound.is_loopback() || bound.is_unspecified() {
-            reply[4..8].copy_from_slice(&ip.octets());
+        let core_ip = match core_ip {
+            IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        };
+        let core = SocketAddr::new(core_ip, u16::from_be_bytes(bound_port));
+        // Without relay sockets the core's own reply is passed through and
+        // the datagrams simply bypass observation.
+        if let Ok((sockets, relay)) = bind_udp(bind, core).await {
+            reply = socks5_reply(relay);
+            udp = Some(sockets);
         }
     }
     client.write_all(&reply).await?;
@@ -881,7 +1298,42 @@ where
         port: Some(u16::from_be_bytes(port)),
         network,
         rejected: reply_head[1] != 0,
+        udp,
     })
+}
+
+async fn bind_udp(bind: IpAddr, core: SocketAddr) -> io::Result<(UdpSockets, SocketAddr)> {
+    let client = UdpSocket::bind(SocketAddr::new(bind, 0)).await?;
+    let loopback: IpAddr = match core {
+        SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+        SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+    };
+    let core_socket = UdpSocket::bind(SocketAddr::new(loopback, 0)).await?;
+    core_socket.connect(core).await?;
+    let relay = client.local_addr()?;
+    Ok((
+        UdpSockets {
+            client,
+            core: core_socket,
+        },
+        relay,
+    ))
+}
+
+fn socks5_reply(bound: SocketAddr) -> Vec<u8> {
+    let mut reply = vec![0x05, 0x00, 0x00];
+    match bound.ip() {
+        IpAddr::V4(ip) => {
+            reply.push(0x01);
+            reply.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            reply.push(0x04);
+            reply.extend_from_slice(&ip.octets());
+        }
+    }
+    reply.extend_from_slice(&bound.port().to_be_bytes());
+    reply
 }
 
 async fn read_socks5_address<R: AsyncRead + Unpin>(
@@ -944,6 +1396,7 @@ where
         port: Some(port),
         network: ConnectionNetwork::Tcp,
         rejected: reply[1] != 0x5a,
+        udp: None,
     })
 }
 
@@ -982,6 +1435,7 @@ where
         port,
         network: ConnectionNetwork::Tcp,
         rejected: false,
+        udp: None,
     })
 }
 
@@ -1248,7 +1702,6 @@ mod process {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_ir::PortRange;
 
     fn n(value: &str) -> u64 {
         value.parse().unwrap()
@@ -1261,53 +1714,30 @@ mod tests {
             .unwrap()
     }
 
-    fn rule(when: Match, label: &str) -> OutboundRule {
-        OutboundRule {
-            when,
-            label: label.to_owned(),
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pcryoxy-relay-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn fixture_labels() -> OutboundLabels {
+        OutboundLabels {
+            nodes: HashMap::from([(7, "Oracle-PHX".to_owned())]),
+            groups: HashMap::from([(1, "Auto".to_owned())]),
         }
     }
 
-    fn fixture_table() -> OutboundTable {
-        OutboundTable {
-            rules: vec![
-                rule(
-                    Match {
-                        domains: vec![DomainMatch::Suffix("example.com".into())],
-                        ..Match::default()
-                    },
-                    "Node-A",
-                ),
-                rule(
-                    Match {
-                        ips: vec![IpMatch::Cidr(
-                            IpCidr::new(Ipv4Addr::new(203, 0, 113, 0).into(), 24)
-                                .ok()
-                                .unwrap(),
-                        )],
-                        ports: vec![PortRange::new(80, 80).ok().unwrap()],
-                        ..Match::default()
-                    },
-                    DIRECT_LABEL,
-                ),
-                rule(
-                    Match {
-                        domains: vec![DomainMatch::GeoSite("cn".into())],
-                        ..Match::default()
-                    },
-                    DIRECT_LABEL,
-                ),
-                rule(
-                    Match {
-                        networks: vec![Network::Tcp],
-                        ..Match::default()
-                    },
-                    "Auto → Node-B",
-                ),
-            ],
-            resolves_domains: false,
-            sniffing: false,
-        }
+    fn context(log_dir: Option<PathBuf>) -> Arc<RelayContext> {
+        let context = Arc::new(RelayContext::new(log_dir, true));
+        *context.attribution.labels.write().unwrap() = fixture_labels();
+        context
     }
 
     async fn wait_for_finish(log: &ConnectionLog) -> ConnectionLogEntry {
@@ -1322,31 +1752,47 @@ mod tests {
         panic!("connection did not finish");
     }
 
+    async fn wait_all_finished(log: &ConnectionLog, count: usize) -> Vec<ConnectionLogEntry> {
+        for _ in 0..300 {
+            let entries = log.snapshot();
+            if entries.len() == count
+                && entries
+                    .iter()
+                    .all(|entry| entry.status != ConnectionStatus::Active)
+            {
+                return entries;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let targets = log
+            .snapshot()
+            .into_iter()
+            .map(|entry| entry.target)
+            .collect::<Vec<_>>();
+        panic!("connections did not finish: {targets:?}");
+    }
+
     /// Accepts one client on a front listener and relays it to `inner`.
-    async fn front(log: Arc<ConnectionLog>, inner: SocketAddr, table: OutboundTable) -> SocketAddr {
+    async fn front(context: Arc<RelayContext>, inner: SocketAddr) -> SocketAddr {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let outbounds = Arc::new(RwLock::new(table));
         tokio::spawn(async move {
             let (client, peer) = listener.accept().await.unwrap();
-            relay_connection(client, peer, inner, log, outbounds).await;
+            relay_connection(client, peer, inner, context).await;
         });
         address
     }
 
     #[test]
     fn socks5_lifecycle_counts_exact_bytes_and_never_logs_credentials() {
-        let dir = std::env::temp_dir().join(format!(
-            "pcryoxy-relay-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = temp_dir("socks5");
         runtime().block_on(async {
+            let context = context(Some(dir.clone()));
             let inner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let inner_address = inner.local_addr().unwrap();
+            let core = context.clone();
             let server = tokio::spawn(async move {
-                let (mut stream, _) = inner.accept().await.unwrap();
+                let (mut stream, relay_source) = inner.accept().await.unwrap();
                 let mut greeting = [0u8; 3];
                 stream.read_exact(&mut greeting).await.unwrap();
                 assert_eq!(greeting, [5, 1, 2]);
@@ -1358,6 +1804,12 @@ mod tests {
                 let mut request = [0u8; 18];
                 stream.read_exact(&mut request).await.unwrap();
                 assert_eq!(&request[5..16], b"example.com");
+                // What the core writes to its access log once it routed the request.
+                core.attribution.apply(&format!(
+                    "2026/11/29 23:06:52.577270 from tcp:127.0.0.1:{} accepted \
+                     tcp:example.com:443 [user-socks -> pool/1/7/3] email: user",
+                    relay_source.port()
+                ));
                 stream
                     .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
                     .await
@@ -1370,8 +1822,8 @@ mod tests {
                 let mut rest = Vec::new();
                 stream.read_to_end(&mut rest).await.unwrap();
             });
-            let log = Arc::new(ConnectionLog::new(Some(dir.clone())));
-            let address = front(log.clone(), inner_address, fixture_table()).await;
+            let log = &context.log;
+            let address = front(context.clone(), inner_address).await;
             let mut client = TcpStream::connect(address).await.unwrap();
             client.write_all(&[5, 1, 2]).await.unwrap();
             let mut choice = [0u8; 2];
@@ -1404,11 +1856,11 @@ mod tests {
             client.read_to_end(&mut tail).await.unwrap();
             server.await.unwrap();
 
-            let entry = wait_for_finish(&log).await;
+            let entry = wait_for_finish(log).await;
             assert_eq!(entry.status, ConnectionStatus::Closed);
             assert_eq!(entry.target, "example.com:443");
             assert_eq!(entry.network, ConnectionNetwork::Tcp);
-            assert_eq!(entry.outbound, "Node-A");
+            assert_eq!(entry.outbound, "Auto → Oracle-PHX");
             assert_eq!(n(&entry.uplink_bytes), 3 + 18 + 18 + 5);
             assert_eq!(n(&entry.downlink_bytes), 2 + 2 + 10 + 7);
             assert!(n(&entry.duration_ms) >= 40, "{}", n(&entry.duration_ms));
@@ -1435,6 +1887,7 @@ mod tests {
             let line: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
             assert_eq!(line["target"], "example.com:443");
             assert_eq!(line["status"], "closed");
+            assert_eq!(line["outbound"], "Auto → Oracle-PHX");
             assert!(!written.contains("s3cret-pass") && !written.contains("user\""));
         });
         let _ = std::fs::remove_dir_all(&dir);
@@ -1451,17 +1904,19 @@ mod tests {
                 stream.read_exact(&mut greeting).await.unwrap();
                 // Drop without answering: the handshake cannot complete.
             });
-            let log = Arc::new(ConnectionLog::new(None));
-            let address = front(log.clone(), inner_address, fixture_table()).await;
+            let context = context(None);
+            let log = &context.log;
+            let address = front(context.clone(), inner_address).await;
             let mut client = TcpStream::connect(address).await.unwrap();
             client.write_all(&[5, 1, 0]).await.unwrap();
             let mut rest = Vec::new();
             let _ = client.read_to_end(&mut rest).await;
-            let entry = wait_for_finish(&log).await;
+            let entry = wait_for_finish(log).await;
             assert_eq!(entry.status, ConnectionStatus::Error);
             assert_eq!(n(&entry.uplink_bytes), 3);
             assert_eq!(n(&entry.downlink_bytes), 0);
             assert_eq!(entry.target, UNKNOWN);
+            assert_eq!(entry.outbound, UNKNOWN);
         });
     }
 
@@ -1493,46 +1948,251 @@ mod tests {
                 port,
                 network: ConnectionNetwork::Tcp,
                 rejected: false,
+                udp: None,
             };
             assert_eq!(handshake.target(), expected);
         }
     }
 
     #[test]
-    fn outbound_names_follow_rules_and_never_guess_unresolvable_matches() {
-        let table = fixture_table();
-        let tcp = ConnectionNetwork::Tcp;
-        let domain = |host: &str| Destination::Domain(host.into());
-        assert_eq!(
-            table.resolve(&domain("www.example.com"), Some(443), tcp),
-            "Node-A"
-        );
-        assert_eq!(
-            table.resolve(
-                &Destination::Ip(Ipv4Addr::new(203, 0, 113, 7).into()),
-                Some(80),
-                tcp
+    fn udp_association_logs_each_destination_with_payload_bytes_and_core_outbound() {
+        runtime().block_on(async {
+            let context = context(None);
+            let core_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let core_udp_port = core_udp.local_addr().unwrap().port();
+            let inner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let inner_address = inner.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = inner.accept().await.unwrap();
+                let mut greeting = [0u8; 3];
+                stream.read_exact(&mut greeting).await.unwrap();
+                stream.write_all(&[5, 0]).await.unwrap();
+                let mut request = [0u8; 10];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(request[1], 3);
+                // An unspecified bound address means "same host as the TCP peer".
+                let mut reply = vec![5, 0, 0, 1, 0, 0, 0, 0];
+                reply.extend_from_slice(&core_udp_port.to_be_bytes());
+                stream.write_all(&reply).await.unwrap();
+                let mut rest = Vec::new();
+                let _ = stream.read_to_end(&mut rest).await;
+            });
+            let core = context.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 2048];
+                let mut attributed = false;
+                loop {
+                    let (size, from) = core_udp.recv_from(&mut buffer).await.unwrap();
+                    if !attributed {
+                        // The core logs one line per association, keyed by its source socket.
+                        core.attribution.apply(&format!(
+                            "2026/11/29 00:00:00.000000 from udp:127.0.0.1:{} accepted \
+                             udp:198.51.100.7:53 [user-socks -> sys/direct]",
+                            from.port()
+                        ));
+                        attributed = true;
+                    }
+                    let (_, header) = parse_udp_header(&buffer[..size]).unwrap();
+                    let mut answer = buffer[..header].to_vec();
+                    answer.extend_from_slice(b"pong!!");
+                    core_udp.send_to(&answer, from).await.unwrap();
+                }
+            });
+            let address = front(context.clone(), inner_address).await;
+            let mut control = TcpStream::connect(address).await.unwrap();
+            control.write_all(&[5, 1, 0]).await.unwrap();
+            let mut choice = [0u8; 2];
+            control.read_exact(&mut choice).await.unwrap();
+            control
+                .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut reply = [0u8; 10];
+            control.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[..4], [5, 0, 0, 1]);
+            let relay = SocketAddr::new(
+                Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]).into(),
+                u16::from_be_bytes([reply[8], reply[9]]),
+            );
+            assert!(relay.ip().is_loopback());
+            assert_ne!(relay.port(), core_udp_port);
+
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let ip_header = [0u8, 0, 0, 1, 198, 51, 100, 7, 0, 53];
+            let mut domain_header = vec![0u8, 0, 0, 3, 11];
+            domain_header.extend_from_slice(b"dns.example");
+            domain_header.extend_from_slice(&5353u16.to_be_bytes());
+            let mut answer = vec![0u8; 2048];
+            for (header, payload) in [
+                (&ip_header[..], &b"ping"[..]),
+                (&domain_header[..], &b"query-1"[..]),
+                (&ip_header[..], &b"ping"[..]),
+            ] {
+                let mut datagram = header.to_vec();
+                datagram.extend_from_slice(payload);
+                client.send_to(&datagram, relay).await.unwrap();
+                let size = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut answer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&answer[..header.len()], header);
+                assert_eq!(&answer[header.len()..size], b"pong!!");
+            }
+
+            // The control channel itself is not an entry; each destination is.
+            let active = context.log.snapshot();
+            assert_eq!(active.len(), 2);
+            assert!(active.iter().all(|entry| {
+                entry.status == ConnectionStatus::Active && entry.network == ConnectionNetwork::Udp
+            }));
+
+            control.shutdown().await.unwrap();
+            drop(control);
+            let entries = wait_all_finished(&context.log, 2).await;
+            let by_target = |target: &str| {
+                entries
+                    .iter()
+                    .find(|entry| entry.target == target)
+                    .unwrap_or_else(|| panic!("{target} missing"))
+            };
+            let ip = by_target("198.51.100.7:53");
+            assert_eq!((n(&ip.uplink_bytes), n(&ip.downlink_bytes)), (8, 12));
+            let domain = by_target("dns.example:5353");
+            assert_eq!((n(&domain.uplink_bytes), n(&domain.downlink_bytes)), (7, 6));
+            for entry in [ip, domain] {
+                assert_eq!(entry.status, ConnectionStatus::Closed);
+                assert_eq!(entry.outbound, DIRECT_LABEL);
+                assert!(entry.ended_at.is_some());
+                #[cfg(windows)]
+                assert_eq!(entry.pid, Some(std::process::id()));
+            }
+        });
+    }
+
+    #[test]
+    fn access_lines_yield_loopback_source_and_outbound_tag() {
+        let cases = [
+            (
+                "2026/11/29 23:06:52.577270 from tcp:127.0.0.1:59057 accepted \
+                 tcp:127.0.0.1:31080 [user-socks -> sys/direct]",
+                ConnectionNetwork::Tcp,
+                59057,
+                "sys/direct",
             ),
-            DIRECT_LABEL
-        );
-        // Unknown geosite membership lists both possible outbounds in order.
-        assert_eq!(
-            table.resolve(&domain("other.test"), Some(443), tcp),
-            "直连 / Auto → Node-B"
-        );
-        // UDP falls through every rule to Xray's default reject outbound.
-        assert_eq!(
-            table.resolve(
-                &Destination::Ip(Ipv4Addr::new(198, 51, 100, 1).into()),
-                Some(53),
-                ConnectionNetwork::Udp
+            (
+                "2026/11/29 23:06:52.6 from 127.0.0.1:59060 accepted \
+                 http://127.0.0.1:31080/ [user-http >> sys/reject]",
+                ConnectionNetwork::Tcp,
+                59060,
+                "sys/reject",
             ),
-            REJECT_LABEL
-        );
-        assert_eq!(
-            OutboundTable::default().resolve(&domain("a.test"), Some(1), tcp),
-            REJECT_LABEL
-        );
+            (
+                "2026/11/29 23:06:52.7 from udp:127.0.0.1:50697 accepted \
+                 udp:1.1.1.1:53 [user-socks ==> pool/1/7/3] email: probe",
+                ConnectionNetwork::Udp,
+                50697,
+                "pool/1/7/3",
+            ),
+            (
+                "2026/11/29 23:06:52.8 from tcp:[::1]:41000 accepted \
+                 tcp:[2001:db8::1]:443 [user-socks -> node/7]",
+                ConnectionNetwork::Tcp,
+                41000,
+                "node/7",
+            ),
+        ];
+        for (line, network, source_port, outbound_tag) in cases {
+            assert_eq!(
+                parse_access_line(line),
+                Some(AccessLine {
+                    network,
+                    source_port,
+                    outbound_tag
+                }),
+                "{line}"
+            );
+        }
+        for ignored in [
+            "x from tcp:127.0.0.1:1 accepted tcp:a.test:1 [probe-socks -> probe/7/1]",
+            "x from tcp:192.168.1.5:1 accepted tcp:a.test:1 [user-socks -> sys/direct]",
+            "x from tcp:127.0.0.1:1 rejected  proxy/socks: unknown command",
+            "x from tcp:127.0.0.1:1 accepted tcp:a.test:1",
+            "x from tcp:127.0.0.1:1 accepted tcp:a.test:1 [user-socks]",
+            "",
+        ] {
+            assert_eq!(parse_access_line(ignored), None, "{ignored}");
+        }
+    }
+
+    #[test]
+    fn outbound_labels_translate_tags_without_guessing() {
+        let labels = fixture_labels();
+        assert_eq!(labels.label("sys/direct"), DIRECT_LABEL);
+        assert_eq!(labels.label("sys/reject"), REJECT_LABEL);
+        assert_eq!(labels.label("node/7"), "Oracle-PHX");
+        assert_eq!(labels.label("pool/node-7/7/2"), "Oracle-PHX");
+        assert_eq!(labels.label("pool/1/7/3"), "Auto → Oracle-PHX");
+        assert_eq!(labels.label("pool/2/9/1"), "group-2 → node-9");
+        assert_eq!(labels.label("custom-out"), "custom-out");
+    }
+
+    #[test]
+    fn core_access_tail_attributes_complete_lines_and_truncates_once_drained() {
+        use std::io::Write;
+        let dir = temp_dir("tail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CORE_ACCESS_LOG);
+        let append = |text: &str| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        let line = |port: u16, tag: &str| {
+            format!(
+                "2026/11/29 00:00:00.000000 from tcp:127.0.0.1:{port} accepted \
+                 tcp:example.com:443 [user-socks -> {tag}]\r\n"
+            )
+        };
+        let log = ConnectionLog::new(None);
+        let attribution = Attribution::default();
+        *attribution.labels.write().unwrap() = fixture_labels();
+        let records = (0..3).map(|_| log.open(None, None)).collect::<Vec<_>>();
+        for (port, record) in (40001..).zip(&records) {
+            attribution.register_tcp(port, record);
+        }
+
+        let full = line(40001, "node/7");
+        let pending = line(40002, "sys/direct");
+        let (head, tail) = pending.split_at(20);
+        append(&format!("{full}{head}"));
+        let mut partial = Vec::new();
+        let offset = drain_core_access(&path, 0, &mut partial, &attribution);
+        assert_eq!(offset, (full.len() + head.len()) as u64);
+        assert_eq!(records[0].view().outbound, "Oracle-PHX");
+        assert!(!records[1].has_outbound());
+
+        append(tail);
+        let offset = drain_core_access(&path, offset, &mut partial, &attribution);
+        assert_eq!(records[1].view().outbound, DIRECT_LABEL);
+        assert!(partial.is_empty());
+
+        // Later lines for an attributed source never rewrite it, and a fully
+        // drained file past the threshold is emptied in place.
+        let filler = line(40001, "sys/reject");
+        append(&filler.repeat(CORE_ACCESS_TRUNCATE as usize / filler.len() + 1));
+        let offset = drain_core_access(&path, offset, &mut partial, &attribution);
+        assert_eq!(offset, 0);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(records[0].view().outbound, "Oracle-PHX");
+
+        append(&line(40003, "pool/1/7/3"));
+        drain_core_access(&path, offset, &mut partial, &attribution);
+        assert_eq!(records[2].view().outbound, "Auto → Oracle-PHX");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
