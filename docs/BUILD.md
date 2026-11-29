@@ -20,6 +20,8 @@
 
 ## Windows
 
+桌面工作台的前端门禁为 `pnpm check`（从 `ui` 目录执行，复用根项目的 TypeScript 类型检查与 Vite 生产构建）。在 Mock 通道可验证六主题切换与刷新恢复、节点操作和日志过滤，无需启动本机代理。真实宿主与生成契约仍由统一门禁检查。
+
 ```powershell
 pwsh -File tools/build-windows.ps1
 ```

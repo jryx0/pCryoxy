@@ -1,9 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { errorText } from "../api/errors";
-import type { Result } from "../api/contract";
+import { moveNodes } from "../utils/nodeGroups";
+import { shareLink } from "../utils/shareLink";
+import { SubscriptionsView } from "./SubscriptionsView";
 import type { Health, NodeSecurity, NodeTransport, NodeViewDto, Protocol } from "../api/generated";
 import { apiClient, store } from "../state/store";
-import { HEALTH_LABEL, PROTOCOL_LABEL, formatLatency, splitEndpoint } from "../utils/format";
+import { HEALTH_LABEL, PROTOCOL_LABEL, formatLatency, formatRate } from "../utils/format";
 import { CredentialsModal } from "../components/CredentialsModal";
 import { ImportDrawer } from "../components/ImportDrawer";
 import { NodeDetailModal } from "../components/NodeDetailModal";
@@ -25,17 +27,18 @@ function healthDotClass(health: Health): string {
 
 export function NodesView() {
   const [query, setQuery] = createSignal("");
-  const [queryInput, setQueryInput] = createSignal("");
   const [protoFilter, setProtoFilter] = createSignal<Protocol | "all">("all");
   const [healthFilter, setHealthFilter] = createSignal<Health | "all">("all");
   const [missingCredentialsOnly, setMissingCredentialsOnly] = createSignal(false);
   const [selected, setSelected] = createSignal<Set<string>>(new Set());
   const [importOpen, setImportOpen] = createSignal(false);
+  const [groupOpen, setGroupOpen] = createSignal(false);
   const [credTarget, setCredTarget] = createSignal<NodeViewDto | null>(null);
   const [actionError, setActionError] = createSignal<string | null>(null);
   const [detailId, setDetailId] = createSignal<string | null>(null);
   const [subscription, setSubscription] = createSignal("all");
-  const [assignment, setAssignment] = createSignal("");
+  const [sortLatency, setSortLatency] = createSignal<"none" | "asc" | "desc">("none");
+  const [shareTarget, setShareTarget] = createSignal<NodeViewDto | null>(null);
   const [assigning, setAssigning] = createSignal(false);
   const [context, setContext] = createSignal<{ target: { kind: "node"; nodeId: string } | { kind: "group"; groupId: string }; x: number; y: number } | null>(null);
   const [linkFields, setLinkFields] = createSignal<Record<string, { transport: NodeTransport; security: NodeSecurity }>>({});
@@ -45,7 +48,7 @@ export function NodesView() {
     return target?.kind === "node" && target.nodeId === id;
   };
 
-  const filtered = createMemo(() => {
+  const matches = createMemo(() => {
     const q = query().trim().toLowerCase();
     const p = protoFilter();
     const h = healthFilter();
@@ -62,10 +65,15 @@ export function NodesView() {
       return true;
     });
   });
+  const filtered = createMemo(() => {
+    const order = sortLatency();
+    return order === "none" ? matches() : [...matches()].sort((a,b) => a.latencyMs === null ? Number(b.latencyMs !== null)
+      : b.latencyMs === null ? -1 : (a.latencyMs - b.latencyMs) * (order === "asc" ? 1 : -1));
+  });
 
   const detailRequestKey = createMemo(() => {
     const stamp = store.snapshot()?.stamp;
-    return stamp ? JSON.stringify([stamp.instanceId, stamp.epoch, stamp.configRevision, filtered().map((node) => node.id)]) : "";
+    return stamp ? JSON.stringify([stamp.instanceId, stamp.epoch, stamp.configRevision, matches().map((node) => node.id)]) : "";
   });
   createEffect(() => {
     const key = detailRequestKey();
@@ -144,34 +152,14 @@ export function NodesView() {
     }
   };
 
-  const assignSelected = async () => {
-    const id = assignment();
+  const assignSelected = async (id: string) => {
     const selectedNodes = selectedIds();
     if (!id || selectedNodes.length === 0 || assigning()) return;
     setAssigning(true);
     setActionError(null);
-    const nodeIds = new Set(selectedNodes);
-    const visited = new Set<string>();
-    let cursor: string | null = null;
-    let revision: string | null = null;
     try {
-      do {
-        const result: Result<"nodes_list"> = await apiClient.call("nodes_list", { cursor, limit: 100 });
-        if (!result.ok) { setActionError(errorText(result.error)); return; }
-        if (revision !== null && revision !== result.stamp.configRevision) {
-          setActionError("配置在读取分组成员期间发生变化，请重试。");
-          return;
-        }
-        revision = result.stamp.configRevision;
-        for (const node of result.value.items) if (node.subscriptionId === id) nodeIds.add(node.id);
-        cursor = result.value.nextCursor;
-        if (cursor && visited.has(cursor)) { setActionError("节点列表分页异常，请重试。"); return; }
-        if (cursor && visited.size >= 999) { setActionError("节点列表过大，无法安全更新分组。"); return; }
-        if (cursor) visited.add(cursor);
-      } while (cursor);
-      if (apiClient.currentStamp.configRevision !== revision) { setActionError("配置已更改，请重试。"); return; }
-      const result = await apiClient.call("subscription_nodes_set", { id, nodeIds: [...nodeIds] });
-      if (!result.ok) { setActionError(errorText(result.error)); return; }
+      const error = await moveNodes(id, selectedNodes);
+      if (error) { setActionError(error); return; }
       store.pushToast("success", "节点分组修改已提交。");
       setSelected(new Set<string>());
     } finally {
@@ -182,18 +170,19 @@ export function NodesView() {
   return (
     <section class="view-stack" aria-label="节点管理">
       <div class="toolbar">
-        <div class="toolbar-group">
-          <button type="button" class={`btn btn-sm ${subscription() === "all" ? "btn-primary" : ""}`} onClick={() => setSubscription("all")}>所有</button>
-          <button type="button" class={`btn btn-sm ${subscription() === "other" ? "btn-primary" : ""}`} onClick={() => setSubscription("other")}>其他</button>
+        <div class="toolbar-group group-tabs">
+          <button type="button" class={`btn btn-sm ${subscription() === "all" ? "btn-primary" : ""}`} onClick={() => setSubscription("all")}>全部</button>
           <For each={store.subscriptions}>{(sub) => <button type="button" class={`btn btn-sm ${subscription() === sub.id ? "btn-primary" : ""}`} onClick={() => setSubscription(sub.id)}>{sub.label}</button>}</For>
-          <button type="button" class="btn btn-sm" onClick={() => store.setActiveTab("subscriptions")}>分组设置</button>
+          <button type="button" class={`btn btn-sm ${subscription() === "other" ? "btn-primary" : ""}`} onClick={() => setSubscription("other")}>其他</button>
+          <button type="button" class="btn btn-sm" onClick={() => setGroupOpen(true)}>+ 分组</button>
+        </div><div class="toolbar-group">
           <input
             class="input input-sm"
             style={{ width: "210px" }}
-            placeholder="搜索节点别名 / 协议 / 脱敏端点"
-            value={queryInput()}
-            onInput={(e) => setQueryInput(e.currentTarget.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") setQuery(queryInput()); }}
+            placeholder="搜索节点别名 / 协议 / 端点..."
+            aria-label="搜索节点"
+            value={query()}
+            onInput={(e) => setQuery(e.currentTarget.value)}
           />
           <select
             class="select select-sm"
@@ -219,7 +208,10 @@ export function NodesView() {
           </select>
         </div>
 
+      </div>
+      <div class="node-toolbar">
         <div class="toolbar-group">
+          <button type="button" class="btn btn-sm btn-primary" onClick={() => setImportOpen(true)}>+ 导入节点</button>
           <Show when={store.conflicts.length > 0}>
             <button
               type="button"
@@ -234,9 +226,9 @@ export function NodesView() {
             type="button"
             class="btn btn-sm"
             disabled={store.nodes.length === 0}
-            onClick={() => void store.startProbe(selectedIds())}
+            onClick={() => void store.startProbe([])}
           >
-            {selectedIds().length > 0 ? `测延迟 (${selectedIds().length})` : "全量测延迟"}
+            全部测延迟
           </button>
           <button type="button" class="btn btn-sm" disabled={refreshableSubscriptions().length === 0} onClick={() => void (async () => {
             for (const sub of refreshableSubscriptions()) {
@@ -246,26 +238,26 @@ export function NodesView() {
           })()}>更新订阅</button>
           <button type="button" class="btn btn-sm" onClick={() => {
             setSelected(new Set<string>());
-            setQuery(""); setQueryInput(""); setProtoFilter("all"); setHealthFilter("all"); setSubscription("all");
+            setQuery(""); setProtoFilter("all"); setHealthFilter("all"); setSubscription("all");
             setMissingCredentialsOnly(true);
-          }}>清理无效节点</button>
-          <Show when={selectedIds().length > 0}>
-            <select class="select select-sm" aria-label="目标订阅分组" value={assignment()} onChange={(e) => setAssignment(e.currentTarget.value)}>
-              <option value="">选择目标分组</option>
+          }}>清理无效</button>
+        </div><div class="batch-area">
+          <Show when={selectedIds().length > 0} fallback={<span class="muted">勾选节点进行批量操作</span>}>
+            <span class="badge badge-accent">已选 {selectedIds().length} 项</span>
+            <button type="button" class="btn btn-sm" onClick={() => void store.startProbe(selectedIds())}>批量测速</button>
+            <select class="select select-sm" aria-label="移入分组" disabled={assigning() || !store.subscriptions.length} onChange={(e) => { const id = e.currentTarget.value; e.currentTarget.value = ""; void assignSelected(id); }}>
+              <option value="">移入分组 ▾</option>
               <For each={store.subscriptions}>{(sub) => <option value={sub.id}>{sub.label}</option>}</For>
             </select>
-            <button type="button" class="btn btn-sm" disabled={!assignment() || assigning()} title="选中的节点将从原分组转移" onClick={() => void assignSelected()}>移入分组</button>
             <button
               type="button"
               class="btn btn-sm btn-danger"
               onClick={() => void handleBatchDelete(selectedIds())}
             >
-              批量删除 ({selectedIds().length})
+              批量删除
             </button>
+            <button class="btn btn-sm btn-ghost" onClick={() => setSelected(new Set())}>取消</button>
           </Show>
-          <button type="button" class="btn btn-sm btn-primary" onClick={() => setImportOpen(true)}>
-            导入节点
-          </button>
         </div>
       </div>
 
@@ -312,22 +304,17 @@ export function NodesView() {
                     onChange={toggleAllVisible}
                   />
                 </th>
-                <th>协议</th>
-                <th>节点别名</th>
-                <th>脱敏地址</th>
-                <th>端口</th>
-                <th>传输协议</th>
-                <th>TLS/安全</th>
-                <th>订阅分组</th>
+                <th>节点与端点</th>
+                <th>传输 / 安全</th>
+                <th>所属分组</th>
                 <th>健康态</th>
-                <th>延迟</th>
-                <th>速度 (MB/s)</th>
-                <th>累计流量 (↑/↓)</th>
+                <th aria-sort={sortLatency() === "none" ? "none" : sortLatency() === "asc" ? "ascending" : "descending"}><button class="btn btn-xs btn-ghost" onClick={() => setSortLatency(sortLatency() === "asc" ? "desc" : "asc")}>延迟 ⇅</button></th>
+                <th>速度 / 累计流量</th>
                 <th style={{ "text-align": "right" }}>操作</th>
               </tr>
             </thead>
             <tbody>
-              <Show when={subscription() === "all" && !missingCredentialsOnly()}>
+              <Show when={subscription() === "all" && !missingCredentialsOnly() && !query().trim() && protoFilter() === "all" && healthFilter() === "all"}>
                 <For each={store.groups}>
                   {(group) => {
                     const active = () => {
@@ -335,20 +322,20 @@ export function NodesView() {
                       return target?.kind === "group" && target.groupId === group.id;
                     };
                     const activate = () => void store.activateTarget({ kind: "group", groupId: group.id });
-                    return <tr tabIndex={0} data-target-kind="group" data-target-id={group.id} title={`策略组 ID: ${group.id}；双击或回车设为活动主代理`}
+                    return <tr tabIndex={0} classList={{ "table-row-active": active() }} data-target-kind="group" data-target-id={group.id} title={`策略组 ID: ${group.id}；双击或回车设为活动主代理`}
                       onDblClick={(e) => { if (!(e.target instanceof Element) || !e.target.closest("button, input")) activate(); }}
                       onContextMenu={(e) => { e.preventDefault(); setContext({ target: { kind: "group", groupId: group.id }, x: e.clientX, y: e.clientY }); }}
                       onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) activate(); }}>
-                      <td></td><td>PolicyGroup</td><td>{group.label} <Show when={active()}><span class="badge badge-danger">[活动]</span></Show></td>
-                      <td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>{group.strategy}</td><td>跳过测试</td><td>跳过测试</td><td>—</td>
-                      <td style={{ "text-align": "right" }}><button type="button" class="btn btn-xs" onClick={activate}>设为活动</button></td>
+                      <td></td><td>{group.label}<small class="cell-meta">策略组</small></td>
+                      <td>—</td><td>—</td><td>{group.strategy}</td><td>跳过测试</td><td>—</td>
+                      <td style={{ "text-align": "right" }}><button type="button" class="btn btn-xs" disabled={active()} onClick={activate}>{active() ? "使用中" : "设为活动"}</button></td>
                     </tr>;
                   }}
                 </For>
               </Show>
               <For each={filtered()}>
                 {(node) => (
-                  <tr tabIndex={0} data-target-kind="node" data-target-id={node.id} title={`节点 ID: ${node.id}；双击编辑，回车设为活动主代理`}
+                  <tr tabIndex={0} classList={{ "table-row-active": isActive(node.id) }} data-target-kind="node" data-target-id={node.id} title={`节点 ID: ${node.id}；双击编辑，回车设为活动主代理`}
                     onDblClick={(e) => { if (!(e.target instanceof Element) || !e.target.closest("button, input")) setDetailId(node.id); }}
                     onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) void store.activateTarget({ kind: "node", nodeId: node.id }); }}
                     onContextMenu={(e) => { e.preventDefault(); setContext({ target: { kind: "node", nodeId: node.id }, x: e.clientX, y: e.clientY }); }}>
@@ -363,13 +350,9 @@ export function NodesView() {
                     <td>
                       <span class={`proto-badge proto-${node.protocol}`}>
                         {PROTOCOL_LABEL[node.protocol]}
-                      </span>
+                      </span> <b>{node.label}</b><small class="cell-meta mono">{node.endpointDisplay}</small>
                     </td>
-                    <td>{node.label} <Show when={isActive(node.id)}><span class="badge badge-danger">[活动]</span></Show></td>
-                    <td class="mono">{splitEndpoint(node.endpointDisplay).address}</td>
-                    <td class="num">{splitEndpoint(node.endpointDisplay).port}</td>
-                    <td>{linkFields()[node.id]?.transport ?? "—"}</td>
-                    <td>{linkFields()[node.id]?.security ?? "—"}</td>
+                    <td>{linkFields()[node.id]?.transport ?? "—"} / {linkFields()[node.id]?.security ?? "—"}</td>
                     <td>{store.subscriptions.find((sub) => sub.id === node.subscriptionId)?.label ?? "其他"}</td>
                     <td>
                       <span class="toolbar-group" style={{ gap: "6px" }}>
@@ -378,34 +361,20 @@ export function NodesView() {
                       </span>
                     </td>
                     <td class="num">{formatLatency(node.latencyMs)}</td>
-                    <td class="num">—</td>
                     <td class="num"><Show when={store.trafficByNode.find((entry) => entry.nodeId === node.id)} fallback="—">
-                      {(traffic) => <>{formatBytes(traffic().uplinkBytes)} / {formatBytes(traffic().downlinkBytes)}</>}
+                      {(traffic) => <>↑ {formatRate(traffic().uplinkBps)} ↓ {formatRate(traffic().downlinkBps)}<small class="cell-meta">{formatBytes(traffic().uplinkBytes)} / {formatBytes(traffic().downlinkBytes)}</small></>}
                     </Show></td>
                     <td style={{ "text-align": "right" }}>
                       <div class="toolbar-group" style={{ "justify-content": "flex-end" }}>
+                        <button type="button" class="btn btn-xs" disabled={isActive(node.id)} onClick={() => void store.activateTarget({ kind: "node", nodeId: node.id })}>{isActive(node.id) ? "使用中" : "设为活动"}</button>
                         <button
                           type="button"
                           class="btn btn-xs"
                           onClick={() => void store.startProbe([node.id])}
                         >
-                          测延迟
+                          测速
                         </button>
-                        <button type="button" class="btn btn-xs" onClick={() => void store.activateTarget({ kind: "node", nodeId: node.id })}>设为活动</button>
-                        <button
-                          type="button"
-                          class="btn btn-xs"
-                          onClick={() => setCredTarget(node)}
-                        >
-                          换凭据
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-xs btn-danger"
-                          onClick={() => void handleBatchDelete([node.id])}
-                        >
-                          删除
-                        </button>
+                        <button class="btn btn-xs" aria-label={`${node.label} 更多操作`} onClick={(e) => { const box = e.currentTarget.getBoundingClientRect(); setContext({target: { kind: "node", nodeId: node.id }, x: box.right - 150, y: box.bottom}); }}>⋮</button>
                       </div>
                     </td>
                   </tr>
@@ -416,11 +385,33 @@ export function NodesView() {
         </div>
       </Show>
 
-      <Show when={context()}>{(menu) => <div class="panel" style={{ position: "fixed", left: `${Math.min(menu().x, Math.max(0, window.innerWidth - 190))}px`, top: `${Math.min(menu().y, Math.max(0, window.innerHeight - 80))}px`, "z-index": 40 }}>
+      <Show when={context()}>{(menu) => <div class="menu-scrim" onPointerDown={(e) => { if(e.target === e.currentTarget) setContext(null); }} onKeyDown={(e) => { if(e.key === "Escape") setContext(null); }}><div class="row-menu panel" style={{ position: "fixed", left: `${Math.max(0,Math.min(menu().x, window.innerWidth - 150))}px`, top: `${Math.max(0,Math.min(menu().y, window.innerHeight - 165))}px` }}>
+        <Show when={store.nodes.find(n => { const target = menu().target; return target.kind === "node" && target.nodeId === n.id; })} fallback={
         <button type="button" class="btn" onClick={() => { void store.activateTarget(menu().target); setContext(null); }}>设为活动主代理</button>
+        }>{(node) => <>
+          <button class="btn" autofocus onClick={() => { setCredTarget(node()); setContext(null); }}>换凭据</button>
+          <button class="btn" onClick={() => { setShareTarget(node()); setContext(null); }}>复制链接</button><hr/>
+          <button class="btn btn-danger" onClick={() => { void handleBatchDelete([node().id]); setContext(null); }}>删除</button>
+        </>}</Show>
         <button type="button" class="btn" onClick={() => setContext(null)}>关闭</button>
-      </div>}</Show>
+      </div></div>}</Show>
+      <Show when={shareTarget()} keyed>{(node) => <div class="overlay-backdrop"><section class="modal-card" role="dialog" aria-modal="true" aria-label="复制分享链接">
+        <div class="modal-body"><strong>复制「{node.label}」的分享链接</strong>链接含明文凭据，其他应用可能读取系统剪贴板。仅分享给可信接收方。</div>
+        <div class="modal-footer"><button class="btn" autofocus onClick={() => setShareTarget(null)}>取消</button>
+          <button class="btn btn-primary" onClick={async () => {
+            setShareTarget(null);
+            const detail = await apiClient.call("node_detail_get", { id: node.id });
+            if (!detail.ok) { store.pushToast("error", errorText(detail.error)); return; }
+            const secret = await apiClient.call("node_credentials_reveal", { id: node.id });
+            if (!secret.ok) { store.pushToast("error", errorText(secret.error)); return; }
+            if (detail.stamp.configRevision !== secret.stamp.configRevision || detail.stamp.instanceId !== secret.stamp.instanceId || detail.stamp.epoch !== secret.stamp.epoch) { store.pushToast("error", "节点配置已变化，请重试。"); return; }
+            const link = shareLink(detail.value, secret.value.value);
+            if (!link) { store.pushToast("error", "当前配置不能无损转换为可导入的分享链接。"); return; }
+            try { await navigator.clipboard.writeText(link); store.pushToast("success", "分享链接已复制。"); }
+            catch { store.pushToast("error", "剪贴板写入失败。"); }
+          }}>确认复制</button></div></section></div>}</Show>
       <Show when={detailId()} keyed>{(id) => <NodeDetailModal id={id} onClose={() => setDetailId(null)} />}</Show>
+      <Show when={groupOpen()}><SubscriptionsView onCreatedOrClosed={() => setGroupOpen(false)} /></Show>
       <ImportDrawer open={importOpen()} onClose={() => setImportOpen(false)} />
       <CredentialsModal node={credTarget()} onClose={() => setCredTarget(null)} />
     </section>

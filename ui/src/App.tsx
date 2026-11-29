@@ -3,7 +3,6 @@ import { ConflictModal } from "./components/ConflictModal";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { DemoSwitcher } from "./components/DemoSwitcher";
 import { HeaderBar } from "./components/HeaderBar";
-import { OperationBar } from "./components/OperationBar";
 import { Sidebar } from "./components/Sidebar";
 import { RuntimeLogPanel } from "./components/RuntimeLogPanel";
 import { store } from "./state/store";
@@ -39,10 +38,9 @@ export function App() {
             </Match>
           </Switch>
         </main>
-        <RuntimeLogPanel />
         </div>
       </div>
-      <OperationBar />
+      <RuntimeLogPanel />
       <ConflictModal />
       <DemoSwitcher />
       {/* ConfirmModal must render last: it can be opened from inside other overlays

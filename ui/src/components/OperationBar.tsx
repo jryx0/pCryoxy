@@ -1,6 +1,5 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { errorText } from "../api/errors";
-import { apiClient } from "../state/store";
 import type { OperationState } from "../api/generated";
 import { store } from "../state/store";
 import { OP_KIND_LABEL, OP_STATE_LABEL, PROTOCOL_LABEL, formatLatency, formatRate } from "../utils/format";
@@ -69,16 +68,10 @@ export function OperationBar() {
       row.focus();
     });
   };
-  const changeRuleset = async (id: string) => {
-    const rulesets = store.routingRulesets();
-    if (!rulesets) return;
-    const result = await apiClient.call("routing_rulesets_set", { ...rulesets, activeRulesetId: id });
-    if (!result.ok) store.pushToast("error", errorText(result.error));
-  };
 
   return (
     <>
-      <footer class="op-bar" aria-label="后台操作状态栏">
+      <details class="op-disclosure"><summary class="btn btn-xs">运行控制 ({activeCount()})</summary><div class="op-bar" aria-label="后台操作状态栏">
         <div class="status-controls">
           <span title={localPorts().map((port) => `127.0.0.1:${port}`).join("\n") || "当前无本地监听"}>本地: {localPorts().join(" / ") || "关闭"}</span>
           <span title={[...lanPorts().map(({ port, auth }) => `0.0.0.0:${port}（${auth}）`), "本机局域网 IPv4 列表：等待契约提供"].join("\n")}>局域网: {lanPorts().length ? `开启 ${lanPorts().map(({ port }) => port).join(" / ")}` : "关闭"}</span>
@@ -102,14 +95,6 @@ export function OperationBar() {
             <option value="system_proxy">自动配置系统代理</option>
             <option value="stop">清除系统代理</option>
             <option value="vpn" disabled>Tun 模式运行中</option>
-          </select>
-          <select class="select select-sm" aria-label="活动路由规则集" value={store.routingRulesets()?.activeRulesetId ?? ""} onChange={(e) => {
-            const value = e.currentTarget.value;
-            e.currentTarget.value = store.routingRulesets()?.activeRulesetId ?? "";
-            void changeRuleset(value);
-          }}>
-            <Show when={!store.routingRulesets()}><option value="">规则集不可用</option></Show>
-            <For each={store.routingRulesets()?.items ?? []}>{(item) => <option value={item.id}>{item.name}</option>}</For>
           </select>
           <button type="button" class="btn btn-xs btn-ghost" title="当前活动主代理" disabled={!store.activeTarget()} onClick={locateActive}>[活动] {activeName()}</button>
           <span>延迟 {formatLatency(activeNode()?.latencyMs ?? null)}</span>
@@ -163,7 +148,7 @@ export function OperationBar() {
             </For>
           </div>
         </Show>
-      </footer>
+      </div></details>
 
       <div class="toast-stack" aria-live="polite">
         <For each={store.toasts()}>

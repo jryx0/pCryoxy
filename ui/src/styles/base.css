@@ -90,7 +90,6 @@ button:disabled {
   color: var(--text-primary);
   font-weight: 500;
   white-space: nowrap;
-  transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 .btn:hover:not(:disabled) {
@@ -111,20 +110,20 @@ button:disabled {
 
 .btn-danger {
   background: var(--danger-soft);
-  border-color: rgba(239, 68, 68, 0.45);
+  border-color: var(--status-danger-border);
   color: var(--danger);
 }
 
 .btn-danger:hover:not(:disabled) {
   background: var(--danger);
   border-color: var(--danger);
-  color: #ffffff;
+  color: var(--accent-primary-fg);
 }
 
 .btn-ok {
   background: var(--ok);
   border-color: var(--ok);
-  color: #ffffff;
+  color: var(--accent-primary-fg);
 }
 
 .btn-ghost {
@@ -160,7 +159,6 @@ button:disabled {
   border-radius: var(--radius-sm);
   color: var(--text-primary);
   padding: 6px 10px;
-  transition: border-color 0.12s ease;
 }
 
 .input,
@@ -287,25 +285,25 @@ button:disabled {
 
 .alert-warn {
   background: var(--warn-soft);
-  border-color: rgba(245, 158, 11, 0.4);
+  border-color: color-mix(in srgb,var(--status-warn) 40%,transparent);
   color: var(--warn);
 }
 
 .alert-danger {
   background: var(--danger-soft);
-  border-color: rgba(239, 68, 68, 0.4);
+  border-color: var(--status-danger-border);
   color: var(--danger);
 }
 
 .alert-info {
   background: var(--info-soft);
-  border-color: rgba(56, 189, 248, 0.35);
+  border-color: var(--accent-border);
   color: var(--info);
 }
 
 .alert-ok {
   background: var(--ok-soft);
-  border-color: rgba(34, 197, 94, 0.35);
+  border-color: var(--status-active-border);
   color: var(--ok);
 }
 

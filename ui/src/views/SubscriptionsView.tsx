@@ -21,8 +21,8 @@ function draftFrom(sub: SubscriptionDto | null): SubscriptionDraftDto {
   };
 }
 
-export function SubscriptionsView() {
-  const [draft, setDraft] = createSignal<SubscriptionDraftDto | null>(null);
+export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
+  const [draft, setDraft] = createSignal<SubscriptionDraftDto | null>(props.onCreatedOrClosed ? draftFrom(null) : null);
   const [headers, setHeaders] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
   const [saving, setSaving] = createSignal(false);
@@ -33,6 +33,7 @@ export function SubscriptionsView() {
     setError(null);
   };
   onCleanup(close);
+  const dismiss = () => { close(); props.onCreatedOrClosed?.(); };
 
   const open = (sub: SubscriptionDto | null) => {
     setDraft(draftFrom(sub));
@@ -66,11 +67,12 @@ export function SubscriptionsView() {
       return;
     }
     store.pushToast("success", "分组设置已提交；可按需刷新订阅。");
-    close();
+    dismiss();
   };
 
   return (
-    <section class="view-stack" aria-label="订阅分组">
+    <section class="view-stack" aria-label="订阅管理">
+      <Show when={!props.onCreatedOrClosed}>
       <div class="toolbar">
         <span class="secondary">URL 留空可创建本地分组；保存分组不会立即拉取。</span>
         <button type="button" class="btn btn-primary" onClick={() => open(null)}>新增分组</button>
@@ -94,12 +96,13 @@ export function SubscriptionsView() {
           </tbody>
         </table>
       </div>
+      </Show>
       <Show when={draft()}>
         {(value) => <div class="overlay-backdrop" role="dialog" aria-modal="true" aria-labelledby="subscription-title">
           <form class="modal-card" onSubmit={(event) => void save(event)}>
             <div class="modal-header">
               <h2 class="modal-title" id="subscription-title">{value().id ? "编辑分组" : "新增分组"}</h2>
-              <button type="button" class="btn btn-ghost" onClick={close}>关闭</button>
+              <button type="button" class="btn btn-ghost" onClick={dismiss}>关闭</button>
             </div>
             <div class="modal-body">
               <label class="field-group">名称<input class="input" required value={value().label} onInput={(e) => update({ label: e.currentTarget.value })} /></label>
@@ -120,7 +123,7 @@ export function SubscriptionsView() {
               <Show when={error()}>{(message) => <div class="alert alert-danger" role="alert">{message()}</div>}</Show>
             </div>
             <div class="modal-footer">
-              <button type="button" class="btn" onClick={close} disabled={saving()}>取消</button>
+              <button type="button" class="btn" onClick={dismiss} disabled={saving()}>取消</button>
               <button type="submit" class="btn btn-primary" disabled={saving()}>保存</button>
             </div>
           </form>

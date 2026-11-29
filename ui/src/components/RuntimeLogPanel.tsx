@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { RuntimeLogEntry } from "../api/generated";
 import { store } from "../state/store";
+import { OperationBar } from "./OperationBar";
 
 function formatLog(entry: RuntimeLogEntry): string {
   const record = entry.record;
@@ -18,11 +19,12 @@ function formatLog(entry: RuntimeLogEntry): string {
 
 export function RuntimeLogPanel() {
   const [height, setHeight] = createSignal(160);
-  const [expanded, setExpanded] = createSignal(true);
+  const [expanded, setExpanded] = createSignal(false);
+  const [level, setLevel] = createSignal<"ALL" | "INFO" | "WARN" | "ERR">("ALL");
   const [query, setQuery] = createSignal("");
   const [autoRefresh, setAutoRefresh] = createSignal(true);
   const [autoScroll, setAutoScroll] = createSignal(true);
-  const [visible, setVisible] = createSignal<RuntimeLogEntry[]>([]);
+  const [visible, setVisible] = createSignal<{ timestamp: string; level: string; text: string }[]>([]);
   let body: HTMLDivElement | undefined;
   let stopDragging: (() => void) | undefined;
   onCleanup(() => stopDragging?.());
@@ -31,9 +33,17 @@ export function RuntimeLogPanel() {
     try { return { regex: new RegExp(query(), "i"), error: false }; }
     catch { return { regex: null, error: true }; }
   });
-  const lines = createMemo(() => visible().map(formatLog).filter((line) => pattern().regex?.test(line)));
+  const lines = createMemo(() => visible().filter((line) => (level() === "ALL" || line.level === level()) && pattern().regex?.test(line.text)).map((line) => `[${line.level}] ${line.text}`));
   createEffect(() => {
-    if (autoRefresh()) setVisible([...store.runtimeLogs()]);
+    if (autoRefresh()) {
+      const entries = store.runtimeLogs().map((entry) => {
+        const r = entry.record;
+        const severity = r.kind.endsWith("_failed") || (r.kind === "health" && r.state === "unhealthy") ? "ERR"
+          : r.kind === "health" && (r.state === "degraded" || r.state === "recovering") ? "WARN" : "INFO";
+        return { timestamp: entry.timestamp, level: severity, text: formatLog(entry) };
+      });
+      setVisible(entries.concat(store.themeLogs().map((entry) => ({ timestamp: entry.timestamp, level: "INFO", text: `${entry.timestamp} ${entry.message}` }))).sort((a,b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)));
+    }
   });
   createEffect(() => {
     lines();
@@ -52,17 +62,24 @@ export function RuntimeLogPanel() {
     window.addEventListener("pointerup", stop, { once: true });
   };
 
-  return <section class="log-panel" aria-label="实时运行日志" style={{ height: expanded() ? `${height()}px` : "30px" }}>
+  return <section class="log-panel" aria-label="实时运行日志" style={{ height: expanded() ? `${height()}px` : "var(--opbar-height)" }}>
     <Show when={expanded()}><div class="log-resize" role="separator" aria-label="拖动调整日志高度" onPointerDown={drag} /></Show>
     <div class="log-toolbar">
-      <button type="button" class="btn btn-xs" onClick={() => setExpanded(!expanded())}>{expanded() ? "收起日志" : "展开日志"}</button>
-      <input class={`input input-sm ${pattern().error ? "field-invalid" : ""}`} style={{ width: "180px" }} placeholder="正则过滤" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
-      <button type="button" class="btn btn-xs" onClick={() => void navigator.clipboard.writeText(lines().join("\n")).catch(() => store.pushToast("error", "复制日志失败。"))}>复制</button>
+      <button type="button" class="btn btn-xs" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>{expanded() ? "▼ 收起日志" : "▲ 展开日志"}</button>
+      <Show when={expanded()} fallback={<span class="log-preview mono">{visible().at(-1)?.text ?? "暂无运行日志"}</span>}>
+        <input aria-label="关键字正则过滤" class={`input input-sm ${pattern().error ? "field-invalid" : ""}`} style={{ width: "160px" }} placeholder="关键字正则过滤" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
+        <div class="segmented"><For each={["ALL","INFO","WARN","ERR"] as const}>{(value) => <button class="seg-btn" classList={{active: level() === value}} aria-pressed={level() === value} onClick={() => setLevel(value)}>{value}</button>}</For></div>
+      </Show>
+      <button type="button" class="btn btn-xs" onClick={async () => {
+        try { await navigator.clipboard.writeText(lines().join("\n")); store.pushToast("success", "日志已复制。"); }
+        catch { store.pushToast("error", "复制日志失败。"); }
+      }}>复制</button>
       <button type="button" class="btn btn-xs" onClick={() => { store.clearRuntimeLogs(); setVisible([]); }}>清空</button>
-      <label><input type="checkbox" checked={autoRefresh()} onChange={(e) => setAutoRefresh(e.currentTarget.checked)} /> 自动刷新</label>
+      <Show when={expanded()}><label><input type="checkbox" checked={autoRefresh()} onChange={(e) => setAutoRefresh(e.currentTarget.checked)} /> 自动刷新</label></Show>
       <label><input type="checkbox" checked={autoScroll()} onChange={(e) => setAutoScroll(e.currentTarget.checked)} /> 自动滚动</label>
       <Show when={pattern().error}><span role="alert" class="field-error-msg">正则表达式无效</span></Show>
     </div>
+    <OperationBar />
     <Show when={expanded()}><div class="log-body mono" ref={body}><For each={lines()}>{(line) => <div>{line}</div>}</For></div></Show>
   </section>;
 }

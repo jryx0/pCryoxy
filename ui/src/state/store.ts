@@ -34,9 +34,9 @@ import type {
   UpdateOfferDto,
 } from "../api/generated";
 import type { ScenarioId } from "../api/mock/scenarios";
+import { themes, type ThemeId } from "./themes";
 
 export type NavTab = "nodes" | "subscriptions" | "groups" | "routing" | "settings";
-export type ThemeMode = "dark" | "light";
 export type NavMode = "expanded" | "icons" | "hidden";
 export type NavDock = "left" | "right";
 
@@ -60,17 +60,18 @@ interface PendingConfirm {
 
 const THEME_STORAGE_KEY = "pcryoxy.theme";
 
-function loadInitialTheme(): ThemeMode {
+function loadInitialTheme(): ThemeId {
   try {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === "light" || saved === "dark") return saved;
+    if (saved === "light") return "cloud-daylight";
+    return themes.find((item) => item.id === saved)?.id ?? "slate-ocean";
   } catch {
     // Ignore storage unavailability under restricted webviews.
   }
-  return "dark";
+  return "slate-ocean";
 }
 
-function applyThemeAttr(theme: ThemeMode): void {
+function applyThemeAttr(theme: ThemeId): void {
   if (typeof document !== "undefined") {
     document.documentElement.setAttribute("data-theme", theme);
   }
@@ -102,7 +103,8 @@ function setNavDock(value: NavDock): void {
   setNavDockSignal(value);
   try { localStorage.setItem("pcryoxy.navDock", value); } catch { /* preference remains available for this session */ }
 }
-const [theme, setThemeSignal] = createSignal<ThemeMode>(initialTheme);
+const [theme, setThemeSignal] = createSignal<ThemeId>(initialTheme);
+const [themeLogs, setThemeLogs] = createSignal<{ timestamp: string; message: string }[]>([]);
 const initialDriver: DriverKind = tauriAvailable() ? "tauri" : "mock";
 const [driverKind, setDriverKind] = createSignal<DriverKind>(initialDriver);
 const [httpBase, setHttpBase] = createSignal<string>("http://127.0.0.1:8080");
@@ -152,18 +154,17 @@ export function dismissToast(id: number): void {
   setToasts((prev) => prev.filter((t) => t.id !== id));
 }
 
-export function setTheme(next: ThemeMode): void {
+export function setTheme(next: ThemeId): void {
   setThemeSignal(next);
   applyThemeAttr(next);
   try {
     localStorage.setItem(THEME_STORAGE_KEY, next);
   } catch {
-    // Non-fatal if storage is blocked.
+    pushToast("error", "本地存储不可用，配色仅在本次会话生效。");
   }
-}
-
-export function toggleTheme(): void {
-  setTheme(theme() === "dark" ? "light" : "dark");
+  const message = `已切换配色：${themes.find((item) => item.id === next)?.name}`;
+  setThemeLogs((logs) => [...logs.slice(-99), { timestamp: new Date().toISOString(), message }]);
+  pushToast("info", message);
 }
 
 function upsertOperation(op: OperationDto): void {
@@ -691,7 +692,7 @@ export const store = {
   setNavDock,
   theme,
   setTheme,
-  toggleTheme,
+  themeLogs,
   driverKind,
   httpBase,
   driverBanner,
@@ -709,7 +710,7 @@ export const store = {
   activeTarget,
   trafficByNode,
   runtimeLogs,
-  clearRuntimeLogs: () => setRuntimeLogs([]),
+  clearRuntimeLogs: () => { setRuntimeLogs([]); setThemeLogs([]); },
   refreshRuntimeLogs,
   activateTarget,
   routingRulesets,

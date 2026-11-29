@@ -12,7 +12,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
   { id: "subscriptions", label: "订阅管理", short: "订阅" },
   { id: "groups", label: "策略组与探测", short: "策略组" },
   { id: "routing", label: "分流规则", short: "规则" },
-  { id: "settings", label: "更新与设置", short: "设置" },
+  { id: "settings", label: "系统设置", short: "设置" },
 ];
 
 export function Sidebar() {
@@ -41,7 +41,7 @@ export function Sidebar() {
           <span class="brand-mark">pC</span>
           <span class="sidebar-hide-narrow">pCryoxy</span>
         </div>
-        <span class="badge badge-accent sidebar-hide-narrow">M1 原型</span>
+        <span class="badge badge-accent sidebar-hide-narrow">桌面端</span>
       </div>
 
       <nav class="nav-list">
@@ -53,6 +53,7 @@ export function Sidebar() {
                 type="button"
                 class={`nav-item ${isActive() ? "active" : ""}`}
                 title={item.label}
+                aria-current={isActive() ? "page" : undefined}
                 onClick={() => store.setActiveTab(item.id)}
               >
                 <span class="nav-item-label">
@@ -63,19 +64,20 @@ export function Sidebar() {
                   <Show when={item.id === "nodes" && store.conflicts.length > 0}>
                     <span class="badge badge-warn">{store.conflicts.length} 冲突</span>
                   </Show>
-                  <Show when={item.id === "nodes" && store.conflicts.length === 0 && store.nodes.length > 0}>
+                  <Show when={item.id === "nodes" && store.conflicts.length === 0}>
                     <span class="badge num">{store.nodes.length}</span>
                   </Show>
-                  <Show when={item.id === "subscriptions" && store.subscriptions.length > 0}>
+                  <Show when={item.id === "subscriptions"}>
                     <span class="badge num">{store.subscriptions.length}</span>
                   </Show>
                   <Show when={item.id === "groups" && isolatedGroupCount() > 0}>
                     <span class="badge badge-danger">{isolatedGroupCount()} 告警</span>
                   </Show>
-                  <Show when={item.id === "routing" && store.rules.length > 0}>
+                  <Show when={item.id === "groups" && !isolatedGroupCount()}><span class="badge num">{store.groups.length}</span></Show>
+                  <Show when={item.id === "routing"}>
                     <span class="badge num">{store.rules.length}</span>
                   </Show>
-                  <Show when={item.id === "settings" && availableUpdates() > 0}>
+                  <Show when={item.id === "settings"}>
                     <span class="badge badge-info">{availableUpdates()} 更新</span>
                   </Show>
                 </span>
@@ -100,9 +102,7 @@ export function Sidebar() {
           <span class="muted" style={{ "font-size": "11px" }}>
             {driverLabel()}
           </span>
-          <button type="button" class="btn btn-xs btn-ghost" onClick={store.toggleTheme}>
-            {store.theme() === "dark" ? "浅色主题" : "深色主题"}
-          </button>
+          <span class="muted">Xray · {store.snapshot()?.runtime.coreVersion ?? "未就绪"}</span>
         </div>
       </div>
     </aside>

@@ -203,9 +203,6 @@ export function UpdatesSettingsView() {
       <div class="panel view-stack">
         <div class="panel-header" style={{ "margin-bottom": 0 }}>
           <h2 class="panel-title">传输驱动与交互验收场景</h2>
-          <button type="button" class="btn btn-sm" onClick={store.toggleTheme}>
-            切换为{store.theme() === "dark" ? "浅色" : "深色"}主题
-          </button>
         </div>
 
         <div class="toolbar">
