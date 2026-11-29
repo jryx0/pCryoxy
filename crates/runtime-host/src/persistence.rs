@@ -137,6 +137,8 @@ pub struct PersistedSubscription {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub custom_headers: Vec<SubscriptionHeader>,
+    #[serde(default = "default_true")]
+    pub clear_removed_nodes: bool,
     pub last_refresh_at: Option<String>,
     #[serde(default)]
     pub last_refresh_epoch_ms: Option<u64>,
@@ -147,6 +149,10 @@ pub struct PersistedSubscription {
     pub url_ref: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize)]

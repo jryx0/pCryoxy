@@ -4,6 +4,7 @@ import { errorText } from "../api/errors";
 import { SCENARIOS } from "../api/mock/scenarios";
 import { store } from "../state/store";
 import { PLATFORM_LABEL, SUPPORT_LABEL, SYNC_LABEL, formatBytes } from "../utils/format";
+import { Icon } from "../components/Icon";
 
 export function UpdatesSettingsView() {
   const [checking, setChecking] = createSignal<"core" | "geo" | null>(null);
@@ -29,7 +30,7 @@ export function UpdatesSettingsView() {
       <div class="panel view-stack">
         <div class="panel-header" style={{ "margin-bottom": 0 }}>
           <div>
-            <h2 class="panel-title">运行环境与独立组件版本</h2>
+            <h2 class="panel-title"><Icon name="settings"/>运行环境与独立组件版本</h2>
             <span class="muted" style={{ "font-size": "12px" }}>
               Core 核心、受限桥接与 Geo 规则库版本独立追踪与更新
             </span>

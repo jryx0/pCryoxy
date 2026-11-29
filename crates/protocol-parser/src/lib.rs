@@ -60,6 +60,7 @@ pub struct PreparedImport {
     staged: Vec<core_ir::SecretRef>,
     skipped: Vec<LineError>,
     matched_nodes: Vec<core_ir::NodeId>,
+    present_existing_nodes: Vec<core_ir::NodeId>,
 }
 
 impl PreparedImport {
@@ -81,6 +82,10 @@ impl PreparedImport {
 
     pub fn matched_nodes(&self) -> &[core_ir::NodeId] {
         &self.matched_nodes
+    }
+
+    pub fn present_existing_nodes(&self) -> &[core_ir::NodeId] {
+        &self.present_existing_nodes
     }
 
     pub fn staged_refs(&self) -> &[core_ir::SecretRef] {
@@ -207,12 +212,57 @@ pub fn prepare_filtered_subscription<S: StagingSecretStore>(
     pattern: &str,
     mode: plugin_sdk::public_dto::SubscriptionFilterMode,
 ) -> Result<PreparedImport, ParseError> {
+    prepare_subscription_batch(current, input, store, pattern, mode, false)
+}
+
+pub fn prepare_subscription_refresh<S: StagingSecretStore>(
+    current: &Snapshot,
+    input: &[u8],
+    store: &mut S,
+    pattern: &str,
+    mode: plugin_sdk::public_dto::SubscriptionFilterMode,
+) -> Result<PreparedImport, ParseError> {
+    prepare_subscription_batch(current, input, store, pattern, mode, true)
+}
+
+fn prepare_subscription_batch<S: StagingSecretStore>(
+    current: &Snapshot,
+    input: &[u8],
+    store: &mut S,
+    pattern: &str,
+    mode: plugin_sdk::public_dto::SubscriptionFilterMode,
+    allow_empty: bool,
+) -> Result<PreparedImport, ParseError> {
     use plugin_sdk::public_dto::SubscriptionFilterMode;
 
     if !valid_remark_filter(pattern) {
         return Err(ParseError::InvalidField("remark-filter"));
     }
-    let mut batch = parse_batch(input, BatchPolicy::ValidOnly)?;
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(ParseError::InputTooLarge);
+    }
+    let mut batch = if allow_empty && input.iter().all(u8::is_ascii_whitespace) {
+        validate::ParsedBatch {
+            candidates: Vec::new(),
+            errors: Vec::new(),
+        }
+    } else {
+        parse_batch(input, BatchPolicy::ValidOnly)?
+    };
+    let mut present_existing_nodes = Vec::new();
+    for candidate in &batch.candidates {
+        let credential_id = store
+            .credential_id(&candidate.credential)
+            .map_err(|_| ParseError::Storage)?;
+        let fingerprint = canonical::fingerprint_for(candidate, candidate.port, &credential_id)?;
+        if let Some(node) = current
+            .nodes
+            .iter()
+            .find(|node| node.fingerprint == fingerprint)
+        {
+            present_existing_nodes.push(node.id);
+        }
+    }
     if !pattern.is_empty() {
         batch.candidates.retain(|candidate| {
             let label = candidate.display_name.as_deref().unwrap_or("");
@@ -230,11 +280,13 @@ pub fn prepare_filtered_subscription<S: StagingSecretStore>(
             }
             keep
         });
-        if batch.candidates.is_empty() {
+        if batch.candidates.is_empty() && !allow_empty {
             return Err(ParseError::BatchRejected(batch.errors));
         }
     }
-    stage_and_validate(current, batch, store)
+    let mut prepared = stage_and_validate(current, batch, store)?;
+    prepared.present_existing_nodes = present_existing_nodes;
+    Ok(prepared)
 }
 
 pub fn cancel_import<S: StagingSecretStore>(
@@ -274,6 +326,7 @@ fn stage_and_validate<S: StagingSecretStore>(
             staged,
             skipped: parsed.errors,
             matched_nodes,
+            present_existing_nodes: Vec::new(),
         }),
         Err(error) => {
             let mut cleanup_failed = false;

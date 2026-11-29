@@ -38,6 +38,7 @@ const FIELD_TEXT: Record<string, string> = {
 
 export function errorText(error: Pick<ApiError, "code" | "field">): string {
   if (error.field === "subscriptionFetch") {
+    if (error.code === "invalid_input") return "订阅内容无效或含无法识别的行，无法安全清理下线节点";
     if (error.code === "deadline_unknown") return "订阅请求超时";
     if (error.code === "preflight_failed") return "订阅 TLS 连接失败";
     if (error.code === "core_unavailable") return "订阅网络请求失败";

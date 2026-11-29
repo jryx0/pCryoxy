@@ -51,7 +51,7 @@ export function HeaderBar() {
         <details class="settings-menu" ref={menu}>
           <summary class="btn btn-ghost"><Icon name="settings"/>设置 ▾</summary>
           <div class="settings-menu-list" onClick={(event) => {
-            if (event.target instanceof HTMLButtonElement && menu) menu.open = false;
+            if (event.target instanceof Element && event.target.closest("button") && menu) menu.open = false;
           }}>
             <button type="button" onClick={() => setSettings("core")}>参数设置</button>
             <button type="button" onClick={() => { store.setActiveTab("routing"); }}>路由设置</button>
@@ -61,14 +61,14 @@ export function HeaderBar() {
             <button type="button" onClick={() => void command("node_traffic_reset")}>清除所有服务统计数据</button>
             <button type="button" onClick={() => setSettings("backup")}>备份和还原</button>
             <button type="button" onClick={() => window.close()}>退出或收起</button>
-            <button type="button" onClick={() => void command("runtime_restart_core")}>重启服务</button>
+            <button type="button" onClick={() => void command("runtime_restart_core")}><Icon name="refresh"/>重启服务</button>
             <button type="button" onClick={() => store.setNavMode(store.navMode() === "expanded" ? "icons" : store.navMode() === "icons" ? "hidden" : "expanded")}>切换导航宽度</button>
             <button type="button" onClick={() => store.setNavDock(store.navDock() === "left" ? "right" : "left")}>切换导航停靠位置</button>
           </div>
         </details>
       </div>
       <div class="header-right">
-        <span class="listen-pill">本地: {listener()}</span>
+        <span class="listen-pill"><Icon name="port"/>本地: {listener()}</span>
         <button type="button" class="btn tun-pill" role="switch" aria-checked={tunActive()} disabled={tunUnavailable()}
           title={runtime()?.platform === "windows" ? "当前 Windows 宿主暂不支持 TUN 网卡模式" : "切换 VPN 网卡模式"}
           onClick={() => void store.setRuntime(tunActive() ? "stop" : "start", "vpn")}>
@@ -82,7 +82,7 @@ export function HeaderBar() {
         <details class="settings-menu theme-menu" ref={themeMenu} onFocusOut={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
         }} onKeyDown={(e) => { if (e.key === "Escape") { e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); } }}>
-          <summary class="btn">{palette(store.theme())} {currentTheme().name} ▾</summary>
+          <summary class="btn"><Icon name="theme"/>{palette(store.theme())} {currentTheme().name} ▾</summary>
           <div class="settings-menu-list theme-list"><strong>界面配色方案 (6 Themes)</strong>
             <For each={themes}>{(item) => <button aria-pressed={store.theme() === item.id} onClick={(e) => {
               store.setTheme(item.id); const details = e.currentTarget.closest("details"); if (details) { details.open = false; details.querySelector("summary")?.focus(); }
@@ -90,7 +90,7 @@ export function HeaderBar() {
           </div>
         </details>
         <button class="btn btn-primary" disabled={!store.snapshot() || phase() === "starting" || phase() === "replaying"}
-          onClick={() => void store.setRuntime(phase() === "ready" ? "stop" : "start", store.snapshot()?.runtime.connectionMode ?? "local_proxy")}>{phase() === "ready" ? "停止代理" : "启动代理"}</button>
+          onClick={() => void store.setRuntime(phase() === "ready" ? "stop" : "start", store.snapshot()?.runtime.connectionMode ?? "local_proxy")}><Icon name="power"/>{phase() === "ready" ? "停止代理" : "启动代理"}</button>
       </div>
     </div>
     <Show when={store.driverBanner()}>{(banner) => <div class="alert alert-warn" role="alert">

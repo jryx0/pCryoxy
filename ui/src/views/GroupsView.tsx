@@ -3,6 +3,7 @@ import { errorText } from "../api/errors";
 import type { HealthSettingsDto, Strategy } from "../api/generated";
 import { store } from "../state/store";
 import { STRATEGY_LABEL, formatLatency } from "../utils/format";
+import { Icon } from "../components/Icon";
 
 export function GroupsView() {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
@@ -142,9 +143,9 @@ export function GroupsView() {
         {/* Left: Group list */}
         <div class="panel view-stack">
           <div class="panel-header" style={{ "margin-bottom": 0 }}>
-            <h2 class="panel-title">策略组列表 ({store.groups.length})</h2>
+            <h2 class="panel-title"><Icon name="groups"/>策略组列表 ({store.groups.length})</h2>
             <button type="button" class="btn btn-sm btn-primary" onClick={startCreate}>
-              新建策略组
+              <Icon name="add"/>新建策略组
             </button>
           </div>
 

@@ -86,7 +86,7 @@ pub(crate) fn build_snapshot<S: StagingSecretStore>(
     Ok((change, matched))
 }
 
-fn fingerprint_for(
+pub(crate) fn fingerprint_for(
     candidate: &Candidate,
     port: u16,
     credential_id: &CredentialId,

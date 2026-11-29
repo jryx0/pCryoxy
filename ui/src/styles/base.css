@@ -163,13 +163,18 @@ button:disabled {
 
 .input,
 .select {
-  height: 25px;
+  min-height: 32px;
+  height: 32px;
+  padding: 4px 10px;
+  line-height: 1.4;
 }
 
 .input-sm,
 .select-sm {
-  height: 25px;
-  padding: 3px 8px;
+  min-height: 28px;
+  height: 28px;
+  padding: 2px 8px;
+  line-height: 1.35;
   font-size: 12px;
 }
 

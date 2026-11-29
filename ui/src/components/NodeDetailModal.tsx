@@ -4,6 +4,7 @@ import type { NodeDetailDto, NodeUpdateRequest, WireguardPresharedKeyInput } fro
 import { apiClient, store } from "../state/store";
 import { NodeOptionsFields } from "./NodeOptionsFields";
 import { FinalMaskEditor } from "./FinalMaskEditor";
+import { Icon } from "./Icon";
 
 export function NodeDetailModal(props: { id: string; onClose: () => void }) {
   const [detail, setDetail] = createSignal<NodeDetailDto | null>(null);
@@ -107,7 +108,7 @@ export function NodeDetailModal(props: { id: string; onClose: () => void }) {
 
   return <div class="overlay-backdrop" role="dialog" aria-modal="true" aria-labelledby="node-detail-title">
     <form class="modal-card modal-card-wide" onSubmit={(event) => void save(event)}>
-      <div class="modal-header"><h2 class="modal-title" id="node-detail-title">节点详情与编辑</h2><button type="button" class="btn btn-ghost" onClick={close}>关闭</button></div>
+      <div class="modal-header"><h2 class="modal-title" id="node-detail-title"><Icon name="edit"/>节点详情与编辑</h2><button type="button" class="btn btn-ghost" onClick={close}>关闭</button></div>
       <div class="modal-body">
         <Show when={detail()} fallback={<span>正在读取节点详情…</span>}>
           {(node) => <>

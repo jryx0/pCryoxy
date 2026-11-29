@@ -3,6 +3,7 @@ import { errorText } from "../api/errors";
 import type { ActionDto, DomainDto, IpDto, Network, PortRangeDto, RoutingRulesetsDto, RuleDto, Sniff } from "../api/generated";
 import { RoutingRulesetsModal } from "../components/RoutingRulesetsModal";
 import { apiClient, store } from "../state/store";
+import { Icon } from "../components/Icon";
 
 const NETWORKS: ReadonlyArray<Network> = ["tcp", "udp"];
 const SNIFFS: ReadonlyArray<Sniff> = ["http", "tls", "quic", "bittorrent"];
@@ -240,14 +241,14 @@ export function RoutingView() {
           <button type="button" class="btn btn-sm" disabled={dirty() || !store.routingRulesets()} onClick={() => {
             const initial = store.routingRulesets();
             if (initial) setRulesetsDraft({ initial: structuredClone(initial), revision: apiClient.currentStamp.configRevision });
-          }}>管理规则集</button>
+          }}><Icon name="routing"/>管理规则集</button>
           <span class="secondary"> 当前：{store.routingRulesets()?.items.find((item) => item.id === store.routingRulesets()?.activeRulesetId)?.name ?? "不可用"}　</span>
           <span class="secondary">
             列表顺序即规则匹配优先级（支持拖拽或按钮调整顺序）。空条件兜底规则仅允许放在末尾。
           </span>
         </div>
         <button type="button" class="btn btn-sm btn-primary" onClick={openNewRule}>
-          新建规则
+          <Icon name="add"/>新建规则
         </button>
       </div>
       <Show when={rulesetsDraft()} keyed>

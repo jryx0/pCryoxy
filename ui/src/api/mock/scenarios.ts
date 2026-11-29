@@ -130,8 +130,8 @@ const BASE_RULES: RuleDto[] = [
 ];
 
 const BASE_SUBS: SubscriptionDto[] = [
-  { id: "s-1", label: "机场 A（主力）", url: "https://fixture.invalid/sub-a", enabled: true, intervalSeconds: 3600, fetchMode: "direct", remarkFilter: "", filterMode: "exclude", sortOrder: 0, memo: "", userAgent: null, customHeaders: [], lastRefreshAt: "2026-11-26T01:12:00Z", nodeCount: 5 },
-  { id: "s-2", label: "备用订阅", url: "", enabled: false, intervalSeconds: 86400, fetchMode: "direct", remarkFilter: "", filterMode: "exclude", sortOrder: 0, memo: "", userAgent: null, customHeaders: [], lastRefreshAt: null, nodeCount: 0 },
+  { id: "s-1", label: "机场 A（主力）", url: "https://fixture.invalid/sub-a", enabled: true, intervalSeconds: 3600, fetchMode: "direct", remarkFilter: "", filterMode: "exclude", sortOrder: 0, memo: "", userAgent: null, customHeaders: [], clearRemovedNodes: true, lastRefreshAt: "2026-11-26T01:12:00Z", nodeCount: 5 },
+  { id: "s-2", label: "备用订阅", url: "", enabled: false, intervalSeconds: 86400, fetchMode: "direct", remarkFilter: "", filterMode: "exclude", sortOrder: 0, memo: "", userAgent: null, customHeaders: [], clearRemovedNodes: true, lastRefreshAt: null, nodeCount: 0 },
 ];
 
 const OFFERS: UpdateOfferDto[] = [

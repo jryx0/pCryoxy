@@ -138,9 +138,9 @@
 .op-disclosure { position: absolute; right: 8px; top: 7px; z-index: 20; }
 .op-disclosure .op-bar { position: absolute; right: 0; bottom: 100%; width: max-content; max-width: 95vw; padding: 8px; border: 1px solid var(--border-strong); box-shadow: var(--shadow-sm); }
 
-.ui-icon { width: 16px; height: 16px; flex: none; }
+.ui-icon { width: 16px; height: 16px; flex: none; vertical-align: middle; }
 .listen-pill, .tun-pill { border-radius: 999px; white-space: nowrap; }
-.listen-pill { background: var(--bg-elevated); color: var(--text-secondary); padding: 4px 8px; font-family: var(--font-mono); }
+.listen-pill { display: inline-flex; align-items: center; gap: 4px; background: var(--bg-elevated); color: var(--text-secondary); padding: 4px 8px; font-family: var(--font-mono); }
 .tun-indicator { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); }
 .tun-pill[aria-checked="true"] { border-color: var(--status-active-border); background: var(--status-active-soft); }
 .tun-pill[aria-checked="true"] .tun-indicator { background: var(--status-active); }

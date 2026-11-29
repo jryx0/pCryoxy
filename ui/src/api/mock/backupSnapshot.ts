@@ -107,7 +107,7 @@ const subscription = object({
   id: text, label: text, url: text, enabled: bool, intervalSeconds: integer,
   fetchMode: oneOf("direct", "proxy", "auto"), remarkFilter: text, filterMode: oneOf("exclude", "include"),
   sortOrder: integer, memo: text, userAgent: nullText,
-  customHeaders: list(object({ name: text, value: text })), lastRefreshAt: nullText, nodeCount: integer,
+  customHeaders: list(object({ name: text, value: text })), clearRemovedNodes: optional(bool), lastRefreshAt: nullText, nodeCount: integer,
 });
 const group = object({
   id: text, label: text, strategy: oneOf("lowest_latency", "failover", "round_robin"),

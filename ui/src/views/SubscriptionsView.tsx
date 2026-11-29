@@ -3,6 +3,7 @@ import { errorText } from "../api/errors";
 import type { SubscriptionDraftDto, SubscriptionDto, SubscriptionFetchMode, SubscriptionFilterMode } from "../api/generated";
 import { apiClient, store } from "../state/store";
 import { formatTimestamp } from "../utils/format";
+import { Icon } from "../components/Icon";
 
 function draftFrom(sub: SubscriptionDto | null): SubscriptionDraftDto {
   return {
@@ -18,6 +19,7 @@ function draftFrom(sub: SubscriptionDto | null): SubscriptionDraftDto {
     memo: sub?.memo ?? "",
     userAgent: sub?.userAgent ?? "",
     customHeaders: sub?.customHeaders.map((header) => ({ ...header })) ?? [],
+    clearRemovedNodes: sub?.clearRemovedNodes ?? true,
   };
 }
 
@@ -26,6 +28,7 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
   const [headers, setHeaders] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
   const [saving, setSaving] = createSignal(false);
+  const [remote, setRemote] = createSignal(false);
 
   const close = () => {
     setDraft(null);
@@ -37,6 +40,7 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
 
   const open = (sub: SubscriptionDto | null) => {
     setDraft(draftFrom(sub));
+    setRemote(!!sub?.url);
     setHeaders(sub?.customHeaders.map((header) => `${header.name}: ${header.value}`).join("\n") ?? "");
     setError(null);
   };
@@ -48,7 +52,11 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
     event.preventDefault();
     const current = draft();
     if (!current || saving()) return;
-    const lines = headers().split(/\r?\n/).filter((line) => line.trim().length > 0);
+    if (remote() && !current.url.trim()) {
+      setError("远程订阅需要填写 URL。");
+      return;
+    }
+    const lines = remote() ? headers().split(/\r?\n/).filter((line) => line.trim().length > 0) : [];
     const customHeaders: NonNullable<SubscriptionDraftDto["customHeaders"]> = [];
     for (const line of lines) {
       const separator = line.indexOf(":");
@@ -60,7 +68,7 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
     }
     setSaving(true);
     setError(null);
-    const result = await apiClient.call("subscription_upsert", { ...current, customHeaders });
+    const result = await apiClient.call("subscription_upsert", { ...current, url: remote() ? current.url : "", customHeaders });
     setSaving(false);
     if (!result.ok) {
       setError(errorText(result.error));
@@ -79,17 +87,18 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
       </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th>分组</th><th>订阅地址</th><th>节点</th><th>上次更新</th><th>操作</th></tr></thead>
+          <thead><tr><th>分组</th><th>类型</th><th>订阅地址</th><th>节点</th><th>上次更新</th><th>操作</th></tr></thead>
           <tbody>
             <For each={store.subscriptions}>
               {(sub) => <tr>
                 <td>{sub.label}</td>
+                <td><Icon name={sub.url ? "subscriptions" : "folder"}/>{sub.url ? "远程订阅" : "本地分组"}</td>
                 <td>{sub.url || "本地分组"}</td>
                 <td class="num">{sub.nodeCount}</td>
                 <td>{formatTimestamp(sub.lastRefreshAt)}</td>
                 <td><div class="toolbar-group">
-                  <button type="button" class="btn btn-xs" onClick={() => open(sub)}>编辑</button>
-                  <button type="button" class="btn btn-xs" disabled={!sub.url} onClick={() => void store.refreshSubscription(sub.id)}>更新</button>
+                  <button type="button" class="btn btn-xs" onClick={() => open(sub)}><Icon name="edit"/>编辑</button>
+                  <button type="button" class="btn btn-xs" disabled={!sub.url} onClick={() => void store.refreshSubscription(sub.id)}><Icon name="refresh"/>更新</button>
                 </div></td>
               </tr>}
             </For>
@@ -105,8 +114,14 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
               <button type="button" class="btn btn-ghost" onClick={dismiss}>关闭</button>
             </div>
             <div class="modal-body">
+              <fieldset>
+                <legend>类型</legend>
+                <label><input type="radio" name="subscription-type" checked={!remote()} onChange={() => setRemote(false)} /> 本地分组</label>
+                <label><input type="radio" name="subscription-type" checked={remote()} onChange={() => setRemote(true)} /> 远程订阅</label>
+              </fieldset>
               <label class="field-group">名称<input class="input" required value={value().label} onInput={(e) => update({ label: e.currentTarget.value })} /></label>
-              <label class="field-group">订阅 URL（留空为本地分组）<input class="input" type="text" autocomplete="off" value={value().url} onInput={(e) => update({ url: e.currentTarget.value })} /></label>
+              <Show when={remote()}>
+              <label class="field-group">订阅 URL<input class="input" type="text" autocomplete="off" required={remote()} value={value().url} onInput={(e) => update({ url: e.currentTarget.value })} /></label>
               <label><input type="checkbox" checked={value().enabled} onChange={(e) => update({ enabled: e.currentTarget.checked })} /> 启用更新</label>
               <label class="field-group">更新间隔（秒，0 为手动）<input class="input" type="number" min="0" max="4294967295" value={value().intervalSeconds} onInput={(e) => update({ intervalSeconds: Number(e.currentTarget.value) })} /></label>
               <label class="field-group">拉取方式<select class="select" value={value().fetchMode} onChange={(e) => update({ fetchMode: e.currentTarget.value as SubscriptionFetchMode })}>
@@ -118,6 +133,8 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
               </select></label>
               <label class="field-group">User-Agent<input class="input" value={value().userAgent ?? ""} onInput={(e) => update({ userAgent: e.currentTarget.value })} /></label>
               <label class="field-group">自定义请求头（每行一对）<textarea class="textarea" autocomplete="off" value={headers()} onInput={(e) => setHeaders(e.currentTarget.value)} /></label>
+              <label><input type="checkbox" checked={value().clearRemovedNodes} onChange={(e) => update({ clearRemovedNodes: e.currentTarget.checked })} /> 更新时清除远端已下线节点</label>
+              </Show>
               <label class="field-group">排序<input class="input" type="number" value={value().sortOrder ?? 0} onInput={(e) => update({ sortOrder: Number(e.currentTarget.value) })} /></label>
               <label class="field-group">备注<textarea class="textarea" value={value().memo ?? ""} onInput={(e) => update({ memo: e.currentTarget.value })} /></label>
               <Show when={error()}>{(message) => <div class="alert alert-danger" role="alert">{message()}</div>}</Show>

@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import type { RuntimeLogEntry } from "../api/generated";
 import { store } from "../state/store";
 import { OperationBar } from "./OperationBar";
+import { Icon } from "./Icon";
 
 function formatLog(entry: RuntimeLogEntry): string {
   const record = entry.record;
@@ -65,7 +66,7 @@ export function RuntimeLogPanel() {
   return <section class="log-panel" aria-label="实时运行日志" style={{ height: expanded() ? `${height()}px` : "var(--opbar-height)" }}>
     <Show when={expanded()}><div class="log-resize" role="separator" aria-label="拖动调整日志高度" onPointerDown={drag} /></Show>
     <div class="log-toolbar">
-      <button type="button" class="btn btn-xs" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>{expanded() ? "▼ 收起日志" : "▲ 展开日志"}</button>
+      <button type="button" class="btn btn-xs" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}><Icon name="terminal"/>{expanded() ? "▼ 收起日志" : "▲ 展开日志"}</button>
       <Show when={expanded()} fallback={<span class="log-preview mono">{visible().at(-1)?.text ?? "暂无运行日志"}</span>}>
         <input aria-label="关键字正则过滤" class={`input input-sm ${pattern().error ? "field-invalid" : ""}`} style={{ width: "160px" }} placeholder="关键字正则过滤" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
         <div class="segmented"><For each={["ALL","INFO","WARN","ERR"] as const}>{(value) => <button class="seg-btn" classList={{active: level() === value}} aria-pressed={level() === value} onClick={() => setLevel(value)}>{value}</button>}</For></div>
@@ -73,8 +74,8 @@ export function RuntimeLogPanel() {
       <button type="button" class="btn btn-xs" onClick={async () => {
         try { await navigator.clipboard.writeText(lines().join("\n")); store.pushToast("success", "日志已复制。"); }
         catch { store.pushToast("error", "复制日志失败。"); }
-      }}>复制</button>
-      <button type="button" class="btn btn-xs" onClick={() => { store.clearRuntimeLogs(); setVisible([]); }}>清空</button>
+      }}><Icon name="copy"/>复制</button>
+      <button type="button" class="btn btn-xs" onClick={() => { store.clearRuntimeLogs(); setVisible([]); }}><Icon name="delete"/>清空</button>
       <Show when={expanded()}><label><input type="checkbox" checked={autoRefresh()} onChange={(e) => setAutoRefresh(e.currentTarget.checked)} /> 自动刷新</label></Show>
       <label><input type="checkbox" checked={autoScroll()} onChange={(e) => setAutoScroll(e.currentTarget.checked)} /> 自动滚动</label>
       <Show when={pattern().error}><span role="alert" class="field-error-msg">正则表达式无效</span></Show>

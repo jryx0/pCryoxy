@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 pub type Id = String;
 pub type U64 = String;
 
@@ -646,6 +650,8 @@ dto! {
         pub memo: String,
         pub user_agent: Option<String>,
         pub custom_headers: Vec<SubscriptionHeader>,
+        #[serde(default = "default_true")]
+        pub clear_removed_nodes: bool,
         pub last_refresh_at: Option<String>,
         pub node_count: u32,
     }
@@ -1099,6 +1105,8 @@ dto! {
     pub struct SubscriptionDraftDto {
         pub id: Option<Id>, pub label: String, pub url: String, pub enabled: bool,
         pub interval_seconds: u32, pub fetch_mode: SubscriptionFetchMode,
+        #[serde(default = "default_true")]
+        pub clear_removed_nodes: bool,
         #[serde(default)]
         #[cfg_attr(feature = "typescript", ts(optional))]
         pub remark_filter: Option<String>,

@@ -698,6 +698,50 @@ fn assign_subscription_nodes(state: &mut PersistedState, subscription_id: &str, 
     }
 }
 
+fn node_is_explicitly_referenced(
+    state: &PersistedState,
+    snapshot: &core_ir::Snapshot,
+    id: NodeId,
+) -> bool {
+    snapshot.groups.iter().any(|group| {
+        group
+            .members
+            .iter()
+            .any(|member| matches!(member, Member::Node(node) if *node == id))
+    }) || state.routing_rulesets.as_ref().is_some_and(|sets| {
+        sets.items.iter().flat_map(|set| &set.rules).any(|rule| {
+            matches!(&rule.action, plugin_sdk::public_dto::ActionDto::Node { node_id }
+                if decimal_id(node_id, "node").ok() == Some(id.0))
+        })
+    }) || snapshot.rules.iter().any(|rule| {
+        Some(rule.id.0) != state.default_proxy_rule_id
+            && !state.proxy_rule_ids.contains(&rule.id.0)
+            && matches!(rule.action, Action::Node(node) if node == id)
+    })
+}
+
+fn remove_nodes_from_snapshot(
+    state: &PersistedState,
+    candidate: &mut core_ir::Snapshot,
+    ids: &BTreeSet<NodeId>,
+) -> bool {
+    let active_removed = state.active_proxy_target.as_ref().is_some_and(|target| {
+        matches!(target_action(candidate, target), Ok(Action::Node(id)) if ids.contains(&id))
+    });
+    if active_removed {
+        candidate
+            .rules
+            .retain(|rule| Some(rule.id.0) != state.default_proxy_rule_id);
+        for rule in &mut candidate.rules {
+            if state.proxy_rule_ids.contains(&rule.id.0) {
+                rule.action = Action::Reject;
+            }
+        }
+    }
+    candidate.nodes.retain(|node| !ids.contains(&node.id));
+    active_removed
+}
+
 async fn fetch_subscription_body(
     url: Zeroizing<String>,
     route: SubscriptionFetchRoute,
@@ -1658,6 +1702,7 @@ where
                     memo: item.memo.clone(),
                     user_agent: item.user_agent.clone(),
                     custom_headers: item.custom_headers.clone(),
+                    clear_removed_nodes: item.clear_removed_nodes,
                     last_refresh_at: item.last_refresh_at.clone(),
                     node_count: item.node_count,
                 })
@@ -2414,14 +2459,15 @@ where
         let prepared = self
             .store
             .with_mut(|store| {
-                protocol_parser::prepare_filtered_subscription(
-                    &current,
-                    body,
-                    store,
-                    pattern,
-                    filter_mode,
-                )
-                .map_err(|error| {
+                let prepare = if matches!(
+                    completion.action,
+                    SubscriptionDownloadAction::Refresh { .. }
+                ) {
+                    protocol_parser::prepare_subscription_refresh
+                } else {
+                    protocol_parser::prepare_filtered_subscription
+                };
+                prepare(&current, body, store, pattern, filter_mode).map_err(|error| {
                     match error {
                         protocol_parser::ParseError::Storage => "secret-store",
                         protocol_parser::ParseError::StagingCleanup => "staging-cleanup",
@@ -2442,6 +2488,12 @@ where
         }
         let skipped_count = prepared.skipped_lines().len() as u32;
         let matched_nodes: Vec<_> = prepared.matched_nodes().iter().map(|node| node.0).collect();
+        let present_nodes: BTreeSet<_> =
+            prepared.present_existing_nodes().iter().copied().collect();
+        let has_invalid_lines = prepared
+            .skipped_lines()
+            .iter()
+            .any(|line| line.code != "filtered");
         let skip_reasons = reasons
             .into_iter()
             .map(|(code, count)| SubscriptionSkipReason {
@@ -2450,7 +2502,33 @@ where
             })
             .collect();
         let staged = prepared.staged_refs().to_vec();
-        let change = prepared.into_change();
+        let mut change = prepared.into_change();
+        let mut removed = BTreeSet::new();
+        let mut active_removed = false;
+        if let SubscriptionDownloadAction::Refresh { id } = &completion.action
+            && let Some(subscription) = self.state.subscriptions.iter().find(|item| item.id == *id)
+            && subscription.clear_removed_nodes
+        {
+            removed = subscription
+                .node_ids
+                .iter()
+                .copied()
+                .filter(|id| !present_nodes.contains(&NodeId(*id)))
+                .map(NodeId)
+                .filter(|id| !node_is_explicitly_referenced(&self.state, &current, *id))
+                .collect();
+            if !removed.is_empty() {
+                if has_invalid_lines {
+                    return Err(self.fail_before_commit(&staged, ErrorCode::InvalidInput));
+                }
+                let mut candidate = change.snapshot().as_snapshot().clone();
+                active_removed = remove_nodes_from_snapshot(&self.state, &mut candidate, &removed);
+                change = match validate_change(&current, ParsedChange::Replace(candidate)) {
+                    Ok(change) => change,
+                    Err(_) => return Err(self.fail_before_commit(&staged, ErrorCode::InvalidInput)),
+                };
+            }
+        }
         let kind = match &completion.action {
             SubscriptionDownloadAction::Import {
                 replacement_id,
@@ -2482,6 +2560,7 @@ where
                         memo: String::new(),
                         user_agent: None,
                         custom_headers: Vec::new(),
+                        clear_removed_nodes: true,
                         last_refresh_at: None,
                         last_refresh_epoch_ms: None,
                         node_count: 0,
@@ -2515,6 +2594,16 @@ where
                 self.commit_change_with_staged(
                     change,
                     move |state| {
+                        if active_removed {
+                            state.active_proxy_target = None;
+                            state.default_proxy_rule_id = None;
+                        }
+                        for subscription in &mut state.subscriptions {
+                            subscription
+                                .node_ids
+                                .retain(|node| !removed.contains(&NodeId(*node)));
+                            subscription.node_count = subscription.node_ids.len() as u32;
+                        }
                         if let Some(subscription) =
                             state.subscriptions.iter_mut().find(|item| item.id == id)
                         {
@@ -3328,36 +3417,25 @@ where
             .iter()
             .map(|id| decimal_id(id, "node").map(NodeId))
             .collect::<Result<_, _>>()?;
-        if self.state.active_proxy_target.as_ref().is_some_and(|target| {
-            matches!(target_action(self.snapshot.as_snapshot(), target), Ok(Action::Node(target)) if ids.contains(&target))
-        }) || self.state.routing_rulesets.as_ref().is_some_and(|sets| {
-            sets.items.iter().flat_map(|set| &set.rules).any(|rule| {
-                matches!(&rule.action, plugin_sdk::public_dto::ActionDto::Node { node_id }
-                    if decimal_id(node_id, "node").ok().is_some_and(|id| ids.contains(&NodeId(id))))
-            })
-        }) || self.snapshot.as_snapshot().groups.iter().any(|group| {
-            group
-                .members
-                .iter()
-                .any(|member| matches!(member, Member::Node(id) if ids.contains(id)))
-        }) || self
-            .snapshot
-            .as_snapshot()
-            .rules
+        if ids
             .iter()
-            .any(|rule| matches!(rule.action, Action::Node(id) if ids.contains(&id)))
+            .any(|id| node_is_explicitly_referenced(&self.state, self.snapshot.as_snapshot(), *id))
         {
             return Err(ErrorCode::Referenced);
         }
         let mut candidate = self.snapshot.as_snapshot().clone();
         candidate.revision = self.next_revision()?;
-        candidate.nodes.retain(|node| !ids.contains(&node.id));
+        let active_removed = remove_nodes_from_snapshot(&self.state, &mut candidate, &ids);
         let change = validate_change(
             self.snapshot.as_snapshot(),
             ParsedChange::Replace(candidate),
         )
         .map_err(|_| ErrorCode::InvalidInput)?;
         self.commit_change_with(change, move |state| {
+            if active_removed {
+                state.active_proxy_target = None;
+                state.default_proxy_rule_id = None;
+            }
             for subscription in &mut state.subscriptions {
                 let before = subscription.node_ids.len();
                 subscription
@@ -4551,6 +4629,7 @@ where
                 memo: String::new(),
                 user_agent: None,
                 custom_headers: Vec::new(),
+                clear_removed_nodes: true,
                 last_refresh_at: None,
                 last_refresh_epoch_ms: None,
                 node_count: 0,
@@ -4564,6 +4643,7 @@ where
         subscription.enabled = draft.enabled;
         subscription.interval_seconds = draft.interval_seconds;
         subscription.fetch_mode = draft.fetch_mode;
+        subscription.clear_removed_nodes = draft.clear_removed_nodes;
         if let Some(pattern) = draft.remark_filter {
             subscription.remark_filter = pattern;
         }
@@ -7525,6 +7605,7 @@ mod tests {
             memo: String::new(),
             user_agent: None,
             custom_headers: Vec::new(),
+            clear_removed_nodes: true,
             last_refresh_at: None,
             last_refresh_epoch_ms: None,
             node_count: 0,
@@ -8369,6 +8450,7 @@ mod tests {
             memo: String::new(),
             user_agent: None,
             custom_headers: Vec::new(),
+            clear_removed_nodes: true,
             last_refresh_at: None,
             last_refresh_epoch_ms: None,
             node_count: 0,
@@ -9816,6 +9898,24 @@ mod tests {
             .unwrap();
         assert_eq!(response["value"]["rules"][0]["action"]["kind"], "proxy");
         assert_eq!(response["value"]["rules"].as_array().unwrap().len(), 1);
+        let confirm = runtime.block_on(host.dispatch(
+            Command::ConfirmationOpen,
+            request(
+                Command::ConfirmationOpen,
+                serde_json::json!({"action":"remove_nodes","nodeIds":[second.0.to_string()]}),
+                Some("4"),
+            ),
+        ));
+        let confirmation = confirm["value"]["confirmationId"].as_str().unwrap();
+        assert!(runtime.block_on(host.nodes_remove(request(
+            Command::NodesRemove,
+            serde_json::json!({"nodeIds":[second.0.to_string()],"confirmationId":confirmation}),
+            Some("4"),
+        ))).is_ok());
+        assert!(host.snapshot.as_snapshot().rules[0].action == Action::Reject);
+        assert!(host.state.active_proxy_target.is_none());
+        assert!(host.scheduler.core().dns_target.is_none());
+        assert!(validate_active_proxy_state(&host.state, host.snapshot.as_snapshot()).is_ok());
     }
 
     #[test]
@@ -10138,6 +10238,372 @@ mod tests {
     }
 
     #[test]
+    fn removing_active_node_fails_closed_and_respects_group_references() {
+        let mut host = host(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(
+            runtime
+                .block_on(host.apply_import_bytes(b"vless://fixture-secret@fixture.invalid:443"))
+                .is_ok()
+        );
+        let node = host.snapshot.as_snapshot().nodes[0].id;
+        assert!(
+            runtime
+                .block_on(host.scheduler.start(host.snapshot.clone()))
+                .is_ok()
+        );
+        let open = |host: &mut TestHost, revision: &str| {
+            let reply = runtime.block_on(host.dispatch(
+                Command::ConfirmationOpen,
+                request(
+                    Command::ConfirmationOpen,
+                    serde_json::json!({"action":"remove_nodes","nodeIds":[node.0.to_string()]}),
+                    Some(revision),
+                ),
+            ));
+            reply["value"]["confirmationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let confirmation = open(&mut host, "2");
+        let result = runtime.block_on(host.nodes_remove(request(
+            Command::NodesRemove,
+            serde_json::json!({"nodeIds":[node.0.to_string()],"confirmationId":confirmation}),
+            Some("2"),
+        )));
+        assert!(result.is_ok());
+        assert!(host.snapshot.as_snapshot().nodes.is_empty());
+        assert!(host.state.active_proxy_target.is_none());
+        assert!(host.state.default_proxy_rule_id.is_none());
+        assert!(host.scheduler.core().dns_target.is_none());
+        assert!(validate_active_proxy_state(&host.state, host.snapshot.as_snapshot()).is_ok());
+
+        assert!(
+            runtime
+                .block_on(host.apply_import_bytes(b"vless://fixture-secret@fixture.invalid:443"))
+                .is_ok()
+        );
+        let node = host.snapshot.as_snapshot().nodes[0].id;
+        let group = request(
+            Command::GroupUpsert,
+            serde_json::json!({
+                "id": null, "label": "fixture", "strategy": "failover",
+                "nodeIds": [node.0.to_string()], "toleranceMs": 0
+            }),
+            Some("4"),
+        );
+        assert!(runtime.block_on(host.group_upsert(group)).is_ok());
+        let mut confirmation_request = request(
+            Command::ConfirmationOpen,
+            serde_json::json!({"action":"remove_nodes","nodeIds":[node.0.to_string()]}),
+            Some("5"),
+        );
+        confirmation_request["requestId"] =
+            serde_json::json!("00000000-0000-4000-8000-000000000001");
+        let reply =
+            runtime.block_on(host.dispatch(Command::ConfirmationOpen, confirmation_request));
+        let confirmation = reply["value"]["confirmationId"].as_str().unwrap();
+        assert!(matches!(
+            runtime.block_on(host.nodes_remove(request(
+                Command::NodesRemove,
+                serde_json::json!({"nodeIds":[node.0.to_string()],"confirmationId":confirmation}),
+                Some("5")
+            ))),
+            Err(ErrorCode::Referenced)
+        ));
+        assert_eq!(host.snapshot.as_snapshot().nodes.len(), 1);
+    }
+
+    #[test]
+    fn subscription_refresh_prunes_only_when_enabled() {
+        for clear_removed_nodes in [false, true] {
+            let mut host = host(true);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let import = SubscriptionDownloadCompletion {
+                original: request(Command::ImportSubmit, serde_json::json!({}), Some("1")),
+                revision: 1,
+                action: SubscriptionDownloadAction::Import {
+                    replacement_id: None,
+                    label: "fixture".into(),
+                    enabled: true,
+                    interval_seconds: 0,
+                    fetch_mode: SubscriptionFetchMode::Direct,
+                    url: Zeroizing::new("https://fixture.invalid/sub".into()),
+                },
+                command: Command::ImportSubmit,
+            };
+            assert!(
+                runtime
+                    .block_on(host.complete_subscription_inner(
+                        b"vless://fixture-secret@one.invalid:443",
+                        &import,
+                    ))
+                    .is_ok()
+            );
+            let old = host.snapshot.as_snapshot().nodes[0].id;
+            let id = host.state.subscriptions[0].id.clone();
+            host.state.subscriptions[0].clear_removed_nodes = clear_removed_nodes;
+            assert!(
+                runtime
+                    .block_on(host.scheduler.start(host.snapshot.clone()))
+                    .is_ok()
+            );
+            let refresh = SubscriptionDownloadCompletion {
+                original: request(
+                    Command::SubscriptionRefresh,
+                    serde_json::json!({"id":id}),
+                    Some("2"),
+                ),
+                revision: 2,
+                action: SubscriptionDownloadAction::Refresh { id },
+                command: Command::SubscriptionRefresh,
+            };
+            assert!(
+                runtime
+                    .block_on(host.complete_subscription_inner(
+                        b"vless://other-secret@two.invalid:443",
+                        &refresh,
+                    ),)
+                    .is_ok()
+            );
+            assert_eq!(
+                host.snapshot
+                    .as_snapshot()
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == old),
+                !clear_removed_nodes
+            );
+            assert_eq!(
+                host.state.subscriptions[0].node_count,
+                if clear_removed_nodes { 1 } else { 2 }
+            );
+            if clear_removed_nodes {
+                assert!(host.state.active_proxy_target.is_none());
+                assert!(host.scheduler.core().dns_target.is_none());
+                assert!(
+                    validate_active_proxy_state(&host.state, host.snapshot.as_snapshot()).is_ok()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn subscription_refresh_preserves_filtered_and_referenced_nodes() {
+        let mut host = host(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let import = SubscriptionDownloadCompletion {
+            original: request(Command::ImportSubmit, serde_json::json!({}), Some("1")),
+            revision: 1,
+            action: SubscriptionDownloadAction::Import {
+                replacement_id: None,
+                label: "fixture".into(),
+                enabled: true,
+                interval_seconds: 0,
+                fetch_mode: SubscriptionFetchMode::Direct,
+                url: Zeroizing::new("https://fixture.invalid/sub".into()),
+            },
+            command: Command::ImportSubmit,
+        };
+        assert!(runtime.block_on(host.complete_subscription_inner(
+            b"vless://first@one.invalid:443#filtered\nvless://second@two.invalid:443#referenced", &import)).is_ok());
+        let nodes: Vec<_> = host
+            .snapshot
+            .as_snapshot()
+            .nodes
+            .iter()
+            .map(|node| node.id)
+            .collect();
+        assert!(runtime.block_on(host.group_upsert(request(Command::GroupUpsert,
+            serde_json::json!({"id":null,"label":"fixture","strategy":"failover","nodeIds":[nodes[1].0.to_string()],"toleranceMs":0}),
+            Some("2")))).is_ok());
+        host.state.subscriptions[0].remark_filter = "filtered".into();
+        host.state.subscriptions[0].filter_mode = SubscriptionFilterMode::Exclude;
+        let id = host.state.subscriptions[0].id.clone();
+        let refresh = SubscriptionDownloadCompletion {
+            original: request(
+                Command::SubscriptionRefresh,
+                serde_json::json!({"id":id}),
+                Some("3"),
+            ),
+            revision: 3,
+            action: SubscriptionDownloadAction::Refresh { id },
+            command: Command::SubscriptionRefresh,
+        };
+        assert!(
+            runtime
+                .block_on(host.complete_subscription_inner(
+                    b"vless://first@one.invalid:443#filtered\nvless://third@three.invalid:443#new",
+                    &refresh
+                ))
+                .is_ok()
+        );
+        assert!(nodes.iter().all(|id| {
+            host.snapshot
+                .as_snapshot()
+                .nodes
+                .iter()
+                .any(|node| node.id == *id)
+        }));
+        assert_eq!(host.state.subscriptions[0].node_count, 3);
+        let id = host.state.subscriptions[0].id.clone();
+        let refresh = SubscriptionDownloadCompletion {
+            original: request(
+                Command::SubscriptionRefresh,
+                serde_json::json!({"id":id}),
+                Some("4"),
+            ),
+            revision: 4,
+            action: SubscriptionDownloadAction::Refresh { id },
+            command: Command::SubscriptionRefresh,
+        };
+        assert!(
+            runtime
+                .block_on(host.complete_subscription_inner(
+                    b"vless://first@one.invalid:443#filtered",
+                    &refresh
+                ))
+                .is_ok()
+        );
+        assert!(nodes.iter().all(|id| {
+            host.snapshot
+                .as_snapshot()
+                .nodes
+                .iter()
+                .any(|node| node.id == *id)
+        }));
+        assert_eq!(host.state.subscriptions[0].node_count, 2);
+    }
+
+    #[test]
+    fn subscription_refresh_does_not_prune_when_lines_cannot_be_parsed() {
+        let mut host = host(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let import = SubscriptionDownloadCompletion {
+            original: request(Command::ImportSubmit, serde_json::json!({}), Some("1")),
+            revision: 1,
+            action: SubscriptionDownloadAction::Import {
+                replacement_id: None,
+                label: "fixture".into(),
+                enabled: true,
+                interval_seconds: 0,
+                fetch_mode: SubscriptionFetchMode::Direct,
+                url: Zeroizing::new("https://fixture.invalid/sub".into()),
+            },
+            command: Command::ImportSubmit,
+        };
+        assert!(
+            runtime
+                .block_on(
+                    host.complete_subscription_inner(b"vless://first@one.invalid:443", &import)
+                )
+                .is_ok()
+        );
+        let id = host.state.subscriptions[0].id.clone();
+        let refresh = SubscriptionDownloadCompletion {
+            original: request(
+                Command::SubscriptionRefresh,
+                serde_json::json!({"id":id}),
+                Some("2"),
+            ),
+            revision: 2,
+            action: SubscriptionDownloadAction::Refresh { id },
+            command: Command::SubscriptionRefresh,
+        };
+        assert!(matches!(
+            runtime.block_on(host.complete_subscription_inner(
+                b"vless://second@two.invalid:443\nunsupported://bad",
+                &refresh
+            )),
+            Err(ErrorCode::InvalidInput)
+        ));
+        assert_eq!(host.snapshot.as_snapshot().nodes.len(), 1);
+        assert_eq!(host.state.subscriptions[0].node_count, 1);
+        assert_eq!(
+            host.store.with_mut(|store| Ok(store.staged.len())).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn subscription_empty_refresh_clears_last_active_node() {
+        let mut host = host(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let import = SubscriptionDownloadCompletion {
+            original: request(Command::ImportSubmit, serde_json::json!({}), Some("1")),
+            revision: 1,
+            action: SubscriptionDownloadAction::Import {
+                replacement_id: None,
+                label: "fixture".into(),
+                enabled: true,
+                interval_seconds: 0,
+                fetch_mode: SubscriptionFetchMode::Direct,
+                url: Zeroizing::new("https://fixture.invalid/sub".into()),
+            },
+            command: Command::ImportSubmit,
+        };
+        assert!(
+            runtime
+                .block_on(
+                    host.complete_subscription_inner(b"vless://first@one.invalid:443", &import)
+                )
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .block_on(host.scheduler.start(host.snapshot.clone()))
+                .is_ok()
+        );
+        let id = host.state.subscriptions[0].id.clone();
+        let refresh = SubscriptionDownloadCompletion {
+            original: request(
+                Command::SubscriptionRefresh,
+                serde_json::json!({"id":id}),
+                Some("2"),
+            ),
+            revision: 2,
+            action: SubscriptionDownloadAction::Refresh { id },
+            command: Command::SubscriptionRefresh,
+        };
+        assert!(
+            runtime
+                .block_on(host.complete_subscription_inner(b" \r\n", &refresh))
+                .is_ok()
+        );
+        assert!(host.snapshot.as_snapshot().nodes.is_empty());
+        assert!(host.state.active_proxy_target.is_none());
+        assert!(host.scheduler.core().dns_target.is_none());
+        assert_eq!(host.state.subscriptions[0].node_count, 0);
+    }
+
+    #[test]
+    fn legacy_subscription_data_defaults_to_clearing_removed_nodes() {
+        let persisted: PersistedSubscription = serde_json::from_value(serde_json::json!({
+            "id":"fixture", "label":"fixture", "enabled":true, "intervalSeconds":0,
+            "lastRefreshAt":null, "nodeCount":0, "url":""
+        }))
+        .unwrap();
+        let draft: SubscriptionDraftDto = serde_json::from_value(serde_json::json!({
+            "id":null, "label":"fixture", "url":"", "enabled":true,
+            "intervalSeconds":0, "fetchMode":"auto"
+        }))
+        .unwrap();
+        assert!(persisted.clear_removed_nodes);
+        assert!(draft.clear_removed_nodes);
+    }
+
+    #[test]
     fn downloaded_subscription_updates_persisted_metadata() {
         let mut host = host(true);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -10185,6 +10651,7 @@ mod tests {
         assert!(subscription.last_refresh_at.is_some());
         assert_eq!(host.snapshot.as_snapshot().revision.get(), 2);
 
+        host.state.subscriptions[0].clear_removed_nodes = false;
         host.state.subscriptions[0].remark_filter = "second".into();
         host.state.subscriptions[0].filter_mode = SubscriptionFilterMode::Include;
         let refresh_original = request(

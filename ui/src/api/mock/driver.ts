@@ -563,7 +563,7 @@ export class MockDriver implements Driver {
       this.sealedLanCredential = preparedLan;
       committed = true;
       this.world.nodes = raw.nodes;
-      this.world.subs = raw.subscriptions;
+      this.world.subs = raw.subscriptions.map((sub) => ({ ...sub, clearRemovedNodes: sub.clearRemovedNodes ?? true }));
       this.world.groups = raw.groups;
       this.world.rules = raw.rules;
       this.world.health = raw.health;
@@ -1219,6 +1219,7 @@ export class MockDriver implements Driver {
               memo: "",
               userAgent: null,
               customHeaders: [],
+              clearRemovedNodes: true,
               url: input.url,
               lastRefreshAt: new Date().toISOString(),
               nodeCount: added.length,
@@ -1368,11 +1369,16 @@ export class MockDriver implements Driver {
         const referencedByGroup = this.world.groups.some((g) => g.nodeIds.some((id) => idSet.has(id)));
         const referencedByRule = this.world.rules.some(
           (r) => r.action.kind === "node" && idSet.has(r.action.nodeId),
-        );
+        ) || this.routingRulesets.items.some((set) => set.rules.some(
+          (r) => r.action.kind === "node" && idSet.has(r.action.nodeId),
+        ));
         if (referencedByGroup || referencedByRule) return this.err("referenced");
         const op = this.recordOp("config_apply", "running", 40);
         this.schedule(240, () => {
           this.world.nodes = this.world.nodes.filter((n) => !idSet.has(n.view.id));
+          if (this.activeTarget?.kind === "node" && idSet.has(this.activeTarget.nodeId)) {
+            this.activeTarget = null;
+          }
           for (const id of ids) {
             const secret = this.sealedCredentials.get(id);
             if (secret) { secret.iv.fill(0); new Uint8Array(secret.ciphertext).fill(0); this.sealedCredentials.delete(id); }
@@ -1434,13 +1440,14 @@ export class MockDriver implements Driver {
           if (sub) {
             Object.assign(sub, { label: p.label, url: p.url, enabled: p.enabled, intervalSeconds: p.intervalSeconds, fetchMode: p.fetchMode,
               remarkFilter: p.remarkFilter ?? sub.remarkFilter, filterMode: p.filterMode ?? sub.filterMode,
-              sortOrder: p.sortOrder ?? sub.sortOrder, memo: p.memo ?? sub.memo, userAgent, customHeaders: clone(headers) });
+              sortOrder: p.sortOrder ?? sub.sortOrder, memo: p.memo ?? sub.memo, userAgent, customHeaders: clone(headers),
+              clearRemovedNodes: p.clearRemovedNodes ?? true });
           } else {
             this.world.subs.push({
               id: `s-${this.nextSubNum++}`, label: p.label, url: p.url, enabled: p.enabled,
               intervalSeconds: p.intervalSeconds, fetchMode: p.fetchMode, remarkFilter: p.remarkFilter ?? "",
               filterMode: p.filterMode ?? "exclude", sortOrder: p.sortOrder ?? 0, memo: p.memo ?? "",
-              userAgent, customHeaders: clone(headers), lastRefreshAt: null, nodeCount: 0,
+              userAgent, customHeaders: clone(headers), clearRemovedNodes: p.clearRemovedNodes ?? true, lastRefreshAt: null, nodeCount: 0,
             });
           }
           this.bumpRevision();

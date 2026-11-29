@@ -141,7 +141,33 @@ export function NodesView() {
     setActionError(null);
     const res = await store.removeNodes(ids);
     if (!res.ok && !res.cancelled && res.error) {
-      setActionError(errorText(res.error));
+      if (res.error.code === "referenced") {
+        const selected = new Set(ids);
+        const sources = store.groups
+          .filter((group) => group.nodeIds.some((id) => selected.has(id)))
+          .map((group) => `策略组「${group.label}」`);
+        const rulesets = store.routingRulesets();
+        if (rulesets) {
+          for (const set of rulesets.items) {
+            for (const rule of set.rules) {
+              if (rule.action.kind === "node" && selected.has(rule.action.nodeId)) {
+                sources.push(`规则集「${set.name}」中的规则 ${rule.id}`);
+              }
+            }
+          }
+        } else {
+          for (const rule of store.rules) {
+            if (rule.action.kind === "node" && selected.has(rule.action.nodeId)) {
+              sources.push(`分流规则 ${rule.id}`);
+            }
+          }
+        }
+        setActionError(sources.length
+          ? `节点仍被以下位置引用：${sources.join("、")}。请先解除引用。`
+          : errorText(res.error));
+      } else {
+        setActionError(errorText(res.error));
+      }
       return;
     }
     if (res.ok) {
@@ -175,7 +201,7 @@ export function NodesView() {
           <button type="button" class={`btn btn-sm ${subscription() === "all" ? "btn-primary" : ""}`} onClick={() => setSubscription("all")}>全部</button>
           <For each={store.subscriptions}>{(sub) => <button type="button" class={`btn btn-sm ${subscription() === sub.id ? "btn-primary" : ""}`} onClick={() => setSubscription(sub.id)}>{sub.label}</button>}</For>
           <button type="button" class={`btn btn-sm ${subscription() === "other" ? "btn-primary" : ""}`} onClick={() => setSubscription("other")}>其他</button>
-          <button type="button" class="btn btn-sm" onClick={() => setGroupOpen(true)}>+ 分组</button>
+          <button type="button" class="btn btn-sm" onClick={() => setGroupOpen(true)}><Icon name="folder"/>分组</button>
         </div><div class="toolbar-group">
           <input
             class="input input-sm"
@@ -236,7 +262,7 @@ export function NodesView() {
               const result = await store.refreshSubscription(sub.id);
               if (!result.ok) break;
             }
-          })()}>更新订阅</button>
+          })()}><Icon name="refresh"/>更新订阅</button>
           <button type="button" class="btn btn-sm" onClick={() => {
             setSelected(new Set<string>());
             setQuery(""); setProtoFilter("all"); setHealthFilter("all"); setSubscription("all");
@@ -245,17 +271,17 @@ export function NodesView() {
         </div><div class="batch-area">
           <Show when={selectedIds().length > 0} fallback={<span class="muted">勾选节点进行批量操作</span>}>
             <span class="badge badge-accent">已选 {selectedIds().length} 项</span>
-            <button type="button" class="btn btn-sm" onClick={() => void store.startProbe(selectedIds())}>批量测速</button>
-            <select class="select select-sm" aria-label="移入分组" disabled={assigning() || !store.subscriptions.length} onChange={(e) => { const id = e.currentTarget.value; e.currentTarget.value = ""; void assignSelected(id); }}>
+            <button type="button" class="btn btn-sm" onClick={() => void store.startProbe(selectedIds())}><Icon name="probe"/>批量测速</button>
+            <span class="toolbar-group"><Icon name="folder"/><select class="select select-sm" aria-label="移入分组" disabled={assigning() || !store.subscriptions.length} onChange={(e) => { const id = e.currentTarget.value; e.currentTarget.value = ""; void assignSelected(id); }}>
               <option value="">移入分组 ▾</option>
               <For each={store.subscriptions}>{(sub) => <option value={sub.id}>{sub.label}</option>}</For>
-            </select>
+            </select></span>
             <button
               type="button"
               class="btn btn-sm btn-danger"
               onClick={() => void handleBatchDelete(selectedIds())}
             >
-              批量删除
+              <Icon name="delete"/>批量删除
             </button>
             <button class="btn btn-sm btn-ghost" onClick={() => setSelected(new Set())}>取消</button>
           </Show>
@@ -271,7 +297,7 @@ export function NodesView() {
 
       <Show when={actionError()}>
         {(msg) => (
-          <div class="alert alert-danger">
+          <div class="alert alert-danger" role="alert">
             <span>{msg()}</span>
             <button type="button" class="btn btn-xs btn-ghost" onClick={() => setActionError(null)}>
               关闭
@@ -391,9 +417,9 @@ export function NodesView() {
         <Show when={store.nodes.find(n => { const target = menu().target; return target.kind === "node" && target.nodeId === n.id; })} fallback={
         <button type="button" class="btn" onClick={() => { void store.activateTarget(menu().target); setContext(null); }}>设为活动主代理</button>
         }>{(node) => <>
-          <button class="btn" autofocus onClick={() => { setCredTarget(node()); setContext(null); }}>换凭据</button>
-          <button class="btn" onClick={() => { setShareTarget(node()); setContext(null); }}>复制链接</button><hr/>
-          <button class="btn btn-danger" onClick={() => { void handleBatchDelete([node().id]); setContext(null); }}>删除</button>
+          <button class="btn" autofocus onClick={() => { setCredTarget(node()); setContext(null); }}><Icon name="key"/>换凭据</button>
+          <button class="btn" onClick={() => { setShareTarget(node()); setContext(null); }}><Icon name="copy"/>复制链接</button><hr/>
+          <button class="btn btn-danger" onClick={() => { void handleBatchDelete([node().id]); setContext(null); }}><Icon name="delete"/>删除</button>
         </>}</Show>
         <button type="button" class="btn" onClick={() => setContext(null)}>关闭</button>
       </div></div>}</Show>
