@@ -153,8 +153,9 @@ export function GroupsView() {
             when={store.groups.length > 0}
             fallback={
               <div class="empty-state">
+                <span class="empty-mark"><Icon name="groups" /></span>
                 <strong>暂无策略组</strong>
-                <span class="muted">可创建故障转移、最低延迟或轮询均衡策略组。</span>
+                <span>可创建故障转移、最低延迟或轮询均衡策略组。</span>
               </div>
             }
           >
@@ -440,7 +441,7 @@ export function GroupsView() {
       <form class="panel view-stack" onSubmit={(e) => void handleSaveHealth(e)}>
         <div class="panel-header" style={{ "margin-bottom": 0 }}>
           <div>
-            <h2 class="panel-title">全局 HTTP 204 健康探测参数</h2>
+            <h2 class="panel-title"><Icon name="probe" />全局 HTTP 204 健康探测参数</h2>
             <span class="muted" style={{ "font-size": "12px" }}>
               P0 默认基线：30000ms 周期 / 5000ms 超时 / 16 并发 / 3 次失败隔离 / 2 次成功恢复
             </span>

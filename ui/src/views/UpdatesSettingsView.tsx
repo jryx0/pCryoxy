@@ -87,7 +87,7 @@ export function UpdatesSettingsView() {
       {/* Updates Check & Offers */}
       <div class="panel view-stack">
         <div class="panel-header" style={{ "margin-bottom": 0 }}>
-          <h2 class="panel-title">Core 与 Geo 在线更新</h2>
+          <h2 class="panel-title"><Icon name="refresh" />Core 与 Geo 在线更新</h2>
           <div class="toolbar-group">
             <button
               type="button"
@@ -112,8 +112,9 @@ export function UpdatesSettingsView() {
           when={store.offers.length > 0}
           fallback={
             <div class="empty-state">
+              <span class="empty-mark"><Icon name="refresh" /></span>
               <strong>尚未拉取更新列表</strong>
-              <span class="muted">点击上方按钮检查 Core 或 Geo 独立更新包。</span>
+              <span>点击上方按钮检查 Core 或 Geo 独立更新包。</span>
             </div>
           }
         >

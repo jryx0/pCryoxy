@@ -321,8 +321,9 @@ export function RoutingView() {
         when={draft().length > 0}
         fallback={
           <div class="empty-state">
+            <span class="empty-mark"><Icon name="routing" /></span>
             <strong>暂无分流规则</strong>
-            <span class="muted">可添加域名、IP/GeoIP、端口、网络与嗅探匹配规则。</span>
+            <span>可添加域名、IP/GeoIP、端口、网络与嗅探匹配规则。</span>
             <button type="button" class="btn btn-primary" onClick={openNewRule}>
               新建首条规则
             </button>

@@ -7,7 +7,7 @@ interface NavItem {
   label: string;
 }
 
-const NAV_ITEMS: ReadonlyArray<NavItem> = [
+export const NAV_ITEMS: ReadonlyArray<NavItem> = [
   { id: "nodes", label: "节点管理" },
   { id: "subscriptions", label: "订阅管理" },
   { id: "groups", label: "策略组与探测" },
@@ -44,7 +44,7 @@ export function Sidebar() {
         <button type="button" class="btn btn-xs" aria-expanded={store.navMode() === "expanded"}
           aria-label={store.navMode() === "expanded" ? "收起导航" : "展开导航"}
           onClick={() => store.setNavMode(store.navMode() === "expanded" ? "icons" : "expanded")}>
-          {(store.navMode() === "expanded") === (store.navDock() === "left") ? "◀" : "▶"}
+          <Icon name={(store.navMode() === "expanded") === (store.navDock() === "left") ? "chevronLeft" : "chevronRight"} />
         </button>
       </div>
 

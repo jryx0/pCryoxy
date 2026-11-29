@@ -83,8 +83,15 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
       <Show when={!props.onCreatedOrClosed}>
       <div class="toolbar">
         <span class="secondary">URL 留空可创建本地分组；保存分组不会立即拉取。</span>
-        <button type="button" class="btn btn-primary" onClick={() => open(null)}>新增分组</button>
+        <button type="button" class="btn btn-primary" onClick={() => open(null)}><Icon name="add" />新增分组</button>
       </div>
+      <Show when={store.subscriptions.length > 0} fallback={
+        <div class="empty-state">
+          <span class="empty-mark"><Icon name="subscriptions" /></span>
+          <strong>暂无分组</strong>
+          <span>点击上方「新增分组」，创建本地分组或添加远程订阅。</span>
+        </div>
+      }>
       <div class="table-wrap">
         <table class="data-table">
           <thead><tr><th>分组</th><th>类型</th><th>订阅地址</th><th>节点</th><th>上次更新</th><th>操作</th></tr></thead>
@@ -105,6 +112,7 @@ export function SubscriptionsView(props: { onCreatedOrClosed?: () => void }) {
           </tbody>
         </table>
       </div>
+      </Show>
       </Show>
       <Show when={draft()}>
         {(value) => <div class="overlay-backdrop" role="dialog" aria-modal="true" aria-labelledby="subscription-title">

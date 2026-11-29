@@ -73,6 +73,8 @@ export function NodesView() {
     return order === "none" ? matches() : [...matches()].sort((a,b) => a.latencyMs === null ? Number(b.latencyMs !== null)
       : b.latencyMs === null ? -1 : (a.latencyMs - b.latencyMs) * (order === "asc" ? 1 : -1));
   });
+  const showGroups = () => subscription() === "all" && !missingCredentialsOnly() && !query().trim()
+    && protoFilter() === "all" && healthFilter() === "all";
 
   const detailRequestKey = createMemo(() => {
     const stamp = store.snapshot()?.stamp;
@@ -259,17 +261,23 @@ export function NodesView() {
           <For each={store.subscriptions}>{(sub) => <button type="button" class={`btn btn-sm ${subscription() === sub.id ? "btn-primary" : ""}`} onClick={() => setSubscription(sub.id)}>{sub.label}</button>}</For>
           <button type="button" class={`btn btn-sm ${subscription() === "other" ? "btn-primary" : ""}`} onClick={() => setSubscription("other")}>其他</button>
           <button type="button" class="btn btn-sm" onClick={() => setGroupOpen(true)}><Icon name="folder"/>分组</button>
-        </div><div class="toolbar-group">
-          <input
-            class="input input-sm"
-            style={{ width: "210px" }}
-            placeholder="搜索节点别名 / 协议 / 端点..."
-            aria-label="搜索节点"
-            value={query()}
-            onInput={(e) => setQuery(e.currentTarget.value)}
-          />
+        </div><div class="toolbar-group node-filters">
+          <div class="node-search">
+            <Icon name="search" />
+            <input
+              class="input input-sm"
+              type="search"
+              name="node-search"
+              autocomplete="off"
+              placeholder="搜索别名、协议或端点…"
+              aria-label="搜索节点"
+              value={query()}
+              onInput={(e) => setQuery(e.currentTarget.value)}
+            />
+          </div>
           <select
             class="select select-sm"
+            aria-label="按协议筛选"
             style={{ width: "130px" }}
             value={protoFilter()}
             onChange={(e) => setProtoFilter(e.currentTarget.value as Protocol | "all")}
@@ -281,6 +289,7 @@ export function NodesView() {
           </select>
           <select
             class="select select-sm"
+            aria-label="按健康状态筛选"
             style={{ width: "120px" }}
             value={healthFilter()}
             onChange={(e) => setHealthFilter(e.currentTarget.value as Health | "all")}
@@ -295,7 +304,7 @@ export function NodesView() {
       </div>
       <div class="node-toolbar">
         <div class="toolbar-group">
-          <button type="button" class="btn btn-sm btn-primary" onClick={() => setImportOpen(true)}><Icon name="add"/>导入节点</button>
+          <button type="button" class="btn btn-sm btn-primary" onClick={() => setImportOpen(true)}><Icon name="import"/>导入节点</button>
           <Show when={store.conflicts.length > 0}>
             <button
               type="button"
@@ -328,13 +337,13 @@ export function NodesView() {
         </div><div class="batch-area">
           <Show when={selectedIds().length > 0} fallback={<span class="muted">勾选节点进行批量操作</span>}>
             <span class="badge badge-accent">已选 {selectedIds().length} 项</span>
-            <button type="button" class="btn btn-sm" onClick={() => void store.startProbe(selectedIds())}><Icon name="probe"/>批量测速</button>
+            <button type="button" class="btn btn-sm" onClick={() => void store.startProbe(selectedIds())}><Icon name="probe"/>批量测延迟</button>
             <span class="batch-move"><Icon name="folder"/><select class="select select-sm" aria-label="移入分组" disabled={assigning() || !store.subscriptions.length} onChange={(e) => { const id = e.currentTarget.value; e.currentTarget.value = ""; void assignSelected(id); }}>
               <option value="">移入分组</option>
               <For each={store.subscriptions}>{(sub) => <option value={sub.id}>{sub.label}</option>}</For>
             </select></span>
             <button type="button" class="btn btn-sm" disabled={exporting()} title="链接含明文凭据" onClick={() => void exportNodes(selectedIds())}><Icon name="copy"/>导出链接</button>
-            <Show when={selectedIds().length === 1}><button type="button" class="btn btn-sm" disabled={exporting()} onClick={() => void exportNodes(selectedIds(), true)}>二维码</button></Show>
+            <Show when={selectedIds().length === 1}><button type="button" class="btn btn-sm" disabled={exporting()} onClick={() => void exportNodes(selectedIds(), true)}><Icon name="qr"/>二维码</button></Show>
             <button
               type="button"
               class="btn btn-sm btn-danger"
@@ -370,10 +379,11 @@ export function NodesView() {
         when={store.nodes.length > 0 || store.groups.length > 0}
         fallback={
           <div class="empty-state">
+            <span class="empty-mark"><Icon name="nodes" /></span>
             <strong>暂无节点</strong>
-            <span class="muted">可粘贴分享链接、从本地文件导入，或通过订阅自动拉取节点。</span>
+            <span>可粘贴分享链接、从本地文件导入，或通过订阅自动拉取节点。</span>
             <button type="button" class="btn btn-primary" onClick={() => setImportOpen(true)}>
-              立即导入节点
+              <Icon name="import" />导入节点
             </button>
           </div>
         }
@@ -400,7 +410,7 @@ export function NodesView() {
               </tr>
             </thead>
             <tbody>
-              <Show when={subscription() === "all" && !missingCredentialsOnly() && !query().trim() && protoFilter() === "all" && healthFilter() === "all"}>
+              <Show when={showGroups()}>
                 <For each={store.groups}>
                   {(group) => {
                     const active = () => {
@@ -412,7 +422,7 @@ export function NodesView() {
                       onDblClick={(e) => { if (!(e.target instanceof Element) || !e.target.closest("button, input")) activate(); }}
                       onContextMenu={(e) => { e.preventDefault(); setContext({ target: { kind: "group", groupId: group.id }, x: e.clientX, y: e.clientY }); }}
                       onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) activate(); }}>
-                      <td></td><td>{group.label}<small class="cell-meta">策略组</small></td>
+                      <td></td><td><b>{group.label}</b><Show when={active()}><span class="outlet-mark"><Icon name="target" />活动出口</span></Show><small class="cell-meta">策略组</small></td>
                       <td>—</td><td>—</td><td>{group.strategy}</td><td>跳过测试</td><td>—</td>
                       <td style={{ "text-align": "right" }}><button type="button" class="btn btn-xs" disabled={active()} onClick={activate}>{active() ? "使用中" : "设为活动"}</button></td>
                     </tr>;
@@ -437,7 +447,7 @@ export function NodesView() {
                     <td>
                       <span class={`proto-badge proto-${node.protocol}`}>
                         {PROTOCOL_LABEL[node.protocol]}
-                      </span> <b>{node.label}</b><small class="cell-meta mono">{node.endpointDisplay}</small>
+                      </span> <b>{node.label}</b><Show when={isActive(node.id)}><span class="outlet-mark"><Icon name="target" />活动出口</span></Show><small class="cell-meta mono">{node.endpointDisplay}</small>
                     </td>
                     <td>{linkFields()[node.id]?.transport ?? "—"} / {linkFields()[node.id]?.security ?? "—"}</td>
                     <td>{store.subscriptions.find((sub) => sub.id === node.subscriptionId)?.label ?? "其他"}</td>
@@ -459,14 +469,23 @@ export function NodesView() {
                           class="btn btn-xs"
                           onClick={() => void store.startProbe([node.id])}
                         >
-                          测速
+                          测延迟
                         </button>
-                        <button class="btn btn-xs" aria-label={`${node.label} 更多操作`} onClick={(e) => { const box = e.currentTarget.getBoundingClientRect(); setContext({target: { kind: "node", nodeId: node.id }, x: box.right - 150, y: box.bottom}); }}>⋮</button>
+                        <button type="button" class="btn btn-xs" aria-label={`${node.label} 更多操作`} onClick={(e) => { const box = e.currentTarget.getBoundingClientRect(); setContext({target: { kind: "node", nodeId: node.id }, x: box.right - 150, y: box.bottom}); }}><Icon name="more" /></button>
                       </div>
                     </td>
                   </tr>
                 )}
               </For>
+              <Show when={filtered().length === 0 && (!showGroups() || !store.groups.length)}>
+                <tr><td class="table-message" colSpan={8}>
+                  <div class="empty-state" role="status">
+                    <span class="empty-mark"><Icon name="search" /></span>
+                    <strong>没有匹配的节点</strong>
+                    <span>调整搜索条件或切换分组后重试。</span>
+                  </div>
+                </td></tr>
+              </Show>
             </tbody>
           </table>
         </div>
@@ -478,7 +497,7 @@ export function NodesView() {
         }>{(node) => <>
           <button class="btn" autofocus onClick={() => { setCredTarget(node()); setContext(null); }}><Icon name="key"/>换凭据</button>
           <button class="btn" disabled={exporting()} title="链接含明文凭据" onClick={() => { void exportNodes([node().id]); setContext(null); }}><Icon name="copy"/>复制链接</button>
-          <button class="btn" disabled={exporting()} onClick={() => { void exportNodes([node().id], true); setContext(null); }}>二维码</button><hr/>
+          <button class="btn" disabled={exporting()} onClick={() => { void exportNodes([node().id], true); setContext(null); }}><Icon name="qr"/>二维码</button><hr/>
           <button class="btn btn-danger" onClick={() => { void handleBatchDelete([node().id]); setContext(null); }}><Icon name="delete"/>删除</button>
         </>}</Show>
         <button type="button" class="btn" onClick={() => setContext(null)}>关闭</button>

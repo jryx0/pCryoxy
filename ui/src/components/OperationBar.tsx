@@ -3,6 +3,7 @@ import { errorText } from "../api/errors";
 import type { OperationState } from "../api/generated";
 import { store } from "../state/store";
 import { OP_KIND_LABEL, OP_STATE_LABEL, PROTOCOL_LABEL, formatLatency, formatRate } from "../utils/format";
+import { Icon } from "./Icon";
 
 function opBadgeClass(state: OperationState): string {
   switch (state) {
@@ -66,7 +67,7 @@ export function OperationBar() {
 
   return (
     <>
-      <details class="op-disclosure"><summary class="btn btn-xs">运行控制 ({activeCount()})</summary><div class="op-bar" aria-label="后台操作状态栏">
+      <details class="op-disclosure"><summary class="btn btn-xs"><Icon name="activity" />运行控制 ({activeCount()})</summary><div class="op-bar" aria-label="后台操作状态栏">
         <div class="status-controls">
           <span title={[...lanPorts().map(({ port, auth }) => `0.0.0.0:${port}（${auth}）`), "本机局域网 IPv4 列表：等待契约提供"].join("\n")}>局域网: {lanPorts().length ? `开启 ${lanPorts().map(({ port }) => port).join(" / ")}` : "关闭"}</span>
           <select class="select select-sm" aria-label="系统代理模式" value={store.snapshot()?.runtime.phase === "ready" ? store.snapshot()?.runtime.connectionMode : "stop"} onChange={(e) => {
@@ -81,7 +82,7 @@ export function OperationBar() {
             <option value="stop">清除系统代理</option>
             <option value="vpn" disabled>Tun 模式运行中</option>
           </select>
-          <button type="button" class="btn btn-xs btn-ghost" title="当前活动主代理" disabled={!store.activeTarget()} onClick={locateActive}>[活动] {activeName()}</button>
+          <button type="button" class="btn btn-xs btn-ghost" disabled={!store.activeTarget()} onClick={locateActive}><Icon name="target" />活动出口：{activeName()}</button>
           <span>延迟 {formatLatency(activeNode()?.latencyMs ?? null)}</span>
           <span class="num">↑ {formatRate(store.uplinkRateBps())} ↓ {formatRate(store.downlinkRateBps())}</span>
         </div>
@@ -143,6 +144,7 @@ export function OperationBar() {
               <button
                 type="button"
                 class="btn btn-xs btn-ghost"
+                aria-label="关闭通知"
                 onClick={() => store.dismissToast(t.id)}
               >
                 ×

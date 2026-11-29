@@ -17,6 +17,14 @@ const paths = {
   delete: "M4 6h16 M9 6V3h6v3 M7 6l1 14h8l1-14 M10 10v6 M14 10v6",
   key: "M14 8a4 4 0 1 0-4 4L3 19v2h3l2-2v-2h2l2-2v-2",
   terminal: "M3 4h18v16H3z M6 8l3 3-3 3 M12 15h5",
+  search: "M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0z M14.5 14.5 20 20",
+  target: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0z M12 12h.01",
+  activity: "M2 12h5l3-7 4 14 3-7h5",
+  import: "M12 3v12 M8 11l4 4 4-4 M4 15v5h16v-5",
+  qr: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h3v3h4v4h-3 M14 20v1 M21 14h.01",
+  more: "M12 5h.01 M12 12h.01 M12 19h.01",
+  chevronLeft: "m14 6-6 6 6 6",
+  chevronRight: "m10 6 6 6-6 6",
 } as const;
 
 export function Icon(props: { name: keyof typeof paths }) {
