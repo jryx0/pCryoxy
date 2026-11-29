@@ -518,6 +518,16 @@ fn apply_outbound_defaults(outbound: &mut Value, defaults: &OutboundDefaults) {
             outbound["protocol"].as_str(),
             Some("vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria")
         )
+        && !(outbound["protocol"] == "vless"
+            && outbound["settings"]["vnext"]
+                .as_array()
+                .is_some_and(|servers| {
+                    servers.iter().any(|server| {
+                        server["users"].as_array().is_some_and(|users| {
+                            users.iter().any(|user| user["flow"] == "xtls-rprx-vision")
+                        })
+                    })
+                }))
     {
         outbound["mux"] = json!({
             "enabled": true,
@@ -546,6 +556,13 @@ fn apply_outbound_defaults(outbound: &mut Value, defaults: &OutboundDefaults) {
         {
             stream[key]["fingerprint"] = json!(fingerprint);
         }
+    }
+    if stream["security"] == "reality"
+        && stream["realitySettings"]["fingerprint"]
+            .as_str()
+            .is_none_or(str::is_empty)
+    {
+        stream["realitySettings"]["fingerprint"] = json!("chrome");
     }
     if let Some(user_agent) = defaults
         .user_agent
@@ -2501,6 +2518,47 @@ mod tests {
             apply_outbound_defaults(&mut native, &defaults);
             assert!(native.get("mux").is_none());
         }
+    }
+
+    #[test]
+    fn reality_fingerprint_falls_back_after_global_defaults() {
+        for (global, node, expected) in [
+            (None, None, "chrome"),
+            (Some(""), None, "chrome"),
+            (Some("firefox"), None, "firefox"),
+            (Some("firefox"), Some("safari"), "safari"),
+        ] {
+            let mut outbound = json!({"streamSettings": {
+                "security": "reality", "realitySettings": {"fingerprint": node}
+            }});
+            apply_outbound_defaults(
+                &mut outbound,
+                &OutboundDefaults {
+                    fingerprint: global.map(str::to_owned),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                outbound["streamSettings"]["realitySettings"]["fingerprint"],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn vision_vless_does_not_inherit_mux() {
+        let defaults = OutboundDefaults {
+            mux_enabled: true,
+            ..Default::default()
+        };
+        let mut outbound = json!({"protocol": "vless", "settings": {
+            "vnext": [{"users": [{"flow": "xtls-rprx-vision"}]}]
+        }});
+        apply_outbound_defaults(&mut outbound, &defaults);
+        assert!(outbound.get("mux").is_none());
+        outbound["settings"]["vnext"][0]["users"][0]["flow"] = json!("");
+        apply_outbound_defaults(&mut outbound, &defaults);
+        assert_eq!(outbound["mux"]["enabled"], true);
     }
 
     #[test]

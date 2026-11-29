@@ -13,6 +13,10 @@ export function UpdatesSettingsView() {
 
   const runtime = createMemo(() => store.snapshot()?.runtime ?? null);
   const stamp = createMemo(() => store.snapshot()?.stamp ?? null);
+  // Only the mock exposes history; its core-* entries are Xray versions.
+  const xrayHistory = createMemo(() => store.driverKind() === "mock"
+    ? store.rollbackVersions().filter((version) => version.startsWith("core-"))
+    : []);
 
   const runCheck = async (component: "core" | "geo") => {
     setChecking(component);
@@ -160,14 +164,17 @@ export function UpdatesSettingsView() {
           <div>
             <h2 class="panel-title">核心版本回退 (Core Rollback)</h2>
             <span class="muted" style={{ "font-size": "12px" }}>
-              若新核心出现兼容异常，可经二次确认回退到已保留的历史版本。
+              当前核心：Xray-core · {runtime()?.coreVersion ?? "未安装"}。回退需二次确认。
             </span>
           </div>
         </div>
 
-        <Show when={store.rollbackVersions().length > 0}>
+        <Show when={xrayHistory().length > 0} fallback={<div class="empty-state">
+          <strong>暂无可展示的 Xray-core 历史版本</strong>
+          <span class="muted">{store.driverKind() === "mock" ? "当前沙盒没有可回退的 Xray-core 版本。" : "当前宿主未提供核心历史版本列表；请确认版本 ID 属于 Xray-core。"}</span>
+        </div>}>
           <div class="toolbar-group">
-            <For each={store.rollbackVersions()}>
+            <For each={xrayHistory()}>
               {(ver) => (
                 <button
                   type="button"
@@ -185,7 +192,8 @@ export function UpdatesSettingsView() {
           <input
             class="input input-sm mono"
             style={{ width: "240px" }}
-            placeholder="指定历史 versionId（如 core-26.10.3）"
+            placeholder="指定 Xray-core 历史 versionId"
+            aria-label="Xray-core 历史 versionId"
             value={manualVersionId()}
             onInput={(e) => setManualVersionId(e.currentTarget.value)}
           />
@@ -195,7 +203,7 @@ export function UpdatesSettingsView() {
             disabled={!manualVersionId().trim()}
             onClick={() => void store.rollbackCore(manualVersionId().trim())}
           >
-            执行回退
+            回退 Xray-core
           </button>
         </div>
       </div>

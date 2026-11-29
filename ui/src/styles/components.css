@@ -161,10 +161,11 @@
 .proto-badge { background: var(--accent-soft); color: var(--accent-primary); }
 .group-tabs .btn { border-radius: 999px; }
 .node-toolbar { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; align-items: center; }
-.batch-area { display: flex; align-items: center; justify-content: flex-end; gap: 5px; width: 350px; max-width: 100%; min-height: 34px; }
-.batch-area .select { width: auto; max-width: 104px; }
-.batch-area > * { white-space: nowrap; }
-@media (max-width: 1050px) { .node-toolbar { grid-template-columns: 1fr; } .batch-area { justify-self: end; } }
+.batch-area { display: flex; align-items: center; justify-content: safe flex-end; gap: 5px; min-height: 34px; max-width: 100%; overflow-x: auto; }
+.batch-move { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 5px; }
+.batch-area .select { width: auto; max-width: 120px; }
+.batch-area > * { flex-shrink: 0; white-space: nowrap; }
+@media (max-width: 1400px) { .node-toolbar { grid-template-columns: minmax(0,1fr); } .batch-area { justify-self: stretch; } }
 @media (prefers-reduced-motion: no-preference) { .batch-area > * { animation: batch-in .2s ease-out; } }
 @keyframes batch-in { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
 .cell-meta { display: block; color: var(--text-secondary); font-size: 11px; }
@@ -173,6 +174,7 @@
 .menu-scrim { position: fixed; inset: 0; z-index: 45; }
 .row-menu { display: grid; gap: 3px; width: 150px; box-shadow: var(--shadow-sm); }
 .row-menu hr { width: 100%; margin: 2px 0; border: 0; border-top: 1px solid var(--border-subtle); }
+.qr-code { display: block; width: min(480px, 100%); height: auto; margin: 12px auto; }
 
 /* Grid cards */
 .split-grid {

@@ -2,8 +2,9 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import { errorText } from "../api/errors";
 import { moveNodes } from "../utils/nodeGroups";
 import { shareLink } from "../utils/shareLink";
+import { qrMatrix } from "../utils/qrcode";
 import { SubscriptionsView } from "./SubscriptionsView";
-import type { Health, NodeSecurity, NodeTransport, NodeViewDto, Protocol } from "../api/generated";
+import type { Health, NodeSecurity, NodeTransport, NodeViewDto, Protocol, Stamp } from "../api/generated";
 import { apiClient, store } from "../state/store";
 import { HEALTH_LABEL, PROTOCOL_LABEL, formatLatency, formatRate } from "../utils/format";
 import { CredentialsModal } from "../components/CredentialsModal";
@@ -39,7 +40,8 @@ export function NodesView() {
   const [detailId, setDetailId] = createSignal<string | null>(null);
   const [subscription, setSubscription] = createSignal("all");
   const [sortLatency, setSortLatency] = createSignal<"none" | "asc" | "desc">("none");
-  const [shareTarget, setShareTarget] = createSignal<NodeViewDto | null>(null);
+  const [qr, setQr] = createSignal<{ label: string; link: string; matrix: boolean[][]; stamp: Stamp; driver: object; scenario: string } | null>(null);
+  const [exporting, setExporting] = createSignal(false);
   const [assigning, setAssigning] = createSignal(false);
   const [context, setContext] = createSignal<{ target: { kind: "node"; nodeId: string } | { kind: "group"; groupId: string }; x: number; y: number } | null>(null);
   const [linkFields, setLinkFields] = createSignal<Record<string, { transport: NodeTransport; security: NodeSecurity }>>({});
@@ -194,6 +196,61 @@ export function NodesView() {
     }
   };
 
+  const sameStamp = (a: Stamp | null | undefined, b: Stamp | null | undefined) =>
+    !!a && !!b && a.configRevision === b.configRevision && a.instanceId === b.instanceId && a.epoch === b.epoch;
+
+  const exportNodes = async (ids: string[], showQr = false) => {
+    if (exporting() || !ids.length) return;
+    const stamp = store.snapshot()?.stamp;
+    if (!stamp) { store.pushToast("error", "运行状态不可用，请刷新后重试。"); return; }
+    const driver = apiClient.driverIdentity;
+    const scenario = store.scenario();
+    const unchanged = () => apiClient.driverIdentity === driver && store.scenario() === scenario &&
+      sameStamp(stamp, apiClient.currentStamp) && sameStamp(stamp, store.snapshot()?.stamp);
+    setExporting(true);
+    try {
+      const links: { label: string; link: string }[] = [];
+      const failures: string[] = [];
+      for (const id of ids) {
+        const detail = await apiClient.call("node_detail_get", { id });
+        if (!sameStamp(stamp, detail.stamp) || !unchanged()) {
+          store.pushToast("error", "节点配置已变化，请刷新后重试。"); return;
+        }
+        if (!detail.ok) { failures.push(errorText(detail.error)); continue; }
+        const secret = await apiClient.call("node_credentials_reveal", { id });
+        if (!sameStamp(stamp, secret.stamp) || !unchanged()) {
+          store.pushToast("error", "节点配置已变化，请刷新后重试。"); return;
+        }
+        if (!secret.ok) { failures.push(errorText(secret.error)); continue; }
+        const link = shareLink(detail.value, secret.value.value);
+        if (link) links.push({ label: detail.value.label, link });
+        else failures.push("配置不能无损导出");
+      }
+      if (!links.length) {
+        store.pushToast("error", `未导出任何节点，跳过 ${failures.length} 项：${[...new Set(failures)].join("、")}。`);
+        return;
+      }
+      if (showQr) {
+        try {
+          setQr({ ...links[0], matrix: qrMatrix(links[0].link), stamp, driver, scenario });
+        } catch (error) {
+          if (error instanceof RangeError) store.pushToast("error", error.message);
+          else throw error;
+        }
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(links.map((item) => item.link).join("\n"));
+        store.pushToast(failures.length ? "warn" : "success",
+          `已复制 ${links.length} 项，跳过 ${failures.length} 项。链接含明文凭据，请谨慎分享。${failures.length ? ` 原因：${[...new Set(failures)].join("、")}。` : ""}`);
+      } catch {
+        store.pushToast("error", "剪贴板写入失败。");
+      }
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <section class="view-stack" aria-label="节点管理">
       <div class="toolbar">
@@ -272,10 +329,12 @@ export function NodesView() {
           <Show when={selectedIds().length > 0} fallback={<span class="muted">勾选节点进行批量操作</span>}>
             <span class="badge badge-accent">已选 {selectedIds().length} 项</span>
             <button type="button" class="btn btn-sm" onClick={() => void store.startProbe(selectedIds())}><Icon name="probe"/>批量测速</button>
-            <span class="toolbar-group"><Icon name="folder"/><select class="select select-sm" aria-label="移入分组" disabled={assigning() || !store.subscriptions.length} onChange={(e) => { const id = e.currentTarget.value; e.currentTarget.value = ""; void assignSelected(id); }}>
-              <option value="">移入分组 ▾</option>
+            <span class="batch-move"><Icon name="folder"/><select class="select select-sm" aria-label="移入分组" disabled={assigning() || !store.subscriptions.length} onChange={(e) => { const id = e.currentTarget.value; e.currentTarget.value = ""; void assignSelected(id); }}>
+              <option value="">移入分组</option>
               <For each={store.subscriptions}>{(sub) => <option value={sub.id}>{sub.label}</option>}</For>
             </select></span>
+            <button type="button" class="btn btn-sm" disabled={exporting()} title="链接含明文凭据" onClick={() => void exportNodes(selectedIds())}><Icon name="copy"/>导出链接</button>
+            <Show when={selectedIds().length === 1}><button type="button" class="btn btn-sm" disabled={exporting()} onClick={() => void exportNodes(selectedIds(), true)}>二维码</button></Show>
             <button
               type="button"
               class="btn btn-sm btn-danger"
@@ -413,31 +472,30 @@ export function NodesView() {
         </div>
       </Show>
 
-      <Show when={context()}>{(menu) => <div class="menu-scrim" onPointerDown={(e) => { if(e.target === e.currentTarget) setContext(null); }} onKeyDown={(e) => { if(e.key === "Escape") setContext(null); }}><div class="row-menu panel" style={{ position: "fixed", left: `${Math.max(0,Math.min(menu().x, window.innerWidth - 150))}px`, top: `${Math.max(0,Math.min(menu().y, window.innerHeight - 165))}px` }}>
+      <Show when={context()}>{(menu) => <div class="menu-scrim" onPointerDown={(e) => { if(e.target === e.currentTarget) setContext(null); }} onKeyDown={(e) => { if(e.key === "Escape") setContext(null); }}><div class="row-menu panel" style={{ position: "fixed", left: `${Math.max(0,Math.min(menu().x, window.innerWidth - 150))}px`, top: `${Math.max(0,Math.min(menu().y, window.innerHeight - 205))}px` }}>
         <Show when={store.nodes.find(n => { const target = menu().target; return target.kind === "node" && target.nodeId === n.id; })} fallback={
         <button type="button" class="btn" onClick={() => { void store.activateTarget(menu().target); setContext(null); }}>设为活动主代理</button>
         }>{(node) => <>
           <button class="btn" autofocus onClick={() => { setCredTarget(node()); setContext(null); }}><Icon name="key"/>换凭据</button>
-          <button class="btn" onClick={() => { setShareTarget(node()); setContext(null); }}><Icon name="copy"/>复制链接</button><hr/>
+          <button class="btn" disabled={exporting()} title="链接含明文凭据" onClick={() => { void exportNodes([node().id]); setContext(null); }}><Icon name="copy"/>复制链接</button>
+          <button class="btn" disabled={exporting()} onClick={() => { void exportNodes([node().id], true); setContext(null); }}>二维码</button><hr/>
           <button class="btn btn-danger" onClick={() => { void handleBatchDelete([node().id]); setContext(null); }}><Icon name="delete"/>删除</button>
         </>}</Show>
         <button type="button" class="btn" onClick={() => setContext(null)}>关闭</button>
       </div></div>}</Show>
-      <Show when={shareTarget()} keyed>{(node) => <div class="overlay-backdrop"><section class="modal-card" role="dialog" aria-modal="true" aria-label="复制分享链接">
-        <div class="modal-body"><strong>复制「{node.label}」的分享链接</strong>链接含明文凭据，其他应用可能读取系统剪贴板。仅分享给可信接收方。</div>
-        <div class="modal-footer"><button class="btn" autofocus onClick={() => setShareTarget(null)}>取消</button>
+      <Show when={qr()} keyed>{(value) => <div class="overlay-backdrop"><section class="modal-card" role="dialog" aria-modal="true" aria-label="节点二维码" onKeyDown={(e) => { if (e.key === "Escape") setQr(null); }}>
+        <div class="modal-body"><strong>{value.label}</strong><span>二维码及链接含明文凭据，仅分享给可信接收方。</span>
+          <svg class="qr-code" viewBox={`0 0 ${value.matrix.length + 8} ${value.matrix.length + 8}`} role="img" aria-label={`${value.label} 的分享链接二维码`} shape-rendering="crispEdges">
+            <rect width="100%" height="100%" fill="#fff" />
+            <path fill="#000" d={value.matrix.map((row, y) => row.map((dark, x) => dark ? `M${x + 4} ${y + 4}h1v1h-1z` : "").join("")).join("")} />
+          </svg>
+        </div>
+        <div class="modal-footer"><button class="btn" autofocus onClick={() => setQr(null)}>关闭</button>
           <button class="btn btn-primary" onClick={async () => {
-            setShareTarget(null);
-            const detail = await apiClient.call("node_detail_get", { id: node.id });
-            if (!detail.ok) { store.pushToast("error", errorText(detail.error)); return; }
-            const secret = await apiClient.call("node_credentials_reveal", { id: node.id });
-            if (!secret.ok) { store.pushToast("error", errorText(secret.error)); return; }
-            if (detail.stamp.configRevision !== secret.stamp.configRevision || detail.stamp.instanceId !== secret.stamp.instanceId || detail.stamp.epoch !== secret.stamp.epoch) { store.pushToast("error", "节点配置已变化，请重试。"); return; }
-            const link = shareLink(detail.value, secret.value.value);
-            if (!link) { store.pushToast("error", "当前配置不能无损转换为可导入的分享链接。"); return; }
-            try { await navigator.clipboard.writeText(link); store.pushToast("success", "分享链接已复制。"); }
+            if (value.driver !== apiClient.driverIdentity || value.scenario !== store.scenario() || !sameStamp(value.stamp, apiClient.currentStamp) || !sameStamp(value.stamp, store.snapshot()?.stamp)) { setQr(null); store.pushToast("error", "节点配置已变化，请重新生成二维码。"); return; }
+            try { await navigator.clipboard.writeText(value.link); store.pushToast("success", "链接已复制，含明文凭据，请谨慎分享。"); }
             catch { store.pushToast("error", "剪贴板写入失败。"); }
-          }}>确认复制</button></div></section></div>}</Show>
+          }}>复制链接</button></div></section></div>}</Show>
       <Show when={detailId()} keyed>{(id) => <NodeDetailModal id={id} onClose={() => setDetailId(null)} />}</Show>
       <Show when={groupOpen()}><SubscriptionsView onCreatedOrClosed={() => setGroupOpen(false)} /></Show>
       <ImportDrawer open={importOpen()} onClose={() => setImportOpen(false)} />
