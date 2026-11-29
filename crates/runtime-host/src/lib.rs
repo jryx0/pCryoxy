@@ -5,6 +5,7 @@ mod confirmation;
 mod events;
 mod host;
 mod persistence;
+mod relay;
 mod secret_store;
 mod system_proxy;
 
@@ -17,6 +18,7 @@ pub use host::{HostConfig, RuntimeHost, SharedHost};
 pub use persistence::{
     HostPaths, PersistedState, RuntimeHostStorageError, decode_pointer, write_pointer,
 };
+pub use relay::{CONNECTION_LOG_CAPACITY, ConnectionLog, ConnectionRelay};
 pub use secret_store::SharedSecretStore;
 pub use system_proxy::{ProxySettings, ProxySettingsValue, SystemProxyBackend, SystemProxyError};
 

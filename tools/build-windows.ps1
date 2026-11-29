@@ -63,16 +63,25 @@ try {
     $source = Join-Path (Split-Path $xray -Parent) $asset
     if (Test-Path $source) { Copy-Item $source (Join-Path $release $asset) -Force }
   }
+  # Portable layout: pcryoxy.exe at the root, the pinned core and its geo
+  # assets under cores\xray\<version>\, user data created at runtime in data\.
+  $coreVersion = "v26.11.9"
   $distWin = Join-Path $repo "dist\windows-x64"
-  New-Item -ItemType Directory -Force -Path $distWin | Out-Null
+  $coreDir = Join-Path $distWin "cores\xray\$coreVersion"
+  New-Item -ItemType Directory -Force -Path $coreDir | Out-Null
   Copy-Item (Join-Path $release "pcryoxy.exe") (Join-Path $distWin "pcryoxy.exe") -Force
-  Copy-Item $xray (Join-Path $distWin $pin.executable.path) -Force
+  Copy-Item $xray (Join-Path $coreDir $pin.executable.path) -Force
   foreach ($asset in @("geoip.dat", "geosite.dat")) {
     $source = Join-Path (Split-Path $xray -Parent) $asset
-    if (Test-Path $source) { Copy-Item $source (Join-Path $distWin $asset) -Force }
+    if (Test-Path $source) { Copy-Item $source (Join-Path $coreDir $asset) -Force }
   }
-  Write-Host "Staged verified core beside pcryoxy.exe: xray.exe ($size bytes, $hash)"
-  Write-Host "Clean Windows x64 portable package staged at: $distWin"
+  # Drop root-level core files left behind by the previous flat layout.
+  foreach ($stale in @($pin.executable.path, "geoip.dat", "geosite.dat")) {
+    $legacy = Join-Path $distWin $stale
+    if (Test-Path $legacy -PathType Leaf) { Remove-Item $legacy -Force }
+  }
+  Write-Host "Staged verified core: cores\xray\$coreVersion\xray.exe ($size bytes, $hash)"
+  Write-Host "Self-contained Windows x64 portable directory staged at: $distWin"
 } finally {
   Pop-Location
 }

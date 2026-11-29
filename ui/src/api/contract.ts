@@ -37,6 +37,7 @@ export const QUERY_COMMANDS: ReadonlySet<Command> = new Set<Command>([
   "runtime_logs_snapshot",
   "nodes_list",
   "node_traffic_snapshot",
+  "connection_logs_snapshot",
   "node_credentials_reveal",
   "node_detail_get",
   "conflicts_list",

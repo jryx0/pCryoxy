@@ -112,7 +112,7 @@ dto! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[serde(rename_all = "snake_case")]
     pub enum Command {
-        AppSnapshot, AppOpenDataDir, RuntimeLogsSnapshot, NodesList, NodeTrafficSnapshot, NodeTrafficReset, ImportSubmit, ImportFromFile, ConflictsList, ConflictResolve,
+        AppSnapshot, AppOpenDataDir, RuntimeLogsSnapshot, NodesList, NodeTrafficSnapshot, NodeTrafficReset, ConnectionLogsSnapshot, ConnectionLogsClear, ImportSubmit, ImportFromFile, ConflictsList, ConflictResolve,
         NodeCredentialsReplace, NodeCredentialsReveal, NodeDetailGet, NodeUpdate, NodesRemove, SubscriptionsList, SubscriptionUpsert, SubscriptionNodesSet, SubscriptionSettingsSet,
         SubscriptionRefresh, GroupsList, GroupUpsert, GroupRemove, RulesGet, RulesReplace, RoutingRulesetsGet, RoutingRulesetsSet, ActiveProxyTargetGet, ActiveProxyTargetSet,
         HealthSettingsSet, CoreSettingsGet, CoreSettingsSet, TunSettingsGet, TunSettingsSet, ProbeStart, RuntimeSet, RuntimeRestartCore, ConfigExportBackup, ConfigImportBackup, UpdatesCheck, UpdateApply, CoreRollback,
@@ -1049,6 +1049,38 @@ dto! {
     pub struct RuntimeLogEntry { pub timestamp: String, pub record: RuntimeLogRecord }
 }
 dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ConnectionNetwork { Tcp, Udp }
+}
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ConnectionStatus { Active, Closed, Error }
+}
+dto! {
+    #[derive(Clone)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ConnectionLogEntry {
+        pub id: U64,
+        pub started_at: String,
+        pub ended_at: Option<String>,
+        pub duration_ms: U64,
+        pub process_name: String,
+        pub pid: Option<u32>,
+        pub target: String,
+        pub network: ConnectionNetwork,
+        pub outbound: String,
+        pub uplink_bytes: U64,
+        pub downlink_bytes: U64,
+        pub status: ConnectionStatus,
+    }
+}
+dto! {
+    #[serde(rename_all = "camelCase")]
+    pub struct ConnectionLogsSnapshotDto { pub enabled: bool, pub capacity: u32, pub items: Vec<ConnectionLogEntry> }
+}
+dto! {
     #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
     pub enum EventPayload {
         RuntimeChanged { runtime: RuntimeDto },
@@ -1208,6 +1240,8 @@ command_contracts! {
     NodesListCommand: NodesList => NodesListRequest, NodesListResponse;
     NodeTrafficSnapshotCommand: NodeTrafficSnapshot => Empty, Items<NodeTrafficDto>;
     NodeTrafficResetCommand: NodeTrafficReset => Empty, Accepted;
+    ConnectionLogsSnapshotCommand: ConnectionLogsSnapshot => Empty, ConnectionLogsSnapshotDto;
+    ConnectionLogsClearCommand: ConnectionLogsClear => Empty, Accepted;
     ImportSubmitCommand: ImportSubmit => ImportRequest, Accepted;
     ImportFromFileCommand: ImportFromFile => ImportFileRequest, Accepted;
     ConflictsListCommand: ConflictsList => OperationRequest, Items<ConflictDto>;
@@ -1311,13 +1345,15 @@ impl EventCursor {
 }
 
 impl Command {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 49] = [
         Self::AppSnapshot,
         Self::AppOpenDataDir,
         Self::RuntimeLogsSnapshot,
         Self::NodesList,
         Self::NodeTrafficSnapshot,
         Self::NodeTrafficReset,
+        Self::ConnectionLogsSnapshot,
+        Self::ConnectionLogsClear,
         Self::ImportSubmit,
         Self::ImportFromFile,
         Self::ConflictsList,
@@ -1369,6 +1405,8 @@ impl Command {
             Self::NodesList => "nodes_list",
             Self::NodeTrafficSnapshot => "node_traffic_snapshot",
             Self::NodeTrafficReset => "node_traffic_reset",
+            Self::ConnectionLogsSnapshot => "connection_logs_snapshot",
+            Self::ConnectionLogsClear => "connection_logs_clear",
             Self::ImportSubmit => "import_submit",
             Self::ImportFromFile => "import_from_file",
             Self::ConflictsList => "conflicts_list",
@@ -1451,6 +1489,7 @@ impl Command {
                 | Self::RuntimeLogsSnapshot
                 | Self::NodesList
                 | Self::NodeTrafficSnapshot
+                | Self::ConnectionLogsSnapshot
                 | Self::NodeCredentialsReveal
                 | Self::NodeDetailGet
                 | Self::ConflictsList

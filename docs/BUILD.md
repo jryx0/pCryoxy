@@ -36,6 +36,21 @@ Windows 主窗口的关闭按钮将窗口隐藏到系统托盘，不会停止代
 pwsh -File tools/build-windows.ps1
 ```
 
+`dist/windows-x64/` 是自包含的绿色便携目录：
+
+```text
+dist/windows-x64/
+├── pcryoxy.exe
+├── cores/xray/v26.11.9/{xray.exe, geoip.dat, geosite.dat}
+└── data/                      # 首次运行创建
+    ├── state.pointer.json, snapshots/ …
+    └── logs/{runtime.log, access.jsonl}
+```
+
+宿主优先使用 `cores/xray/v26.11.9/xray.exe`，不存在时回退到 `pcryoxy.exe` 同级的 `xray.exe`（旧布局与测试夹具）；geo 资产从核心所在目录加载。数据目录优先为 exe 同级 `data/`；该位置不可写时回退到系统应用数据目录。首次运行时若 `data/` 不存在或为空、而系统应用数据目录已有 `state.pointer.json`，会先复制到临时目录再原子改名为 `data/`，旧目录保留不删除；复制失败则本次继续使用旧目录。
+
+运行时由宿主监听对外代理端口（主端口、启用的副端口和局域网端口），Xray 对应入站改绑到本机动态回环端口，宿主逐连接转发并记录全生命周期日志（发起进程、目标、命中出口、精确上下行字节、时长与状态）。内存保留最近 500 条供「连接明细」查询；`data/logs/access.jsonl` 经有界队列异步写入，超过 8 MiB 轮转为 `access.jsonl.1`，写盘失败只丢日志行而不阻塞转发。日志不记录代理认证凭据。UDP 数据报不经过宿主转发，仅记录 SOCKS5 UDP ASSOCIATE 控制连接；出口名称按规则表推断，无法本地判定（geosite/geoip、嗅探、DNS 解析）时列出全部候选，以 ` / ` 分隔。
+
 ## Android
 
 ```powershell

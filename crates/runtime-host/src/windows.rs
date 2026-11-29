@@ -17,6 +17,7 @@ use crate::persistence::{
     PersistedState, apply_legacy_core_port, initialize_paths, load_pointer, migrate_v1,
     read_snapshot, vault_version_string, write_pointer, write_snapshot,
 };
+use crate::relay::ConnectionRelay;
 use crate::secret_store::SharedSecretStore;
 use crate::system_proxy::SystemProxyBackend;
 
@@ -37,9 +38,17 @@ where
     config.socks_port = state.core_settings.primary_port;
     config.probe_port = choose_probe_port(&state.core_settings, config.probe_port)
         .map_err(|_| "probe-port-unavailable")?;
-    let (inbounds, inbound_options) =
+    let (mut inbounds, inbound_options) =
         core_inbound_configuration(&state.core_settings, config.probe_port, &state)
             .map_err(|_| "inbound-configuration")?;
+    let relay = config
+        .connection_relay
+        .then(|| ConnectionRelay::new(Some(config.paths.logs_dir())));
+    if let Some(relay) = &relay {
+        relay
+            .rewrite_inbounds(&mut inbounds)
+            .map_err(|_| "relay-port-unavailable")?;
+    }
     let shared = SharedSecretStore::new(store);
     let mut options = AdapterOptions::new(config.core_path.clone());
     options.asset_dir = config.core_path.parent().map(ToOwned::to_owned);
@@ -84,6 +93,9 @@ where
         proxy,
         confirmation,
     );
+    if let Some(relay) = relay {
+        host.attach_connection_relay(relay);
+    }
     host.recover_proxy().map_err(|_| "proxy-recovery")?;
     Ok(host)
 }

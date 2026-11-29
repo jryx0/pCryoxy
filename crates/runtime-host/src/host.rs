@@ -16,23 +16,24 @@ use plugin_sdk::public_dto::{
     Accepted, ActiveProxyTarget, ActiveProxyTargetResponse, ActiveProxyTargetSetRequest, ApiError,
     ApiResult, AppEvent, AppSnapshotDto, Command, ConfigExportBackupRequest,
     ConfigExportBackupResponse, ConfigImportBackupRequest, ConfirmationRequest,
-    ConfirmationResponse, ConflictDto, ConnectionMode, CoreSettingsDto, CoreSettingsSetRequest,
-    CoreSniffProtocol, ErrorCode, ErrorField, EventPayload, EventSubscriptionDto,
-    EventsCloseRequest, EventsCloseResponse, GroupDraftDto, GroupDto, GroupRemoveRequest, Health,
-    HealthSettingsDto, IdRequest, ImportFileRequest, ImportRequest, Items, MasqueCredentialsInput,
-    NodeCongestionControl, NodeDetailDto, NodeFinalMask, NodeFragmentPackets, NodeHealthDto,
-    NodeMaskRange, NodeProtocolOptions, NodeSecurity, NodeSecurityOptions, NodeShadowsocksCipher,
-    NodeTrafficDto, NodeTransport, NodeTransportOptions, NodeUpdateRequest, NodeViewDto,
-    NodeVlessFlow, NodeVmessCipher, NodeWireguardConfig, NodeWireguardPeer, NodeXhttpMode,
-    NodesListRequest, NodesListResponse, NodesRemoveRequest, OperationDto, OperationKind,
-    OperationRequest, OperationState, Platform, ProbeRequest, ReplaceRules, Request,
-    ResolveConflict, RoutingRulesetDto, RoutingRulesetsDto, RulesResponse, RuntimeAction,
-    RuntimeDto, RuntimeLogEntry, RuntimeLogHealth, RuntimeLogLevel, RuntimeLogRecord,
-    RuntimeLogSwitchReason, RuntimePhase, RuntimeRequest, SecondaryInboundProtocol, SecretInput,
-    SecretReplaceRequest, Stamp, SubscriptionDraftDto, SubscriptionDto, SubscriptionFailure,
-    SubscriptionFetchMode, SubscriptionFilterMode, SubscriptionHeader, SubscriptionNodesSetRequest,
-    SubscriptionSettingsRequest, SubscriptionSkipReason, SupportStatus, SyncState, True,
-    TunSettingsDto, WireguardCredentialsInput,
+    ConfirmationResponse, ConflictDto, ConnectionLogsSnapshotDto, ConnectionMode, CoreSettingsDto,
+    CoreSettingsSetRequest, CoreSniffProtocol, ErrorCode, ErrorField, EventPayload,
+    EventSubscriptionDto, EventsCloseRequest, EventsCloseResponse, GroupDraftDto, GroupDto,
+    GroupRemoveRequest, Health, HealthSettingsDto, IdRequest, ImportFileRequest, ImportRequest,
+    Items, MasqueCredentialsInput, NodeCongestionControl, NodeDetailDto, NodeFinalMask,
+    NodeFragmentPackets, NodeHealthDto, NodeMaskRange, NodeProtocolOptions, NodeSecurity,
+    NodeSecurityOptions, NodeShadowsocksCipher, NodeTrafficDto, NodeTransport,
+    NodeTransportOptions, NodeUpdateRequest, NodeViewDto, NodeVlessFlow, NodeVmessCipher,
+    NodeWireguardConfig, NodeWireguardPeer, NodeXhttpMode, NodesListRequest, NodesListResponse,
+    NodesRemoveRequest, OperationDto, OperationKind, OperationRequest, OperationState, Platform,
+    ProbeRequest, ReplaceRules, Request, ResolveConflict, RoutingRulesetDto, RoutingRulesetsDto,
+    RulesResponse, RuntimeAction, RuntimeDto, RuntimeLogEntry, RuntimeLogHealth, RuntimeLogLevel,
+    RuntimeLogRecord, RuntimeLogSwitchReason, RuntimePhase, RuntimeRequest,
+    SecondaryInboundProtocol, SecretInput, SecretReplaceRequest, Stamp, SubscriptionDraftDto,
+    SubscriptionDto, SubscriptionFailure, SubscriptionFetchMode, SubscriptionFilterMode,
+    SubscriptionHeader, SubscriptionNodesSetRequest, SubscriptionSettingsRequest,
+    SubscriptionSkipReason, SupportStatus, SyncState, True, TunSettingsDto,
+    WireguardCredentialsInput,
 };
 use plugin_sdk::{ProxyCorePlugin, SecretStore};
 use protocol_parser::{
@@ -53,6 +54,7 @@ use crate::persistence::{
     append_runtime_log, validate_core_settings, validate_tun_settings, vault_version_string,
     write_pointer, write_snapshot,
 };
+use crate::relay::{CONNECTION_LOG_CAPACITY, ConnectionRelay, OutboundTable};
 use crate::secret_store::{CoordinatedStore, SharedSecretStore};
 use crate::system_proxy::{ProxySettings, SystemProxyBackend};
 use engine_scheduler::HttpSubscriptionFetcher;
@@ -72,6 +74,9 @@ pub struct HostConfig {
     pub probe_port: u16,
     pub event_capacity: usize,
     pub proxy_enabled: bool,
+    /// Puts the observing relay in front of the business inbounds so each
+    /// connection is logged; the core then listens on relay-assigned ports.
+    pub connection_relay: bool,
 }
 
 impl HostConfig {
@@ -84,6 +89,7 @@ impl HostConfig {
             probe_port: DEFAULT_PROBE_PORT,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             proxy_enabled: true,
+            connection_relay: true,
         }
     }
 }
@@ -306,6 +312,8 @@ pub struct RuntimeHost<C, S, B, K> {
     runtime_logs: VecDeque<RuntimeLogEntry>,
     log_file_failed: bool,
     subscription_schedule: HashMap<String, (u32, Instant)>,
+    connection_relay: Option<Arc<ConnectionRelay>>,
+    relay_failed: bool,
 }
 
 type ProbeBaseline = (
@@ -644,7 +652,7 @@ fn unix_millis() -> Result<u64, ErrorCode> {
     u64::try_from(millis).map_err(|_| ErrorCode::InternalError)
 }
 
-fn iso_utc_now() -> String {
+pub(crate) fn iso_utc_now() -> String {
     fn civil_from_days(days: i64) -> (i64, u32, u32) {
         let z = days + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -867,7 +875,58 @@ where
             runtime_logs: VecDeque::new(),
             log_file_failed: false,
             subscription_schedule: HashMap::new(),
+            connection_relay: None,
+            relay_failed: false,
         }
+    }
+
+    /// Attaches the observing relay. The core must already have been
+    /// configured with inbounds rewritten by the same relay.
+    pub fn attach_connection_relay(&mut self, relay: Arc<ConnectionRelay>) {
+        self.connection_relay = Some(relay);
+    }
+
+    fn inbound_configuration(
+        &self,
+        settings: &CoreSettingsDto,
+        probe_port: u16,
+        state: &PersistedState,
+    ) -> Result<
+        (
+            Vec<plugin_xray::config::InboundSpec>,
+            plugin_xray::config::InboundOptions,
+        ),
+        ErrorCode,
+    > {
+        let (mut inbounds, options) = core_inbound_configuration(settings, probe_port, state)?;
+        if let Some(relay) = &self.connection_relay {
+            relay.rewrite_inbounds(&mut inbounds)?;
+        }
+        Ok((inbounds, options))
+    }
+
+    /// Keeps the relay listeners in step with the core: bound only while the
+    /// core is ready, on the committed business ports.
+    fn sync_connection_relay(&mut self) {
+        let Some(relay) = self.connection_relay.clone() else {
+            return;
+        };
+        if !matches!(self.status, HostStatus::Ready) {
+            relay.stop();
+            self.relay_failed = false;
+            return;
+        }
+        let snapshot = self.snapshot.as_snapshot();
+        relay.set_outbounds(OutboundTable::build(
+            snapshot,
+            &self.state.core_settings,
+            |group| self.scheduler.selected_node(group),
+        ));
+        let healthy = relay.sync(&self.state.core_settings);
+        if !healthy && !self.relay_failed {
+            self.log(RuntimeLogRecord::CoreStartFailed);
+        }
+        self.relay_failed = !healthy;
     }
 
     pub fn into_shared(self) -> SharedHost<C, S, B, K> {
@@ -881,6 +940,7 @@ where
         let stopped = self.scheduler.stop().await;
         let restored = self.restore_owned_proxy();
         self.status = HostStatus::Stopped;
+        self.sync_connection_relay();
         write_pointer(&self.config.paths, &self.state)
             .map_err(|_| ErrorCode::DiskMemoryDiverged)?;
         stopped.map_err(|_| ErrorCode::CoreUnavailable)?;
@@ -1092,6 +1152,7 @@ where
     }
 
     pub async fn traffic_tick(&mut self) -> Result<(), ErrorCode> {
+        self.sync_connection_relay();
         if !matches!(self.status, HostStatus::Ready) {
             return Ok(());
         }
@@ -1253,6 +1314,8 @@ where
             Command::NodesList => self.nodes_list(request).await,
             Command::NodeTrafficSnapshot => self.node_traffic_snapshot(request).await,
             Command::NodeTrafficReset => self.node_traffic_reset(request).await,
+            Command::ConnectionLogsSnapshot => self.connection_logs_snapshot(request).await,
+            Command::ConnectionLogsClear => self.connection_logs_clear(request).await,
             Command::ImportSubmit => self.import_submit(request).await,
             Command::ImportFromFile => self.import_from_file(request).await,
             Command::ConflictsList => self.conflicts_list(request).await,
@@ -1302,6 +1365,7 @@ where
         if let Some(original) = original {
             let _ = self.remember_reply(&original, reply.clone());
         }
+        self.sync_connection_relay();
         reply
     }
 
@@ -1456,6 +1520,39 @@ where
             },
             self.stamp(),
         )
+    }
+
+    async fn connection_logs_snapshot(
+        &mut self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorCode> {
+        let _: Request<plugin_sdk::public_dto::Empty> =
+            Self::decode_request(Command::ConnectionLogsSnapshot, request)?;
+        api_ok(
+            ConnectionLogsSnapshotDto {
+                enabled: self.connection_relay.is_some(),
+                capacity: CONNECTION_LOG_CAPACITY as u32,
+                items: self
+                    .connection_relay
+                    .as_ref()
+                    .map(|relay| relay.log().snapshot())
+                    .unwrap_or_default(),
+            },
+            self.stamp(),
+        )
+    }
+
+    async fn connection_logs_clear(
+        &mut self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorCode> {
+        let request: Request<plugin_sdk::public_dto::Empty> =
+            Self::decode_request(Command::ConnectionLogsClear, request)?;
+        self.check_revision(&request)?;
+        if let Some(relay) = &self.connection_relay {
+            relay.log().clear();
+        }
+        self.finish_operation(OperationKind::ConfigApply)
     }
 
     async fn node_traffic_reset(
@@ -2972,9 +3069,9 @@ where
             .map(|target| target_action(prepared.snapshot.as_snapshot(), target))
             .transpose()
             .map_err(|code| self.fail_before_commit(&prepared.staged, code))?;
-        let (inbounds, options) =
-            core_inbound_configuration(&prepared.state.core_settings, probe_port, &prepared.state)
-                .map_err(|code| self.fail_before_commit(&prepared.staged, code))?;
+        let (inbounds, options) = self
+            .inbound_configuration(&prepared.state.core_settings, probe_port, &prepared.state)
+            .map_err(|code| self.fail_before_commit(&prepared.staged, code))?;
         let encoded = prepared
             .snapshot
             .to_stored()
@@ -3889,7 +3986,7 @@ where
             settings.has_lan_auth_password = true;
         }
         let (inbounds, options) =
-            match core_inbound_configuration(&settings, probe_port, &next_state) {
+            match self.inbound_configuration(&settings, probe_port, &next_state) {
                 Ok(value) => value,
                 Err(code) => return Err(self.fail_before_commit(&staged, code)),
             };
@@ -4023,23 +4120,24 @@ where
             self.log(RuntimeLogRecord::CoreStopped);
         }
         let configured = stopped
-            && core_inbound_configuration(
-                &self.state.core_settings,
-                self.config.probe_port,
-                &self.state,
-            )
-            .and_then(|(inbounds, options)| {
-                self.scheduler
-                    .core_mut()
-                    .configure_inbounds(
-                        inbounds,
-                        self.state.core_settings.allow_lan,
-                        options,
-                        core_outbound_defaults(&self.state.core_settings),
-                    )
-                    .map_err(CoreError::code)
-            })
-            .is_ok();
+            && self
+                .inbound_configuration(
+                    &self.state.core_settings,
+                    self.config.probe_port,
+                    &self.state,
+                )
+                .and_then(|(inbounds, options)| {
+                    self.scheduler
+                        .core_mut()
+                        .configure_inbounds(
+                            inbounds,
+                            self.state.core_settings.allow_lan,
+                            options,
+                            core_outbound_defaults(&self.state.core_settings),
+                        )
+                        .map_err(CoreError::code)
+                })
+                .is_ok();
         let restarted =
             configured && (!running || self.scheduler.start(self.snapshot.clone()).await.is_ok());
         if running {
@@ -8102,6 +8200,7 @@ mod tests {
             probe_port: DEFAULT_PROBE_PORT,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             proxy_enabled: true,
+            connection_relay: false,
         };
         let snapshot = core_ir::validate_snapshot(Snapshot {
             revision: std::num::NonZeroU64::new(1).unwrap(),
@@ -8831,7 +8930,7 @@ mod tests {
     fn runtime_log_file_is_bounded_and_reports_write_failure() {
         let mut host = host(true);
         std::fs::create_dir_all(&host.config.paths.root).unwrap();
-        let path = host.config.paths.root.join("runtime.log");
+        let path = host.config.paths.logs_dir().join("runtime.log");
         host.state.core_settings.log_to_file = true;
         host.log(RuntimeLogRecord::SubscriptionSummary {
             imported_count: 2,
@@ -8870,6 +8969,7 @@ mod tests {
         host.log(RuntimeLogRecord::CoreStopped);
         assert!(!host.log_file_failed);
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(host.config.paths.logs_dir()).unwrap();
         std::fs::remove_dir(&host.config.paths.root).unwrap();
     }
 
@@ -10215,6 +10315,65 @@ mod tests {
         );
         let total = &host.node_traffic.totals[&NodeId(7)];
         assert_eq!((total.uplink_bytes, total.downlink_bytes), (2, 4));
+    }
+
+    #[test]
+    fn connection_logs_snapshot_and_clear_follow_the_attached_relay() {
+        let mut host = host(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let next = std::cell::Cell::new(0u32);
+        let unique = |command: Command, revision: Option<&str>| {
+            next.set(next.get() + 1);
+            let mut value = request(command, serde_json::json!({}), revision);
+            value["requestId"] = format!("00000000-0000-4000-8000-{:012x}", next.get()).into();
+            value
+        };
+        let snapshot = |host: &mut TestHost| {
+            runtime.block_on(host.dispatch(
+                Command::ConnectionLogsSnapshot,
+                unique(Command::ConnectionLogsSnapshot, None),
+            ))
+        };
+        let reply = snapshot(&mut host);
+        assert_eq!(reply["value"]["enabled"], false);
+        assert_eq!(reply["value"]["items"], serde_json::json!([]));
+
+        let relay = ConnectionRelay::new(None);
+        let record = relay.log().open(Some("fixture.exe".into()), Some(42));
+        relay
+            .log()
+            .finish(&record, plugin_sdk::public_dto::ConnectionStatus::Closed);
+        host.attach_connection_relay(relay);
+        let reply = snapshot(&mut host);
+        assert_eq!(reply["value"]["enabled"], true);
+        assert_eq!(reply["value"]["capacity"], 500);
+        assert_eq!(reply["value"]["items"][0]["processName"], "fixture.exe");
+        assert_eq!(reply["value"]["items"][0]["status"], "closed");
+
+        let stale = runtime.block_on(host.dispatch(
+            Command::ConnectionLogsClear,
+            request(
+                Command::ConnectionLogsClear,
+                serde_json::json!({}),
+                Some("999"),
+            ),
+        ));
+        assert_eq!(stale["error"]["code"], "revision_conflict");
+        assert_eq!(
+            snapshot(&mut host)["value"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let cleared = runtime.block_on(host.dispatch(
+            Command::ConnectionLogsClear,
+            unique(Command::ConnectionLogsClear, None),
+        ));
+        assert!(cleared["ok"].as_bool().unwrap());
+        assert_eq!(snapshot(&mut host)["value"]["items"], serde_json::json!([]));
     }
 
     #[test]

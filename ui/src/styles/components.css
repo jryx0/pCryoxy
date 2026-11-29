@@ -501,3 +501,18 @@
 .switch input {
   accent-color: var(--accent);
 }
+
+.connection-log-body { padding: 0; white-space: normal; }
+.connection-log-table { width: 100%; min-width: 960px; table-layout: fixed; font-size: 11px; }
+.connection-log-table th { position: sticky; top: 0; z-index: 1; background: var(--bg-surface); }
+.connection-log-table th, .connection-log-table td { padding: 3px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.connection-log-table th:nth-child(1) { width: 120px; }
+.connection-log-table th:nth-child(2) { width: 72px; }
+.connection-log-table th:nth-child(6) { width: 190px; }
+.connection-log-table th:nth-child(7) { width: 72px; }
+.connection-network { margin-left: 6px; padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; font-size: 10px; color: var(--text-secondary); }
+.connection-status { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 10px; line-height: 16px; }
+.connection-status-active { color: var(--status-active); background: var(--status-active-soft); }
+.connection-status-closed { color: var(--text-secondary); background: transparent; border: 1px solid var(--border); }
+.connection-status-error { color: var(--status-danger); background: var(--status-danger-soft); }
+.log-count { color: var(--text-secondary); font-size: 11px; }

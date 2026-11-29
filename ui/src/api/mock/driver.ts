@@ -2,6 +2,7 @@
 // Honors envelope rules, revision checks, one-shot bound confirmation tokens, and references.
 import type {
   ApiError,
+  ConnectionLogEntry,
   ApiResult,
   ActiveProxyTarget,
   AppEvent,
@@ -201,6 +202,27 @@ function defaultDetail(node: MockNode): NodeDetailDto {
   };
 }
 
+/** Demo-only connection lifecycle rows; targets use reserved documentation names. */
+export function seedConnectionLogs(scenario: ScenarioId): ConnectionLogEntry[] {
+  if (scenario === "empty") return [];
+  const base = Date.parse("2026-11-29T08:00:00Z");
+  const row = (id: number, offsetMs: number, durationMs: number | null, processName: string, pid: number | null, target: string, outbound: string, up: number, down: number, status: ConnectionLogEntry["status"], network: ConnectionLogEntry["network"] = "tcp"): ConnectionLogEntry => ({
+    id: String(id),
+    startedAt: new Date(base + offsetMs).toISOString(),
+    endedAt: durationMs === null ? null : new Date(base + offsetMs + durationMs).toISOString(),
+    durationMs: String(durationMs ?? 0),
+    processName, pid, target, network, outbound,
+    uplinkBytes: String(up), downlinkBytes: String(down), status,
+  });
+  return [
+    row(5, 9_000, null, "chrome.exe", 4120, "www.example.com:443", "Mock-Node-A", 2_310, 188_004, "active"),
+    row(4, 7_500, 1_204, "Code.exe", 7788, "api.example.org:443", "自动选择 → Mock-Node-B", 1_022, 9_870, "closed"),
+    row(3, 5_000, 32, "curl.exe", 9001, "203.0.113.8:80", "拒绝", 78, 0, "closed"),
+    row(2, 2_000, 15_022, "unknown", null, "198.51.100.20:8443", "直连", 512, 4_096, "error"),
+    row(1, 0, 60_000, "game.exe", 3344, "203.0.113.50:3478", "Mock-Node-A", 64, 64, "closed", "udp"),
+  ];
+}
+
 export class MockDriver implements Driver {
   readonly kind = "mock" as const;
   readonly nativeConfirmation = false;
@@ -234,6 +256,7 @@ export class MockDriver implements Driver {
   private backupImports = new Map<string, BackupTicket>();
   private backupExports = new Map<string, BackupTicket>();
   private logs: RuntimeLogEntry[] = [];
+  private connectionLogs: ConnectionLogEntry[] = seedConnectionLogs("running");
   private coreSettings: CoreSettingsDto = {
     primaryPort: 10810, secondaryEnabled: false, secondaryPort: 10811, secondaryProtocol: "http",
     enableUdp: true, sniffingEnabled: true, sniffDestOverride: ["http", "tls"], sniffRouteOnly: false,
@@ -279,6 +302,7 @@ export class MockDriver implements Driver {
     this.coreSettings.lanAuthEnabled = false;
     this.coreSettings.hasLanAuthPassword = false;
     this.logs = [];
+    this.connectionLogs = seedConnectionLogs(scenario);
     this.routingRulesets = initialRoutingRulesets(this.world.rules);
     this.ops.clear();
     this.opOrder = [];
@@ -976,6 +1000,15 @@ export class MockDriver implements Driver {
         this.nodeTraffic.clear();
         const op = this.recordOp("config_apply", "applied", 100);
         this.emit({ type: "node_traffic_batch", items: [] });
+        return this.ok({ operationId: op.id });
+      }
+
+      case "connection_logs_snapshot":
+        return this.ok({ enabled: true, capacity: 500, items: clone(this.connectionLogs) });
+
+      case "connection_logs_clear": {
+        this.connectionLogs = [];
+        const op = this.recordOp("config_apply", "applied", 100);
         return this.ok({ operationId: op.id });
       }
 

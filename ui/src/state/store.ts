@@ -25,6 +25,7 @@ import type {
   Resolution,
   RuleDto,
   RuntimeLogEntry,
+  ConnectionLogEntry,
   RoutingRulesetsDto,
   CoreSettingsDto,
   RuntimeAction,
@@ -121,6 +122,8 @@ const [rules, setRules] = createStore<RuleDto[]>([]);
 const [activeTarget, setActiveTarget] = createSignal<ActiveProxyTarget | null>(null);
 const [trafficByNode, setTrafficByNode] = createStore<NodeTrafficDto[]>([]);
 const [runtimeLogs, setRuntimeLogs] = createSignal<RuntimeLogEntry[]>([]);
+const [connectionLogs, setConnectionLogs] = createSignal<ConnectionLogEntry[]>([]);
+const [connectionLogsEnabled, setConnectionLogsEnabled] = createSignal(true);
 const [routingRulesets, setRoutingRulesets] = createSignal<RoutingRulesetsDto | null>(null);
 const [coreSettings, setCoreSettings] = createSignal<CoreSettingsDto | null>(null);
 const [operations, setOperations] = createStore<OperationDto[]>([]);
@@ -596,6 +599,25 @@ export async function refreshRuntimeLogs(): Promise<void> {
   setRuntimeLogs(result.value.items);
 }
 
+export async function refreshConnectionLogs(): Promise<boolean> {
+  const result = await apiClient.call("connection_logs_snapshot", {});
+  if (!result.ok) return false;
+  batch(() => {
+    setConnectionLogsEnabled(result.value.enabled);
+    setConnectionLogs(result.value.items);
+  });
+  return true;
+}
+
+export async function clearConnectionLogs(): Promise<void> {
+  const result = await apiClient.call("connection_logs_clear", {});
+  if (!result.ok) {
+    pushToast("error", errorText(result.error));
+    return;
+  }
+  setConnectionLogs([]);
+}
+
 export async function replaceRules(nextRules: RuleDto[]): Promise<ActionResult> {
   const res = await apiClient.call("rules_replace", { rules: nextRules });
   if (!res.ok) return { ok: false, error: res.error };
@@ -712,6 +734,10 @@ export const store = {
   runtimeLogs,
   clearRuntimeLogs: () => { setRuntimeLogs([]); setThemeLogs([]); },
   refreshRuntimeLogs,
+  connectionLogs,
+  connectionLogsEnabled,
+  refreshConnectionLogs,
+  clearConnectionLogs,
   activateTarget,
   routingRulesets,
   coreSettings,

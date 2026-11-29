@@ -21,6 +21,7 @@ const POINTER_NAME: &str = "state.pointer.json";
 const POINTER_TEMP: &str = "state.pointer.pending";
 const SNAPSHOT_DIR: &str = "snapshots";
 const TICKET_DIR: &str = "import-tickets";
+const LOGS_DIR: &str = "logs";
 const RUNTIME_LOG_MAX_BYTES: u64 = 1024 * 1024;
 const RUNTIME_LOG_ENTRY_MAX_BYTES: usize = 512;
 
@@ -43,10 +44,33 @@ pub fn append_runtime_log(
         return Err(std::io::Error::other("runtime log entry too large"));
     }
     bytes.push(b'\n');
-    let path = paths.root.join("runtime.log");
+    let mut file = open_log_file(&paths.logs_dir(), "runtime.log")?;
+    file.try_lock().map_err(std::io::Error::other)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::other("invalid runtime log file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    if metadata.len().saturating_add(bytes.len() as u64) > RUNTIME_LOG_MAX_BYTES {
+        file.set_len(0)?;
+    }
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(&bytes)
+}
+
+/// Opens (creating when missing) an append-only log file below `dir`,
+/// refusing symlinks and reparse points so a planted link cannot redirect
+/// writes outside the data directory.
+pub(crate) fn open_log_file(dir: &Path, name: &str) -> std::io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(name);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err(std::io::Error::other("invalid runtime log file"));
+            return Err(std::io::Error::other("invalid log file"));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -66,22 +90,7 @@ pub fn append_runtime_log(
         const O_NOFOLLOW: i32 = 0x0002_0000;
         options.mode(0o600).custom_flags(O_NOFOLLOW);
     }
-    let mut file = options.open(path)?;
-    file.try_lock().map_err(std::io::Error::other)?;
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_file() {
-        return Err(std::io::Error::other("invalid runtime log file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    if metadata.len().saturating_add(bytes.len() as u64) > RUNTIME_LOG_MAX_BYTES {
-        file.set_len(0)?;
-    }
-    file.seek(SeekFrom::End(0))?;
-    file.write_all(&bytes)
+    options.open(path)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -113,6 +122,10 @@ impl HostPaths {
 
     pub fn ticket_dir(&self) -> PathBuf {
         self.root.join(TICKET_DIR)
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join(LOGS_DIR)
     }
 }
 
@@ -297,6 +310,7 @@ pub fn initialize_paths(paths: &HostPaths) -> Result<(), RuntimeHostStorageError
     fs::create_dir_all(&paths.root).map_err(|_| RuntimeHostStorageError::Io)?;
     fs::create_dir_all(paths.root.join(SNAPSHOT_DIR)).map_err(|_| RuntimeHostStorageError::Io)?;
     fs::create_dir_all(paths.ticket_dir()).map_err(|_| RuntimeHostStorageError::Io)?;
+    fs::create_dir_all(paths.logs_dir()).map_err(|_| RuntimeHostStorageError::Io)?;
     Ok(())
 }
 

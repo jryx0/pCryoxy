@@ -1,3 +1,6 @@
+#[cfg_attr(not(windows), allow(dead_code))]
+mod portable;
+
 #[cfg(windows)]
 mod desktop {
     use std::sync::Arc;
@@ -221,6 +224,8 @@ mod desktop {
     public_command!(nodes_list, NodesList);
     public_command!(node_traffic_snapshot, NodeTrafficSnapshot);
     public_command!(node_traffic_reset, NodeTrafficReset);
+    public_command!(connection_logs_snapshot, ConnectionLogsSnapshot);
+    public_command!(connection_logs_clear, ConnectionLogsClear);
     public_command!(import_from_file, ImportFromFile);
     public_command!(conflicts_list, ConflictsList);
     public_command!(conflict_resolve, ConflictResolve);
@@ -532,16 +537,15 @@ mod desktop {
     pub fn run() {
         tauri::Builder::default()
             .setup(|app| {
-                let data_dir = app
-                    .path()
-                    .app_local_data_dir()
-                    .map_err(|_| "pCryoxy data directory unavailable")?;
                 let executable =
                     std::env::current_exe().map_err(|_| "pCryoxy executable path unavailable")?;
-                let core = executable
+                let exe_dir = executable
                     .parent()
-                    .ok_or("pCryoxy executable has no parent")?
-                    .join("xray.exe");
+                    .ok_or("pCryoxy executable has no parent")?;
+                let legacy = app.path().app_local_data_dir().ok();
+                let data_dir = crate::portable::resolve_data_dir(exe_dir, legacy.as_deref())
+                    .ok_or("pCryoxy data directory unavailable")?;
+                let core = crate::portable::core_path(exe_dir);
                 let config = HostConfig::windows(
                     HostPaths::new(data_dir),
                     core,
@@ -579,6 +583,8 @@ mod desktop {
                 nodes_list,
                 node_traffic_snapshot,
                 node_traffic_reset,
+                connection_logs_snapshot,
+                connection_logs_clear,
                 import_submit,
                 import_from_file,
                 conflicts_list,
