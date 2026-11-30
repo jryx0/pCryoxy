@@ -43,11 +43,17 @@ target_libdir=$(run_rust rustc --print target-libdir --target "$target") ||
 [ -d "$target_libdir" ] || fail 10 "Rust target $target is not installed"
 
 cd "$root"
+if [ -z "${PCRYOXY_GEO_DIR:-}" ]; then
+    fail 10 "PCRYOXY_GEO_DIR must name the offline pinned Geo base directory"
+fi
+run_rust cargo run --locked --offline -p core-updater --example geo_pack -- \
+    "$root/contracts/geo-lock.json" "$PCRYOXY_GEO_DIR" ||
+    fail 30 "Pinned Geo base is missing or invalid"
 printf 'Building headless workspace crates: target=%s mode=release offline\n' "$target"
 run_rust cargo build --locked --offline --release --target "$target" \
     --target-dir "$root/target" \
     -p core-ir -p plugin-sdk -p secure-store -p protocol-parser -p plugin-xray \
-    -p engine-scheduler -p runtime-host -p pcryoxy-daemon ||
+    -p engine-scheduler -p core-updater -p runtime-host -p pcryoxy-daemon ||
     fail 20 "Linux headless build failed"
 
 set -- \
@@ -57,6 +63,7 @@ set -- \
     "target/$target/release/libprotocol_parser.rlib" \
     "target/$target/release/libplugin_xray.rlib" \
     "target/$target/release/libengine_scheduler.rlib" \
+    "target/$target/release/libcore_updater.rlib" \
     "target/$target/release/libruntime_host.rlib" \
     "target/$target/release/pcryoxy-daemon"
 
@@ -72,4 +79,7 @@ cat "$sums" || fail 30 "artifact checksum output failed"
 dist_dir="$root/dist/linux-$target"
 mkdir -p "$dist_dir"
 cp "$@" "$sums" "$dist_dir/"
+run_rust cargo run --locked --offline -p core-updater --example geo_pack -- \
+    "$root/contracts/geo-lock.json" "$PCRYOXY_GEO_DIR" "$dist_dir/geo" ||
+    fail 30 "Linux Geo staging failed"
 printf 'Clean Linux artifacts staged at: %s\n' "$dist_dir"

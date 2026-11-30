@@ -20,6 +20,51 @@
 
 ## Windows
 
+### PC-12a locked Geo base (offline)
+
+`contracts/geo-lock.json` pins the official Xray-rules-dat release
+`20261129235146`: Lite GeoIP (`cn` aliases `in-cn`) and standard GeoSite.
+The retired candidate `20261119000536` returned HTTP 404. The two original
+gzip assets and their four upstream checksum files were independently checked;
+the unpacked base is 9,884,603 bytes (previous bundled base: 10,711,545 bytes).
+No binary assets are tracked in Git.
+
+Prepare the approved cache `~/.agent-tools/cache/pCryoxy/geo-20261129235146/`
+before building, or set `PCRYOXY_GEO_DIR` to a directory containing the verified
+`geoip.dat` and `geosite.dat`. No build script downloads Geo or falls back to
+unverified files next to the core. Missing files, wrong sizes/hashes, or an
+inconsistent category inventory fail the build. All three scripts use the
+same offline `core-updater` `geo_pack` verifier; Linux requires the environment
+variable explicitly. The independent data resources are copied beside the
+Windows core and into `dist/linux-<target>/geo` and `dist/android/<abi>/geo`.
+
+```powershell
+cargo run -p core-updater --example geo_pack --locked --offline -- contracts/geo-lock.json $env:PCRYOXY_GEO_DIR
+powershell -ExecutionPolicy Bypass -File tools/build-android.ps1 -LibrariesOnly
+```
+
+`-LibrariesOnly` builds both Android updater release libraries and checks/copies
+the independent base pack, without Gradle, APK installation or VPN operations.
+It does not prove APK resource integration or first-run VPN behavior (PC-11/12c).
+Without this switch the existing APK pipeline still runs, with offline dependency
+resolution. Windows/Linux scripts likewise require all existing build dependencies
+already cached; a missing cache is an error, not permission to install tools.
+
+The Geo engine requires an application-private data root (Windows ACL owned by
+the caller), holds an OS writer lock, and stores only the two DATs in immutable
+version directories. A runtime adapter must attest isolated full preflight,
+publication receipts and rollback/recovery; the library does not pretend that
+official Xray gRPC provides the restricted bridge's `ReloadGeo` contract.
+Real Windows/Linux and Android adapters remain PC-12b/12c. DNS consumer Geo
+references must be supplied alongside `ValidatedSnapshot`; unsupported attributes
+or external DAT syntax fail explicitly. There is no scheduled Geo download.
+
+License scope is recorded separately: the official repository declares GPL-3.0;
+GeoSite encoder/tools declare MIT, while underlying data comes from the source
+inventories linked in the lock. Tool licenses do not relicense those datasets.
+This remains the approved internal-use-only baseline. No external redistribution
+approval is asserted; reopen L3 and preserve required notices before distribution.
+
 Windows 主窗口的关闭按钮将窗口隐藏到系统托盘，不会停止代理。左击托盘图标恢复主界面；右键可切换代理或「彻底退出」。发行包验收请区分关闭和退出：前者应保持已有连接，后者应结束主进程、回收核心并恢复应用拥有的系统代理设置。
 
 顶栏显示宿主已配置的本机连接端口与协议，不假定端口为 10808 或混合协议。Windows P0 宿主不支持 VPN 网卡模式，TUN 开关在该平台不可用；支持的平台通过现有运行时命令切换。

@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "datasetId": "geo-20261129235146-ae3b02e85eb67a54",
+  "upstream": {
+    "repository": "https://github.com/XTLS/Xray-rules-dat",
+    "tag": "20261129235146",
+    "commit": "0f8082e3b11bbe8ee65f26de86cbd2e0d510c983",
+    "publishedAt": "2026-11-29T23:52:49Z"
+  },
+  "semantics": {
+    "geoipFlavor": "lite",
+    "cnMeaning": "in-cn",
+    "adsCategory": "category-ads-all"
+  },
+  "assets": [
+    {
+      "kind": "geoip",
+      "archive": {
+        "filename": "geoip-lite.dat.gz",
+        "compression": "gzip",
+        "source": "https://github.com/XTLS/Xray-rules-dat/releases/download/20261129235146/geoip-lite.dat.gz",
+        "size": 549453,
+        "sha256": "c645efc9c90f28bf285c9f7a1b5d91d038a191491a4de97f615a6b341f46f372"
+      },
+      "unpacked": {
+        "filename": "geoip.dat",
+        "size": 2155495,
+        "sha256": "0763120a279eae74b2f7a4344fe9ff3abdee01b463419c6db967df97a815cbab"
+      },
+      "requiredTags": ["private", "cn"],
+      "verifiedTags": {
+        "count": 22,
+        "sha256": "ae54ceb83c1ca1cff95df614fbde7be0f3d2e66bcf1fed8f040595b91305c7b9"
+      }
+    },
+    {
+      "kind": "geosite",
+      "archive": {
+        "filename": "geosite.dat.gz",
+        "compression": "gzip",
+        "source": "https://github.com/XTLS/Xray-rules-dat/releases/download/20261129235146/geosite.dat.gz",
+        "size": 2401051,
+        "sha256": "ede00a7fd33a5dba1afbb5628bad1ca5b30964f25b0aadef13f5de83de85c0f6"
+      },
+      "unpacked": {
+        "filename": "geosite.dat",
+        "size": 7729108,
+        "sha256": "808ec374760fafba52da740abd233cffa5c702ddda8cb3aa46058c16ecc21ebb"
+      },
+      "requiredTags": ["cn", "geolocation-!cn", "category-ads-all", "category-ads"],
+      "verifiedTags": {
+        "count": 1573,
+        "sha256": "9140ca82793e868f37d33f734de9b1cbbbaa3b38c8422149d56a05a54c092f04"
+      }
+    }
+  ],
+  "licenses": [
+    {
+      "scope": "Repository and GeoIP build tooling",
+      "declaration": "GPL-3.0; repository declaration, not a replacement for underlying dataset terms",
+      "source": "https://github.com/XTLS/Xray-rules-dat/blob/0f8082e3b11bbe8ee65f26de86cbd2e0d510c983/LICENSE",
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    },
+    {
+      "scope": "GeoSite additional tools",
+      "declaration": "MIT",
+      "source": "https://github.com/XTLS/Xray-rules-dat/blob/0f8082e3b11bbe8ee65f26de86cbd2e0d510c983/LICENSE-GeoSite",
+      "sha256": "4d3730dbc49d4cde94cc9adb07e29dbf4afefac68705af830809b8b464425719"
+    },
+    {
+      "scope": "Inherited GeoSite encoder",
+      "declaration": "MIT",
+      "source": "https://github.com/XTLS/Xray-rules-dat/blob/0f8082e3b11bbe8ee65f26de86cbd2e0d510c983/LICENSE-GeoSite-inherit",
+      "sha256": "b9d84a22870d3f21c91a4c6e410c9cc51d00902f5233ad0c84011479244bf7d2"
+    },
+    {
+      "scope": "GeoIP data source attribution",
+      "declaration": "Official source inventory: IPInfo Lite, chnroutes2, china-operator-ip and service/regional lists; third-party redistribution terms are not replaced by the tool license",
+      "source": "https://github.com/XTLS/Xray-rules-dat/blob/e44fdfa4cec0d7d1c93dcf09eddb6e72d5027e9b/README_zh-Hans.md",
+      "sha256": "4d8b3400d0ba7b22e0bf260fd6668bdd02a982e0ecf4f3d4ae7aefcef7fe3ecc"
+    },
+    {
+      "scope": "GeoSite data source attribution",
+      "declaration": "Official standard dataset source inventory: domain-list-community, GFWList and regional lists; MIT applies to encoders/tools, not a blanket dataset relicensing",
+      "source": "https://github.com/XTLS/Xray-rules-dat/blob/71449413dd268821143695c5bf3720545f392e63/README_zh-Hans.md",
+      "sha256": "7d142c7db7ce873befa1ae97cc9bc62b419fe2349fbcdee670b467cece1659c9"
+    }
+  ],
+  "verification": {
+    "compressedChecksumSource": "Fixed-release .dat.gz.sha256sum plus GitHub asset digest",
+    "unpackedChecksumSource": "Fixed-release .dat.sha256sum plus GitHub asset size/digest",
+    "checkedAt": "2026-11-30T21:00:13+08:00",
+    "method": "SHA-256; bounded single-member gzip including CRC/trailer/EOF; protobuf label inventory; cn and in-cn CIDR byte sequences equal; official Xray 26.11.9 (676eaf6) isolated run -test with all six required categories: Configuration OK; no running-core ReloadGeo claim",
+    "internalUseOnly": true,
+    "externalDistributionApproved": false
+  }
+}

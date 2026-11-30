@@ -1,17 +1,14 @@
 use std::fmt;
-use std::io::Read;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
 
 use plugin_sdk::public_dto::SubscriptionHeader;
 use protocol_parser::{SubscriptionFetchLimits, SubscriptionFetcher};
 use rustls::crypto::CryptoProvider;
-use ureq::Agent;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::tls;
 
-const MAX_REDIRECTS: u32 = 5;
 const READ_CHUNK: usize = 16 * 1024;
 
 pub enum FetchError {
@@ -54,7 +51,7 @@ impl fmt::Display for FetchError {
 
 impl std::error::Error for FetchError {}
 
-fn map_ureq(error: ureq::Error) -> FetchError {
+pub(crate) fn map_ureq(error: ureq::Error) -> FetchError {
     match error {
         ureq::Error::BadUri(_) => FetchError::InvalidUrl,
         ureq::Error::Timeout(_) => FetchError::Timeout,
@@ -168,17 +165,6 @@ impl HttpSubscriptionFetcher {
         self.headers = headers;
         Ok(self)
     }
-
-    fn agent(&self, timeout: Duration) -> Agent {
-        Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .max_redirects(0)
-            .http_status_as_error(true)
-            .proxy(self.proxy.clone())
-            .tls_config(tls::config(Arc::clone(&self.provider)))
-            .build()
-            .new_agent()
-    }
 }
 
 impl SubscriptionFetcher for HttpSubscriptionFetcher {
@@ -188,74 +174,30 @@ impl SubscriptionFetcher for HttpSubscriptionFetcher {
         &mut self,
         limits: SubscriptionFetchLimits,
     ) -> Result<Zeroizing<Vec<u8>>, Self::Error> {
-        if limits.max_bytes == 0 || limits.timeout.is_zero() {
-            return Err(FetchError::InvalidLimits);
-        }
-        let limit_plus_one = u64::try_from(limits.max_bytes)
-            .ok()
-            .and_then(|value| value.checked_add(1))
-            .ok_or(FetchError::InvalidLimits)?;
-        let started = Instant::now();
-        let mut url = self.url.clone();
-        let mut forward_headers = true;
-        let mut redirects = 0;
-        let mut response = loop {
-            let timeout = limits
-                .timeout
-                .checked_sub(started.elapsed())
-                .ok_or(FetchError::Timeout)?;
-            if timeout.is_zero() {
-                return Err(FetchError::Timeout);
-            }
-            let agent = self.agent(timeout);
-            let mut request = agent.get(url.as_str());
-            if forward_headers {
-                if let Some(user_agent) = &self.user_agent {
-                    request = request.header("User-Agent", user_agent.as_str());
-                }
-                for header in &self.headers {
-                    request = request.header(header.name.as_str(), header.value.as_str());
-                }
-            }
-            let response = request.call().map_err(map_ureq)?;
-            if !response.status().is_redirection() {
-                break response;
-            }
-            if redirects >= MAX_REDIRECTS {
-                return Err(FetchError::Redirect);
-            }
-            let location = response
-                .headers()
-                .get("location")
-                .and_then(|value| value.to_str().ok())
-                .ok_or(FetchError::Redirect)?;
-            let (next, same_origin) =
-                protocol_parser::resolve_subscription_redirect(url.as_str(), location)
-                    .ok_or(FetchError::Redirect)?;
-            forward_headers &= same_origin;
-            url = next;
-            redirects += 1;
-        };
-        let mut reader = response.body_mut().as_reader().take(limit_plus_one);
         let mut body = Zeroizing::new(Vec::with_capacity(limits.max_bytes.min(READ_CHUNK)));
-        let mut buffer = Zeroizing::new([0u8; READ_CHUNK]);
-        loop {
-            let read = reader.read(buffer.as_mut()).map_err(map_read)?;
-            if read == 0 {
-                break;
-            }
-            if body.len().saturating_add(read) > limits.max_bytes {
-                body.zeroize();
-                buffer.zeroize();
-                return Err(FetchError::TooLarge);
-            }
-            body.extend_from_slice(&buffer[..read]);
-        }
+        crate::download::transfer(
+            crate::download::Transfer {
+                url: self.url.as_str(),
+                provider: Arc::clone(&self.provider),
+                proxy: self.proxy.clone(),
+                user_agent: self.user_agent.as_deref(),
+                headers: &self.headers,
+                geo: false,
+            },
+            &mut *body,
+            limits.max_bytes,
+            limits.timeout,
+            &AtomicBool::new(false),
+        )
+        .map_err(|error| match error {
+            crate::download::DownloadError::Fetch(error) => error,
+            crate::download::DownloadError::Cancelled => FetchError::Io,
+        })?;
         Ok(body)
     }
 }
 
-fn map_read(error: std::io::Error) -> FetchError {
+pub(crate) fn map_read(error: std::io::Error) -> FetchError {
     if matches!(
         error.kind(),
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
@@ -269,7 +211,7 @@ fn map_read(error: std::io::Error) -> FetchError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::thread;
     use std::time::{Duration, Instant};

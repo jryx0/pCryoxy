@@ -1,3 +1,7 @@
+param(
+  [switch]$LibrariesOnly
+)
+
 $ErrorActionPreference = "Stop"
 
 $agentTools = Join-Path $HOME ".agent-tools"
@@ -39,13 +43,33 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
 
 Push-Location $repo
 try {
-  $pnpmCmd = Join-Path $localBin "pnpm.cmd"
-  if (Test-Path $pnpmCmd) {
-    & $pnpmCmd install --frozen-lockfile --prefer-offline
-  } else {
-    corepack pnpm install --frozen-lockfile --prefer-offline
+  $geoLockPath = Join-Path $repo "contracts\geo-lock.json"
+  $geoLock = Get-Content $geoLockPath -Raw | ConvertFrom-Json
+  $geoSource = $env:PCRYOXY_GEO_DIR
+  if (-not $geoSource) {
+    $geoSource = Join-Path $agentTools "cache\pCryoxy\geo-$($geoLock.upstream.tag)"
   }
-  if ($LASTEXITCODE -ne 0) { throw "pnpm install failed: $LASTEXITCODE" }
+  & "$env:CARGO_HOME\bin\cargo.exe" run -p core-updater --example geo_pack --locked --offline -- $geoLockPath $geoSource
+  if ($LASTEXITCODE -ne 0) { throw "Pinned Geo base is missing or invalid" }
+  foreach ($pair in @(
+    @{ Rust = "aarch64-linux-android"; Abi = "arm64-v8a" },
+    @{ Rust = "x86_64-linux-android"; Abi = "x86_64" }
+  )) {
+    & "$env:CARGO_HOME\bin\cargo.exe" build -p core-updater --release --target $pair.Rust --locked --offline
+    if ($LASTEXITCODE -ne 0) { throw "Offline updater build failed: $($pair.Rust)" }
+    $distAbi = Join-Path $repo "dist\android\$($pair.Abi)"
+    New-Item -ItemType Directory -Force -Path $distAbi | Out-Null
+    Copy-Item (Join-Path $repo "target\$($pair.Rust)\release\libcore_updater.rlib") $distAbi -Force
+    & "$env:CARGO_HOME\bin\cargo.exe" run -p core-updater --example geo_pack --locked --offline -- $geoLockPath $geoSource (Join-Path $distAbi "geo")
+    if ($LASTEXITCODE -ne 0) { throw "Android Geo staging failed: $($pair.Abi)" }
+  }
+  if ($LibrariesOnly) { return }
+  $env:CARGO_NET_OFFLINE = "true"
+  $pnpmCmd = Join-Path $localBin "pnpm.cmd"
+  if (-not (Test-Path $pnpmCmd)) {
+    corepack pnpm install --frozen-lockfile --offline
+    if ($LASTEXITCODE -ne 0) { throw "Offline pnpm restore failed: $LASTEXITCODE" }
+  }
 
   Push-Location ".\crates\tauri-app"
   try {
@@ -63,7 +87,9 @@ try {
     )
 
     foreach ($target in $targets) {
-      $output = & (Join-Path $localBin "tauri.cmd") android build --apk --ci --target $target.Tauri --split-per-abi 2>&1
+      $tauriCmd = Join-Path $localBin "tauri.cmd"
+      $command = '"{0}" android build --apk --ci --target {1} --split-per-abi -- --offline 2>&1' -f $tauriCmd, $target.Tauri
+      $output = & $env:ComSpec /d /c $command
       $exitCode = $LASTEXITCODE
       $output
 
@@ -87,7 +113,7 @@ try {
   Push-Location ".\crates\tauri-app\gen\android"
   try {
     & ".\gradlew.bat" ":app:assembleArm64Release" ":app:assembleX86_64Release" `
-      "-x" "rustBuildArm64Release" "-x" "rustBuildX86_64Release" --no-daemon
+      "-x" "rustBuildArm64Release" "-x" "rustBuildX86_64Release" --no-daemon --offline
     if ($LASTEXITCODE -ne 0) { throw "Gradle Android build failed: $LASTEXITCODE" }
   } finally {
     Pop-Location

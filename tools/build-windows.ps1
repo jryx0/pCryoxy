@@ -28,13 +28,20 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
 
 Push-Location $repo
 try {
-  $pnpmCmd = Join-Path $localBin "pnpm.cmd"
-  if (Test-Path $pnpmCmd) {
-    & $pnpmCmd install --frozen-lockfile --prefer-offline
-  } else {
-    corepack pnpm install --frozen-lockfile --prefer-offline
+  $geoLockPath = Join-Path $repo "contracts\geo-lock.json"
+  $geoLock = Get-Content $geoLockPath -Raw | ConvertFrom-Json
+  $geoSource = $env:PCRYOXY_GEO_DIR
+  if (-not $geoSource) {
+    $geoSource = Join-Path $agentTools "cache\pCryoxy\geo-$($geoLock.upstream.tag)"
   }
-  if ($LASTEXITCODE -ne 0) { throw "pnpm install failed: $LASTEXITCODE" }
+  & "$env:CARGO_HOME\bin\cargo.exe" run -p core-updater --example geo_pack --locked --offline -- $geoLockPath $geoSource
+  if ($LASTEXITCODE -ne 0) { throw "Pinned Geo base is missing or invalid" }
+
+  $pnpmCmd = Join-Path $localBin "pnpm.cmd"
+  if (-not (Test-Path $pnpmCmd)) {
+    corepack pnpm install --frozen-lockfile --offline
+    if ($LASTEXITCODE -ne 0) { throw "Offline pnpm restore failed: $LASTEXITCODE" }
+  }
 
   $pnpmCmd = Join-Path $localBin "pnpm.cmd"
   & $pnpmCmd build
@@ -59,10 +66,8 @@ try {
   }
   $release = Join-Path $repo "target\release"
   Copy-Item $xray (Join-Path $release $pin.executable.path) -Force
-  foreach ($asset in @("geoip.dat", "geosite.dat")) {
-    $source = Join-Path (Split-Path $xray -Parent) $asset
-    if (Test-Path $source) { Copy-Item $source (Join-Path $release $asset) -Force }
-  }
+  & "$env:CARGO_HOME\bin\cargo.exe" run -p core-updater --example geo_pack --locked --offline -- $geoLockPath $geoSource $release
+  if ($LASTEXITCODE -ne 0) { throw "Release Geo staging failed" }
   # Portable layout: pcryoxy.exe at the root, the pinned core and its geo
   # assets under cores\xray\<version>\, user data created at runtime in data\.
   $coreVersion = "v26.11.9"
@@ -71,10 +76,8 @@ try {
   New-Item -ItemType Directory -Force -Path $coreDir | Out-Null
   Copy-Item (Join-Path $release "pcryoxy.exe") (Join-Path $distWin "pcryoxy.exe") -Force
   Copy-Item $xray (Join-Path $coreDir $pin.executable.path) -Force
-  foreach ($asset in @("geoip.dat", "geosite.dat")) {
-    $source = Join-Path (Split-Path $xray -Parent) $asset
-    if (Test-Path $source) { Copy-Item $source (Join-Path $coreDir $asset) -Force }
-  }
+  & "$env:CARGO_HOME\bin\cargo.exe" run -p core-updater --example geo_pack --locked --offline -- $geoLockPath $geoSource $coreDir
+  if ($LASTEXITCODE -ne 0) { throw "Portable Geo staging failed" }
   # Drop root-level core files left behind by the previous flat layout.
   foreach ($stale in @($pin.executable.path, "geoip.dat", "geosite.dat")) {
     $legacy = Join-Path $distWin $stale

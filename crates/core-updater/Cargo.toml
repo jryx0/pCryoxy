@@ -1,0 +1,20 @@
+[package]
+name = "core-updater"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+core-ir = { path = "../core-ir" }
+plugin-sdk = { path = "../plugin-sdk", default-features = false }
+plugin-xray = { path = "../plugin-xray" }
+engine-scheduler = { path = "../engine-scheduler" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

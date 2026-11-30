@@ -6,6 +6,7 @@ members = [
   "crates/protocol-parser",
   "crates/plugin-xray",
   "crates/engine-scheduler",
+  "crates/core-updater",
   "crates/runtime-host",
   "crates/daemon-server",
   "crates/tauri-app",
