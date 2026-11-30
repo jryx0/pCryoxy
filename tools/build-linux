@@ -44,7 +44,9 @@ target_libdir=$(run_rust rustc --print target-libdir --target "$target") ||
 
 cd "$root"
 if [ -z "${PCRYOXY_GEO_DIR:-}" ]; then
-    fail 10 "PCRYOXY_GEO_DIR must name the offline pinned Geo base directory"
+    tag=$(sed -n 's/^[[:space:]]*"tag"[[:space:]]*:[[:space:]]*"\([0-9]*\)".*/\1/p' "$root/contracts/geo-lock.json")
+    [ "${#tag}" -eq 14 ] || fail 30 "Invalid pinned Geo tag"
+    PCRYOXY_GEO_DIR="${AGENT_TOOLS:-$HOME/.agent-tools}/cache/pCryoxy/geo-$tag"
 fi
 run_rust cargo run --locked --offline -p core-updater --example geo_pack -- \
     "$root/contracts/geo-lock.json" "$PCRYOXY_GEO_DIR" ||

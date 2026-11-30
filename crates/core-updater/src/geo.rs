@@ -367,7 +367,7 @@ struct Transaction {
 pub enum Source<'a> {
     BaseDirectory(&'a Path),
     Archives(&'a Path),
-    Download,
+    Download { local_socks_port: Option<u16> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -425,7 +425,16 @@ impl GeoManager {
     }
 
     fn verify_version(&self, active: &Active, cancelled: &AtomicBool) -> Result<PathBuf> {
-        let root = self.version_root(&active.active_version)?;
+        self.verify_inventory_version(&active.inventory, cancelled)
+    }
+
+    fn verify_inventory_version(
+        &self,
+        inventory: &GeoLock,
+        cancelled: &AtomicBool,
+    ) -> Result<PathBuf> {
+        let root = self.version_root(&inventory.dataset_id)?;
+        storage::check_path(&root)?;
         let names = fs::read_dir(&root)
             .map_err(io_error)?
             .map(|entry| entry.map(|entry| entry.file_name()))
@@ -434,8 +443,38 @@ impl GeoManager {
         if names != BTreeSet::from(["geoip.dat".into(), "geosite.dat".into()]) {
             return Err(Error(ErrorCode::RepairRequired));
         }
-        active.inventory.verify_directory(&root, cancelled)?;
+        for name in &names {
+            if !fs::symlink_metadata(root.join(name))
+                .map_err(io_error)?
+                .is_file()
+            {
+                return Err(Error(ErrorCode::RepairRequired));
+            }
+        }
+        inventory.verify_directory(&root, cancelled)?;
         Ok(root)
+    }
+
+    fn cleanup_new_version(
+        &self,
+        inventory: &GeoLock,
+        created: bool,
+        before: Option<&Active>,
+    ) -> Result<()> {
+        if !created
+            || before.is_some_and(|active| {
+                active.active_version == inventory.dataset_id
+                    || active.previous_version.as_deref() == Some(inventory.dataset_id.as_str())
+            })
+        {
+            return Ok(());
+        }
+        let root = self.verify_inventory_version(inventory, &AtomicBool::new(false))?;
+        for asset in &inventory.assets {
+            fs::remove_file(root.join(&asset.unpacked.filename)).map_err(io_error)?;
+        }
+        fs::remove_dir(&root).map_err(io_error)?;
+        storage::sync_dir(&self.store.root.join("versions"))
     }
 
     pub fn apply<R: GeoRuntime>(
@@ -464,6 +503,12 @@ impl GeoManager {
         }
         inventory.validate()?;
         let before = self.active()?;
+        if before
+            .as_ref()
+            .is_some_and(|active| active.active_version == inventory.dataset_id)
+        {
+            return Err(Error(ErrorCode::RequestIdConflict));
+        }
         let expected = runtime.query()?;
         let revision = snapshot.as_snapshot().revision.get();
         if !valid_id(&expected.instance_id) || expected.epoch == u64::MAX {
@@ -514,11 +559,27 @@ impl GeoManager {
             return Err(error);
         }
         let final_root = self.version_root(&inventory.dataset_id)?;
-        if final_root.exists() {
-            self.cleanup_stage(&stage)?;
-            return Err(Error(ErrorCode::RequestIdConflict));
-        }
-        storage::publish_directory(&assets_dir, &final_root)?;
+        let created = match fs::symlink_metadata(&final_root) {
+            Ok(_) => {
+                if let Err(error) = self.verify_inventory_version(inventory, cancelled) {
+                    self.cleanup_stage(&stage)?;
+                    return Err(if error == Error(ErrorCode::Cancelled) {
+                        error
+                    } else {
+                        Error(ErrorCode::RepairRequired)
+                    });
+                }
+                false
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                storage::publish_directory(&assets_dir, &final_root)?;
+                true
+            }
+            Err(error) => {
+                self.cleanup_stage(&stage)?;
+                return Err(io_error(error));
+            }
+        };
         self.cleanup_stage(&stage)?;
         let next = Active {
             active_version: inventory.dataset_id.clone(),
@@ -540,6 +601,7 @@ impl GeoManager {
             Ok(receipt) => receipt,
             Err(error) => {
                 if runtime.query().is_ok_and(|state| state == expected) {
+                    self.cleanup_new_version(inventory, created, before.as_ref())?;
                     self.store.remove("transaction.json")?;
                     self.blocked = false;
                     return Err(error);
@@ -572,13 +634,14 @@ impl GeoManager {
             self.store
                 .clear_pending()
                 .map_err(|_| Error(ErrorCode::DiskMemoryDiverged))?;
-            let restore_disk = if let Some(old) = before {
-                self.store.write("active.json", &old)
+            let restore_disk = if let Some(old) = &before {
+                self.store.write("active.json", old)
             } else {
                 self.store.remove("active.json")
             };
             restore_disk.map_err(|_| Error(ErrorCode::DiskMemoryDiverged))?;
             runtime.release(applied.retained)?;
+            self.cleanup_new_version(inventory, created, before.as_ref())?;
             self.store.remove("transaction.json")?;
             self.blocked = false;
             return Ok(Outcome::RolledBack(error));
@@ -629,7 +692,7 @@ impl GeoManager {
                         cancelled,
                     )?;
                 }
-                Source::Download => {
+                Source::Download { local_socks_port } => {
                     let archive = stage.join(&asset.archive.filename);
                     let mut writer = integrity::HashWriter::new(integrity::create_new(&archive)?);
                     let remaining = Duration::from_secs(120)
@@ -638,6 +701,7 @@ impl GeoManager {
                         .ok_or(Error(ErrorCode::DeadlineUnknown))?;
                     engine_scheduler::download_geo(
                         &asset.archive.source,
+                        local_socks_port,
                         &mut writer,
                         usize::try_from(asset.archive.size)
                             .map_err(|_| Error(ErrorCode::InvalidInput))?,
@@ -743,7 +807,7 @@ impl GeoManager {
                 return Err(Error(ErrorCode::RepairRequired));
             }
         }
-        let Some(chosen) = active else {
+        let Some(mut chosen) = active else {
             if journal.is_some()
                 || runtime.query()?.geo_version.is_some()
                 || fs::read_dir(self.store.root.join("versions"))
@@ -757,9 +821,7 @@ impl GeoManager {
             self.blocked = false;
             return Ok(None);
         };
-        if chosen.config_revision != snapshot.as_snapshot().revision.get() {
-            return Err(Error(ErrorCode::RevisionConflict));
-        }
+        let current_revision = snapshot.as_snapshot().revision.get();
         let root = self.verify_version(&chosen, &AtomicBool::new(false))?;
         let tags = required_tags(snapshot, additional)?;
         let labels = plugin_xray::config::load_geo_labels(&root)
@@ -770,20 +832,26 @@ impl GeoManager {
         runtime.preflight(&root, snapshot, &tags)?;
         let state = runtime.query()?;
         if state.geo_version.as_deref() != Some(&chosen.active_version)
-            || state.config_revision != chosen.config_revision
+            || state.config_revision != current_revision
         {
             let restored = runtime
                 .restore(&root, &chosen.active_version, snapshot)
                 .map_err(|_| Error(ErrorCode::DiskMemoryDiverged))?;
             if restored.geo_version.as_deref() != Some(&chosen.active_version)
-                || restored.config_revision != chosen.config_revision
+                || restored.config_revision != current_revision
                 || !runtime.query().is_ok_and(|current| current == restored)
             {
                 return Err(Error(ErrorCode::DiskMemoryDiverged));
             }
         }
         self.store.clear_pending()?;
+        // Retire the reconciled old-revision journal before replacing its
+        // manifest, so a crash cannot leave an inconsistent journal/active pair.
         self.store.remove("transaction.json")?;
+        if chosen.config_revision != current_revision {
+            chosen.config_revision = current_revision;
+            self.store.write("active.json", &chosen)?;
+        }
         self.blocked = false;
         Ok(Some(chosen))
     }

@@ -34,8 +34,10 @@ before building, or set `PCRYOXY_GEO_DIR` to a directory containing the verified
 `geoip.dat` and `geosite.dat`. No build script downloads Geo or falls back to
 unverified files next to the core. Missing files, wrong sizes/hashes, or an
 inconsistent category inventory fail the build. All three scripts use the
-same offline `core-updater` `geo_pack` verifier; Linux requires the environment
-variable explicitly. The independent data resources are copied beside the
+same offline `core-updater` `geo_pack` verifier; without `PCRYOXY_GEO_DIR`, Linux
+uses `${AGENT_TOOLS:-$HOME/.agent-tools}/cache/pCryoxy/geo-$tag`, reading the tag
+from the lock. A missing/invalid base still fails with exit 30.
+The independent data resources are copied beside the
 Windows core and into `dist/linux-<target>/geo` and `dist/android/<abi>/geo`.
 
 ```powershell
@@ -58,6 +60,13 @@ official Xray gRPC provides the restricted bridge's `ReloadGeo` contract.
 Real Windows/Linux and Android adapters remain PC-12b/12c. DNS consumer Geo
 references must be supplied alongside `ValidatedSnapshot`; unsupported attributes
 or external DAT syntax fail explicitly. There is no scheduled Geo download.
+
+Online `Source::Download { local_socks_port }` accepts only an explicit optional
+loopback SOCKS5h port; ports 0 and 10808 are rejected. `None` is direct, without
+implicit environment proxies; a proxy failure never falls back to direct.
+Recovery revalidates the current snapshot and DNS references, then persists its
+revision after runtime reconciliation. Verified retained immutable versions can
+be reused for rollback/retry; applying the currently active version is rejected.
 
 License scope is recorded separately: the official repository declares GPL-3.0;
 GeoSite encoder/tools declare MIT, while underlying data comes from the source

@@ -46,8 +46,10 @@ pub(crate) struct Transfer<'a> {
 
 /// Downloads only a fixed official Geo release. No implicit environment proxy
 /// or automatic content decoding is used; the caller verifies the entity hash.
+/// A supplied loopback SOCKS5h port is mandatory for every hop, without fallback.
 pub fn download_geo(
     url: &str,
+    local_socks_port: Option<u16>,
     output: &mut impl Write,
     max_bytes: usize,
     timeout: Duration,
@@ -68,7 +70,7 @@ pub fn download_geo(
         Transfer {
             url,
             provider: tls::provider(),
-            proxy: None,
+            proxy: local_socks_port.map(local_socks_proxy).transpose()?,
             user_agent: None,
             headers: &[],
             geo: true,
@@ -78,6 +80,13 @@ pub fn download_geo(
         timeout,
         cancelled,
     )
+}
+
+pub(crate) fn local_socks_proxy(port: u16) -> Result<ureq::Proxy, FetchError> {
+    if port == 0 || port == 10808 {
+        return Err(FetchError::InvalidLimits);
+    }
+    ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}")).map_err(|_| FetchError::InvalidLimits)
 }
 
 fn geo_redirect_allowed(url: &str) -> bool {
@@ -338,6 +347,7 @@ mod tests {
             let url = format!("https://github.com/XTLS/Xray-rules-dat/releases/download/{path}");
             let error = download_geo(
                 &url,
+                None,
                 &mut Vec::new(),
                 32,
                 Duration::from_secs(1),
@@ -349,6 +359,129 @@ mod tests {
                 DownloadError::Fetch(FetchError::InvalidUrl)
             ));
             assert_eq!(format!("{error}"), "invalid_url");
+        }
+    }
+
+    #[test]
+    fn geo_local_socks_download_uses_remote_dns_and_never_bypasses_rejection() {
+        let official = "https://github.com/XTLS/Xray-rules-dat/releases/download/20261129235146/geosite.dat.gz";
+        for port in [0, 10808] {
+            assert!(matches!(
+                download_geo(
+                    official,
+                    Some(port),
+                    &mut Vec::new(),
+                    64,
+                    Duration::from_secs(2),
+                    &AtomicBool::new(false)
+                ),
+                Err(DownloadError::Fetch(FetchError::InvalidLimits))
+            ));
+        }
+        for reject in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "proxy was not contacted");
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut hello = [0; 2];
+                stream.read_exact(&mut hello).unwrap();
+                assert_eq!(hello[0], 5);
+                let mut methods = vec![0; hello[1] as usize];
+                stream.read_exact(&mut methods).unwrap();
+                stream.write_all(&[5, 0]).unwrap();
+                let mut header = [0; 5];
+                stream.read_exact(&mut header).unwrap();
+                assert_eq!(&header[..4], &[5, 1, 0, 3]);
+                let mut host = vec![0; header[4] as usize];
+                stream.read_exact(&mut host).unwrap();
+                assert_eq!(
+                    host,
+                    if reject {
+                        b"github.com".as_slice()
+                    } else {
+                        b"fixture.invalid".as_slice()
+                    }
+                );
+                let mut destination_port = [0; 2];
+                stream.read_exact(&mut destination_port).unwrap();
+                assert_eq!(
+                    u16::from_be_bytes(destination_port),
+                    if reject { 443 } else { 80 }
+                );
+                if reject {
+                    stream.write_all(&[5, 2, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+                } else {
+                    stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        request.extend(byte);
+                        assert!(request.len() < 8192);
+                    }
+                    assert!(
+                        String::from_utf8(request)
+                            .unwrap()
+                            .to_ascii_lowercase()
+                            .contains("accept-encoding: identity\r\n")
+                    );
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ngeo",
+                        )
+                        .unwrap();
+                }
+            });
+            let mut output = Vec::new();
+            if reject {
+                let result = download_geo(
+                    official,
+                    Some(port),
+                    &mut output,
+                    64,
+                    Duration::from_secs(2),
+                    &AtomicBool::new(false),
+                );
+                assert!(matches!(result, Err(DownloadError::Fetch(FetchError::Io))));
+                assert!(output.is_empty());
+            } else {
+                let count = transfer(
+                    Transfer {
+                        url: "http://fixture.invalid/geosite.dat.gz",
+                        provider: tls::provider(),
+                        proxy: Some(local_socks_proxy(port).unwrap()),
+                        user_agent: None,
+                        headers: &[],
+                        geo: true,
+                    },
+                    &mut output,
+                    64,
+                    Duration::from_secs(2),
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+                assert_eq!(count, 3);
+                assert_eq!(output, b"geo");
+            }
+            server.join().unwrap();
         }
     }
 

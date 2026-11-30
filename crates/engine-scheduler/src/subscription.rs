@@ -139,11 +139,7 @@ impl HttpSubscriptionFetcher {
     }
 
     pub fn via_local_socks(url: Zeroizing<String>, port: u16) -> Result<Self, FetchError> {
-        if port == 0 || port == 10808 {
-            return Err(FetchError::InvalidLimits);
-        }
-        let proxy = ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))
-            .map_err(|_| FetchError::InvalidLimits)?;
+        let proxy = crate::download::local_socks_proxy(port)?;
         Ok(Self {
             url,
             provider: tls::provider(),

@@ -77,6 +77,7 @@ fn inventory(root: &Path, id: &str) -> GeoLock {
 struct Runtime {
     state: Observed,
     reject_preflight: bool,
+    reject_activate: bool,
     change_revision: bool,
     rollback_fails: bool,
     unknown_publish: bool,
@@ -95,6 +96,7 @@ impl Runtime {
                 geo_version: None,
             },
             reject_preflight: false,
+            reject_activate: false,
             change_revision: false,
             rollback_fails: false,
             unknown_publish: false,
@@ -137,6 +139,9 @@ impl GeoRuntime for Runtime {
     ) -> Result<Applied<Observed>> {
         assert_eq!(&self.state, expected);
         assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        if self.reject_activate {
+            return Err(Error(ErrorCode::PreflightFailed));
+        }
         let retained = self.state.clone();
         self.state.geo_version = Some(version.into());
         self.state.epoch += 1;
@@ -202,6 +207,154 @@ fn apply(
     )
 }
 
+fn snapshot_at(revision: u64, tag: &str) -> ValidatedSnapshot {
+    core_ir::validate_snapshot(core_ir::Snapshot {
+        revision: NonZeroU64::new(revision).unwrap(),
+        nodes: vec![],
+        groups: vec![],
+        rules: vec![core_ir::RoutingRule {
+            id: core_ir::RuleId(1),
+            enabled: true,
+            when: core_ir::Match {
+                domains: vec![DomainMatch::GeoSite(tag.into())],
+                ..Default::default()
+            },
+            action: core_ir::Action::Direct,
+        }],
+    })
+    .unwrap()
+}
+
+#[test]
+fn recovery_uses_current_snapshot_revision_and_revalidates_its_tags() {
+    for tag in ["cn", "missing"] {
+        for lost_runtime in [false, true] {
+            let fixture = Fixture::new();
+            let input = fixture.0.join("input");
+            let lock = inventory(&input, "one");
+            let root = fixture.0.join("geo");
+            let mut manager = GeoManager::open(&root).unwrap();
+            let mut runtime = Runtime::new();
+            apply(&mut manager, &input, &lock, &mut runtime, false).unwrap();
+            drop(manager);
+            if lost_runtime {
+                runtime = Runtime::new();
+            } else {
+                runtime.state.config_revision = 3;
+            }
+            let mut manager = GeoManager::open(&root).unwrap();
+            let result = manager.recover(
+                &snapshot_at(3, tag),
+                &BTreeSet::from(["geoip:private".into()]),
+                &mut runtime,
+            );
+            if tag == "missing" {
+                assert_eq!(result.unwrap_err(), Error(ErrorCode::GeoTagMissing));
+                assert!(manager.blocked);
+                assert_eq!(manager.active().unwrap().unwrap().config_revision, 1);
+            } else {
+                assert_eq!(result.unwrap().unwrap().config_revision, 3);
+                assert!(!manager.blocked);
+                assert_eq!(runtime.state.config_revision, 3);
+                drop(manager);
+                let manager = GeoManager::open(&root).unwrap();
+                assert_eq!(manager.active().unwrap().unwrap().config_revision, 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn first_install_clean_failure_reopens_empty_and_retries_same_dataset() {
+    for point in ["activate", "write", "sync", "replace", "directory"] {
+        let fixture = Fixture::new();
+        let input = fixture.0.join("input");
+        let lock = inventory(&input, "one");
+        let root = fixture.0.join("geo");
+        let mut manager = GeoManager::open(&root).unwrap();
+        let mut runtime = Runtime::new();
+        if point == "activate" {
+            runtime.reject_activate = true;
+        } else {
+            manager.store.faults.insert(format!("active.json:{point}"));
+        }
+        let result = apply(&mut manager, &input, &lock, &mut runtime, false);
+        if point == "activate" {
+            assert_eq!(result.unwrap_err(), Error(ErrorCode::PreflightFailed));
+        } else {
+            assert!(matches!(result.unwrap(), Outcome::RolledBack(_)));
+        }
+        assert_eq!(
+            fs::read_dir(root.join("versions")).unwrap().count(),
+            0,
+            "{point}"
+        );
+        drop(manager);
+        let mut manager = GeoManager::open(&root).unwrap();
+        assert_eq!(
+            manager
+                .recover(&snapshot(), &BTreeSet::new(), &mut runtime)
+                .unwrap(),
+            None
+        );
+        runtime.reject_activate = false;
+        assert_eq!(
+            apply(&mut manager, &input, &lock, &mut runtime, false).unwrap(),
+            Outcome::Applied
+        );
+    }
+}
+
+#[test]
+fn retained_version_round_trip_reuses_files_and_rejects_active_duplicate() {
+    let fixture = Fixture::new();
+    let input = fixture.0.join("input");
+    let mut lock = inventory(&input, "one");
+    let mut manager = GeoManager::open(&fixture.0.join("geo")).unwrap();
+    let mut runtime = Runtime::new();
+    apply(&mut manager, &input, &lock, &mut runtime, false).unwrap();
+    let original = fs::metadata(manager.version_root("one").unwrap().join("geoip.dat"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    lock.dataset_id = "two".into();
+    apply(&mut manager, &input, &lock, &mut runtime, false).unwrap();
+    lock.dataset_id = "one".into();
+    runtime.reject_activate = true;
+    assert_eq!(
+        apply(&mut manager, &input, &lock, &mut runtime, false).unwrap_err(),
+        Error(ErrorCode::PreflightFailed)
+    );
+    assert!(manager.version_root("one").unwrap().exists());
+    runtime.reject_activate = false;
+    assert_eq!(
+        apply(&mut manager, &input, &lock, &mut runtime, false).unwrap(),
+        Outcome::Applied
+    );
+    assert_eq!(
+        manager
+            .active()
+            .unwrap()
+            .unwrap()
+            .previous_version
+            .as_deref(),
+        Some("two")
+    );
+    assert_eq!(
+        fs::metadata(manager.version_root("one").unwrap().join("geoip.dat"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        original
+    );
+    let epoch = runtime.state.epoch;
+    assert_eq!(
+        apply(&mut manager, &input, &lock, &mut runtime, false).unwrap_err(),
+        Error(ErrorCode::RequestIdConflict)
+    );
+    assert_eq!(runtime.state.epoch, epoch);
+}
+
 #[test]
 fn offline_first_install_and_pair_update_keep_clean_versions_and_previous() {
     let fixture = Fixture::new();
@@ -231,6 +384,80 @@ fn offline_first_install_and_pair_update_keep_clean_versions_and_previous() {
         2
     );
     assert!(!manager.store.control("transaction.json").exists());
+}
+
+#[test]
+fn retained_directory_corruption_is_repair_required_without_publication() {
+    for corruption in ["extra", "hash", "directory"] {
+        let fixture = Fixture::new();
+        let input = fixture.0.join("input");
+        let mut lock = inventory(&input, "one");
+        let mut manager = GeoManager::open(&fixture.0.join("geo")).unwrap();
+        let mut runtime = Runtime::new();
+        apply(&mut manager, &input, &lock, &mut runtime, false).unwrap();
+        lock.dataset_id = "two".into();
+        apply(&mut manager, &input, &lock, &mut runtime, false).unwrap();
+        let root = manager.version_root("one").unwrap();
+        match corruption {
+            "extra" => fs::write(root.join("extra"), b"unexpected").unwrap(),
+            "hash" => fs::write(root.join("geoip.dat"), b"corrupt").unwrap(),
+            "directory" => {
+                fs::remove_file(root.join("geoip.dat")).unwrap();
+                fs::create_dir(root.join("geoip.dat")).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        lock.dataset_id = "one".into();
+        let expected = runtime.state.clone();
+        assert_eq!(
+            apply(&mut manager, &input, &lock, &mut runtime, false).unwrap_err(),
+            Error(ErrorCode::RepairRequired)
+        );
+        assert_eq!(runtime.state, expected);
+        assert_eq!(manager.active().unwrap().unwrap().active_version, "two");
+        assert!(root.exists());
+        assert_eq!(
+            fs::read_dir(manager.store.root.join("staging"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn recovery_revision_persistence_failures_can_be_reconciled_again() {
+    for point in ["write", "sync", "replace", "directory"] {
+        let fixture = Fixture::new();
+        let input = fixture.0.join("input");
+        let mut lock = inventory(&input, "one");
+        let root = fixture.0.join("geo");
+        let mut manager = GeoManager::open(&root).unwrap();
+        let mut runtime = Runtime::new();
+        apply(&mut manager, &input, &lock, &mut runtime, false).unwrap();
+        lock.dataset_id = "two".into();
+        runtime.unknown_publish = true;
+        assert!(apply(&mut manager, &input, &lock, &mut runtime, false).is_err());
+        assert!(manager.store.control("transaction.json").exists());
+        manager.store.faults.insert(format!("active.json:{point}"));
+        let snapshot = snapshot_at(3, "cn");
+        assert!(
+            manager
+                .recover(&snapshot, &BTreeSet::new(), &mut runtime)
+                .is_err()
+        );
+        assert!(manager.blocked);
+        drop(manager);
+        let mut manager = GeoManager::open(&root).unwrap();
+        let active = manager
+            .recover(&snapshot, &BTreeSet::new(), &mut runtime)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.active_version, "one");
+        assert_eq!(active.config_revision, 3);
+        assert_eq!(manager.active().unwrap().unwrap(), active);
+        assert!(!manager.blocked);
+    }
 }
 
 #[test]
