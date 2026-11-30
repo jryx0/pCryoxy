@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use core_ir::{IpCidr, SecretRef};
 use engine_scheduler::ProbePolicy;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use plugin_sdk::SecretStore;
 use plugin_sdk::public_dto::{
     ActiveProxyTarget, ConnectionMode, CoreSettingsDto, RoutingRulesetsDto, SubscriptionFetchMode,
@@ -337,7 +337,7 @@ pub fn load_pointer(paths: &HostPaths) -> Result<Option<PersistedState>, Runtime
     Ok(Some(state))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub fn migrate_v1<S: SecretStore>(
     paths: &HostPaths,
     state: &PersistedState,
@@ -398,7 +398,7 @@ pub fn decode_pointer(bytes: &[u8]) -> Result<PersistedState, RuntimeHostStorage
     Ok(state)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub fn apply_legacy_core_port(
     state: &mut PersistedState,
     port: u16,

@@ -298,6 +298,7 @@ pub struct RuntimeHost<C, S, B, K> {
     snapshot: ValidatedSnapshot,
     status: HostStatus,
     state_diverged: bool,
+    headless: bool,
     support_status: SupportStatus,
     events: Option<EventReceiver>,
     events_serialized: VecDeque<AppEvent>,
@@ -865,6 +866,7 @@ where
             snapshot,
             status: HostStatus::Stopped,
             state_diverged: false,
+            headless: false,
             support_status: SupportStatus::Supported,
             events: None,
             events_serialized: VecDeque::new(),
@@ -888,6 +890,29 @@ where
     /// configured with inbounds rewritten by the same relay.
     pub fn attach_connection_relay(&mut self, relay: Arc<ConnectionRelay>) {
         self.connection_relay = Some(relay);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn enable_headless_mode(&mut self) {
+        self.headless = true;
+        self.support_status = SupportStatus::Planned;
+    }
+
+    pub fn start_event_feed(&mut self) -> Result<(), ErrorCode> {
+        if self.events.is_none() {
+            let id = identifier("stream/").map_err(|_| ErrorCode::InternalError)?;
+            self.events = Some(EventReceiver::new(id, self.config.event_capacity));
+        }
+        Ok(())
+    }
+
+    pub fn event_feed_snapshot(&self) -> Result<EventSubscriptionDto, ErrorCode> {
+        let feed = self.events.as_ref().ok_or(ErrorCode::InternalError)?;
+        Ok(EventSubscriptionDto {
+            stream_id: feed.stream_id().to_owned(),
+            sequence: feed.sequence().to_string(),
+            snapshot: self.app_snapshot_value(),
+        })
     }
 
     fn inbound_configuration(
@@ -1274,18 +1299,41 @@ where
         if self.state_diverged && !command.is_query() {
             return api_err(ErrorCode::DiskMemoryDiverged, self.stamp());
         }
-        let original = (!matches!(
-            command,
-            Command::NodeCredentialsReveal
-                | Command::NodeCredentialsReplace
-                | Command::NodeDetailGet
-                | Command::NodeUpdate
-                | Command::CoreSettingsSet
-                | Command::SubscriptionsList
-                | Command::SubscriptionUpsert
-                | Command::ConfigExportBackup
-                | Command::ConfigImportBackup
-        ))
+        if self.headless
+            && !matches!(
+                command,
+                Command::AppSnapshot
+                    | Command::RuntimeLogsSnapshot
+                    | Command::ConnectionLogsSnapshot
+                    | Command::NodesList
+                    | Command::GroupsList
+                    | Command::RulesGet
+                    | Command::CoreSettingsGet
+                    | Command::TunSettingsGet
+                    | Command::RoutingRulesetsGet
+                    | Command::ActiveProxyTargetGet
+                    | Command::NodeTrafficSnapshot
+            )
+        {
+            let code = match Self::decode_request::<serde_json::Value>(command, request) {
+                Ok(_) => ErrorCode::UnsupportedCapability,
+                Err(code) => code,
+            };
+            return api_err(code, self.stamp());
+        }
+        let original = (!self.headless
+            && !matches!(
+                command,
+                Command::NodeCredentialsReveal
+                    | Command::NodeCredentialsReplace
+                    | Command::NodeDetailGet
+                    | Command::NodeUpdate
+                    | Command::CoreSettingsSet
+                    | Command::SubscriptionsList
+                    | Command::SubscriptionUpsert
+                    | Command::ConfigExportBackup
+                    | Command::ConfigImportBackup
+            ))
         .then(|| request.clone());
         if let Some(original) = &original
             && let Some(cached) = match self.reply_from_cache(command, original) {
@@ -1380,9 +1428,21 @@ where
     fn runtime_dto(&self) -> RuntimeDto {
         let stamp = self.stamp();
         RuntimeDto {
-            platform: Platform::Windows,
+            platform: if self.headless && cfg!(target_os = "linux") {
+                Platform::Linux
+            } else {
+                Platform::Windows
+            },
             arch: std::env::consts::ARCH.to_owned(),
-            libc: None,
+            libc: if self.headless && cfg!(target_os = "linux") {
+                Some(if cfg!(target_env = "musl") {
+                    plugin_sdk::public_dto::Libc::Musl
+                } else {
+                    plugin_sdk::public_dto::Libc::Glibc
+                })
+            } else {
+                None
+            },
             support_status: match self.support_status {
                 SupportStatus::Supported => SupportStatus::Supported,
                 SupportStatus::Planned => SupportStatus::Planned,
@@ -1401,7 +1461,7 @@ where
                 ConnectionMode::Vpn => ConnectionMode::Vpn,
             },
             stamp,
-            core_version: Some("v26.11.9".to_owned()),
+            core_version: (!self.headless).then(|| "v26.11.9".to_owned()),
             bridge_version: None,
             geo_version: None,
             sync_state: if self.state_diverged {

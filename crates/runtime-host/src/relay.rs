@@ -12,6 +12,7 @@
 //! carried by the proxy handshake are forwarded verbatim but never stored.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ use plugin_sdk::public_dto::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::host::iso_utc;
@@ -153,25 +156,37 @@ struct LogState {
 /// failing disk can only drop log lines and never stalls forwarding.
 pub struct ConnectionLog {
     state: Mutex<LogState>,
-    writer: Option<SyncSender<Vec<u8>>>,
+    writer: Mutex<Option<SyncSender<Vec<u8>>>>,
+    writer_thread: Mutex<Option<std::thread::JoinHandle<io::Result<()>>>>,
+    writer_deadline: Arc<Mutex<Option<Instant>>>,
+    writer_failed: AtomicBool,
 }
 
 impl ConnectionLog {
     pub fn new(log_dir: Option<PathBuf>) -> Self {
-        let writer = log_dir.and_then(|dir| {
-            let (sender, receiver) = sync_channel(WRITER_QUEUE);
-            std::thread::Builder::new()
-                .name("pcryoxy-access-log".to_owned())
-                .spawn(move || write_access_log(&dir, receiver))
-                .ok()
-                .map(|_| sender)
-        });
+        let failed = log_dir.is_some();
+        let writer_deadline = Arc::new(Mutex::new(None));
+        let (writer, writer_thread) = log_dir
+            .and_then(|dir| {
+                let (sender, receiver) = sync_channel(WRITER_QUEUE);
+                let deadline = writer_deadline.clone();
+                std::thread::Builder::new()
+                    .name("pcryoxy-access-log".to_owned())
+                    .spawn(move || write_access_log(&dir, receiver, &deadline))
+                    .ok()
+                    .map(|thread| (Some(sender), Some(thread)))
+            })
+            .unwrap_or((None, None));
+        let writer_failed = failed && writer.is_none();
         Self {
             state: Mutex::new(LogState {
                 next_id: 1,
                 records: VecDeque::with_capacity(CONNECTION_LOG_CAPACITY),
             }),
-            writer,
+            writer: Mutex::new(writer),
+            writer_thread: Mutex::new(writer_thread),
+            writer_deadline,
+            writer_failed: AtomicBool::new(writer_failed),
         }
     }
 
@@ -241,13 +256,41 @@ impl ConnectionLog {
     }
 
     fn persist(&self, record: &ConnectionRecord) {
-        if let Some(writer) = &self.writer
+        if let Some(writer) = lock(&self.writer).as_ref()
             && let Ok(mut line) = serde_json::to_vec(&record.view())
         {
             line.push(b'\n');
             // A full queue or a dead writer only drops this line.
-            let _ = writer.try_send(line);
+            if matches!(
+                writer.try_send(line),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_))
+            ) {
+                self.writer_failed.store(true, Ordering::Relaxed);
+            }
         }
+    }
+
+    async fn shutdown(&self, deadline: Instant) -> Result<(), plugin_sdk::public_dto::ErrorCode> {
+        use plugin_sdk::public_dto::ErrorCode;
+        *lock(&self.writer_deadline) = Some(deadline);
+        drop(lock(&self.writer).take());
+        let thread = lock(&self.writer_thread).take();
+        if let Some(thread) = thread {
+            join_thread(thread)
+                .await
+                .map_err(|_| ErrorCode::InternalError)?
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        ErrorCode::DeadlineUnknown
+                    } else {
+                        ErrorCode::InternalError
+                    }
+                })?;
+        }
+        if self.writer_failed.load(Ordering::Relaxed) {
+            return Err(ErrorCode::InternalError);
+        }
+        Ok(())
     }
 
     /// Drops an entry that only stood for a SOCKS5 UDP control channel; its
@@ -273,10 +316,19 @@ impl ConnectionLog {
     }
 }
 
-fn write_access_log(dir: &Path, receiver: Receiver<Vec<u8>>) {
+fn write_access_log(
+    dir: &Path,
+    receiver: Receiver<Vec<u8>>,
+    deadline: &Mutex<Option<Instant>>,
+) -> io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     let mut file: Option<std::fs::File> = None;
+    let mut error = None;
     while let Ok(line) = receiver.recv() {
+        if lock(deadline).is_some_and(|deadline| Instant::now() >= deadline) {
+            error.get_or_insert_with(|| io::Error::from(io::ErrorKind::TimedOut));
+            break;
+        }
         let size = match file.as_ref() {
             Some(current) => current.metadata().map(|meta| meta.len()).unwrap_or(0),
             None => std::fs::symlink_metadata(dir.join(ACCESS_LOG_NAME))
@@ -284,21 +336,50 @@ fn write_access_log(dir: &Path, receiver: Receiver<Vec<u8>>) {
                 .unwrap_or(0),
         };
         if size.saturating_add(line.len() as u64) > ACCESS_LOG_MAX_BYTES {
-            drop(file.take());
+            if let Some(current) = file.take()
+                && let Err(failure) = current.sync_all()
+            {
+                error = Some(failure);
+            }
             let rotated = dir.join(ACCESS_LOG_ROTATED);
-            let _ = std::fs::remove_file(&rotated);
-            let _ = std::fs::rename(dir.join(ACCESS_LOG_NAME), &rotated);
+            if let Err(failure) = std::fs::remove_file(&rotated)
+                && failure.kind() != io::ErrorKind::NotFound
+            {
+                error = Some(failure);
+            }
+            if let Err(failure) = std::fs::rename(dir.join(ACCESS_LOG_NAME), &rotated) {
+                error = Some(failure);
+            }
         }
         if file.is_none() {
-            file = open_log_file(dir, ACCESS_LOG_NAME).ok();
+            match open_log_file(dir, ACCESS_LOG_NAME) {
+                Ok(current) => file = Some(current),
+                Err(failure) => error = Some(failure),
+            }
         }
         let Some(current) = file.as_mut() else {
             continue;
         };
-        if current.seek(SeekFrom::End(0)).is_err() || current.write_all(&line).is_err() {
+        if let Err(failure) = current
+            .seek(SeekFrom::End(0))
+            .and_then(|_| current.write_all(&line))
+        {
+            error = Some(failure);
             file = None;
         }
     }
+    if let Some(mut file) = file {
+        file.flush()?;
+        file.sync_all()?;
+    }
+    error.map_or(Ok(()), Err)
+}
+
+async fn join_thread<T>(thread: std::thread::JoinHandle<T>) -> std::thread::Result<T> {
+    while !thread.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    thread.join()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -831,6 +912,10 @@ pub struct ConnectionRelay {
     context: Arc<RelayContext>,
     core_access: Option<PathBuf>,
     tail_stop: Arc<AtomicBool>,
+    tail_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    closing: watch::Sender<bool>,
+    connections: Arc<Mutex<JoinSet<()>>>,
+    lifecycle: tokio::sync::Mutex<()>,
     inner_ports: Mutex<HashMap<u16, u16>>,
     listeners: Mutex<HashMap<SocketAddr, ActiveListener>>,
 }
@@ -841,22 +926,28 @@ impl ConnectionRelay {
     pub fn new(log_dir: Option<PathBuf>) -> Arc<Self> {
         let context = Arc::new(RelayContext::new(log_dir.clone(), false));
         let tail_stop = Arc::new(AtomicBool::new(false));
-        let core_access = log_dir.and_then(|dir| {
+        let tail = log_dir.and_then(|dir| {
             std::fs::create_dir_all(&dir).ok()?;
             let path = dir.join(CORE_ACCESS_LOG);
             let (thread_path, thread_context, stop) =
                 (path.clone(), context.clone(), tail_stop.clone());
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("pcryoxy-core-access".to_owned())
                 .spawn(move || tail_core_access(&thread_path, &thread_context, &stop))
                 .ok()?;
             context.attributing.store(true, Ordering::Relaxed);
-            Some(path)
+            Some((path, thread))
         });
+        let (core_access, tail_thread) =
+            tail.map_or((None, None), |(path, thread)| (Some(path), Some(thread)));
         Arc::new(Self {
             context,
             core_access,
             tail_stop,
+            tail_thread: Mutex::new(tail_thread),
+            closing: watch::channel(false).0,
+            connections: Arc::new(Mutex::new(JoinSet::new())),
+            lifecycle: tokio::sync::Mutex::new(()),
             inner_ports: Mutex::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
         })
@@ -948,6 +1039,10 @@ impl ConnectionRelay {
     /// closed before returning or rebinding. Returns `false` when one of them
     /// could not be bound.
     pub async fn sync(&self, settings: &CoreSettingsDto) -> bool {
+        let _lifecycle = self.lifecycle.lock().await;
+        if *self.closing.borrow() {
+            return false;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return false;
         };
@@ -966,6 +1061,9 @@ impl ConnectionRelay {
                 .listeners
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            if *self.closing.borrow() {
+                return false;
+            }
             let keys: Vec<SocketAddr> = listeners.keys().copied().collect();
             let mut removed = Vec::new();
             for address in keys {
@@ -991,6 +1089,9 @@ impl ConnectionRelay {
             .listeners
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if *self.closing.borrow() {
+            return false;
+        }
         let mut healthy = true;
         for (address, inner_port) in desired_targets {
             let Some(inner_port) = inner_port else {
@@ -1010,21 +1111,63 @@ impl ConnectionRelay {
                 continue;
             };
             let inner = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), inner_port);
-            let task = runtime.spawn(accept_loop(listener, inner, self.context.clone()));
+            let task = runtime.spawn(accept_loop(
+                listener,
+                inner,
+                self.context.clone(),
+                self.connections.clone(),
+                self.closing.subscribe(),
+            ));
             listeners.insert(address, ActiveListener { inner_port, task });
         }
         healthy
     }
 
     pub async fn stop(&self) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_listeners().await;
+    }
+
+    async fn stop_listeners(&self) {
         for task in self.abort_all_listeners() {
             let _ = task.await;
+        }
+    }
+
+    /// Permanent shutdown; no producer or disk thread can outlive this call.
+    /// An expired deadline is reported after cleanup, not by detaching a writer.
+    pub async fn shutdown(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), plugin_sdk::public_dto::ErrorCode> {
+        use plugin_sdk::public_dto::ErrorCode;
+        self.closing.send_replace(true);
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_listeners().await;
+        let mut connections = std::mem::take(&mut *lock(&self.connections));
+        let mut failed = false;
+        while let Some(result) = connections.join_next().await {
+            failed |= result.is_err();
+        }
+        self.tail_stop.store(true, Ordering::Relaxed);
+        let tail = lock(&self.tail_thread).take();
+        if let Some(thread) = tail {
+            failed |= join_thread(thread).await.is_err();
+        }
+        let logged = self.context.log.shutdown(deadline).await;
+        if failed {
+            Err(ErrorCode::InternalError)
+        } else if logged.is_ok() && Instant::now() >= deadline {
+            Err(ErrorCode::DeadlineUnknown)
+        } else {
+            logged
         }
     }
 }
 
 impl Drop for ConnectionRelay {
     fn drop(&mut self) {
+        self.closing.send_replace(true);
         let _ = self.abort_all_listeners();
         self.tail_stop.store(true, Ordering::Relaxed);
     }
@@ -1065,11 +1208,29 @@ fn bind_listener(address: SocketAddr) -> Option<std::net::TcpListener> {
     None
 }
 
-async fn accept_loop(listener: TcpListener, inner: SocketAddr, context: Arc<RelayContext>) {
+async fn accept_loop(
+    listener: TcpListener,
+    inner: SocketAddr,
+    context: Arc<RelayContext>,
+    connections: Arc<Mutex<JoinSet<()>>>,
+    closing: watch::Receiver<bool>,
+) {
     loop {
         match listener.accept().await {
             Ok((client, peer)) => {
-                tokio::spawn(relay_connection(client, peer, inner, context.clone()));
+                let mut connections = lock(&connections);
+                while let Some(result) = connections.try_join_next() {
+                    if result.is_err() {
+                        eprintln!("pcryoxy relay: connection task failed");
+                    }
+                }
+                connections.spawn(relay_connection_until(
+                    client,
+                    peer,
+                    inner,
+                    context.clone(),
+                    closing.clone(),
+                ));
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
         }
@@ -1083,11 +1244,23 @@ enum Outcome {
     Associated,
 }
 
+#[cfg(test)]
 pub(crate) async fn relay_connection(
     client: TcpStream,
     peer: SocketAddr,
     inner: SocketAddr,
     context: Arc<RelayContext>,
+) {
+    let (_sender, closing) = watch::channel(false);
+    relay_connection_until(client, peer, inner, context, closing).await;
+}
+
+async fn relay_connection_until(
+    client: TcpStream,
+    peer: SocketAddr,
+    inner: SocketAddr,
+    context: Arc<RelayContext>,
+    mut closing: watch::Receiver<bool>,
 ) {
     let local = client.local_addr().ok();
     let (process_name, pid) = match local {
@@ -1097,9 +1270,12 @@ pub(crate) async fn relay_connection(
         None => (None, None),
     };
     let record = context.log.open(process_name, pid);
-    let status = match forward(client, peer, local, inner, &record, &context).await {
+    let status = match forward(client, peer, local, inner, &record, &context, &mut closing).await {
         Ok(Outcome::Associated) => return,
         Ok(Outcome::Closed) => ConnectionStatus::Closed,
+        Err(error) if *closing.borrow() && error.kind() == io::ErrorKind::Interrupted => {
+            ConnectionStatus::Closed
+        }
         Ok(Outcome::Rejected) | Err(_) => ConnectionStatus::Error,
     };
     context.log.end(&record, status, None);
@@ -1109,6 +1285,22 @@ pub(crate) async fn relay_connection(
     context.log.persist(&record);
 }
 
+async fn until_closing<T>(
+    closing: &mut watch::Receiver<bool>,
+    work: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    // Both branches may be ready at once; a ready stop always wins.
+    let mut stop = std::pin::pin!(closing.wait_for(|requested| *requested));
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if stop.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)));
+        }
+        work.as_mut().poll(cx)
+    })
+    .await
+}
+
 async fn forward(
     client: TcpStream,
     peer: SocketAddr,
@@ -1116,30 +1308,38 @@ async fn forward(
     inner: SocketAddr,
     record: &Arc<ConnectionRecord>,
     context: &Arc<RelayContext>,
+    closing: &mut watch::Receiver<bool>,
 ) -> io::Result<Outcome> {
     let _ = client.set_nodelay(true);
     let mut client = Counted {
         inner: client,
         record: record.clone(),
     };
-    let mut upstream = TcpStream::connect(inner).await?;
+    let mut upstream = until_closing(closing, TcpStream::connect(inner)).await?;
     let _ = upstream.set_nodelay(true);
     if let Ok(source) = upstream.local_addr() {
         context.attribution.register_tcp(source.port(), record);
     }
     let udp_bind = local.map(|local| local.ip());
-    let handshake = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        handshake(&mut client, &mut upstream, udp_bind),
-    )
-    .await
-    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let handshake = until_closing(closing, async {
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            handshake(&mut client, &mut upstream, udp_bind),
+        )
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    })
+    .await?;
     record.describe(handshake.target(), handshake.network);
     if handshake.rejected {
         // Refused by the proxy itself (authentication or request), so no
         // outbound was ever selected.
         record.set_outbound(REJECT_LABEL);
-        tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+        until_closing(
+            closing,
+            tokio::io::copy_bidirectional(&mut client, &mut upstream),
+        )
+        .await?;
         return Ok(Outcome::Rejected);
     }
     if let Some(sockets) = handshake.udp {
@@ -1158,12 +1358,19 @@ async fn forward(
         }
         context.log.discard(record);
         let pump = tokio::spawn(association.clone().pump(sockets));
-        let result = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        let result = until_closing(
+            closing,
+            tokio::io::copy_bidirectional(&mut client, &mut upstream),
+        )
+        .await;
         pump.abort();
         let _ = pump.await;
         association
             .finish(match result {
                 Ok(_) => ConnectionStatus::Closed,
+                Err(error) if *closing.borrow() && error.kind() == io::ErrorKind::Interrupted => {
+                    ConnectionStatus::Closed
+                }
                 Err(_) => ConnectionStatus::Error,
             })
             .await;
@@ -1172,7 +1379,11 @@ async fn forward(
     if handshake.destination != Destination::Unknown {
         record.dispatched.store(true, Ordering::Relaxed);
     }
-    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    until_closing(
+        closing,
+        tokio::io::copy_bidirectional(&mut client, &mut upstream),
+    )
+    .await?;
     Ok(Outcome::Closed)
 }
 
@@ -1985,8 +2196,10 @@ mod tests {
 
     #[test]
     fn udp_association_logs_each_destination_with_payload_bytes_and_core_outbound() {
+        let dir = temp_dir("shutdown");
         runtime().block_on(async {
-            let context = context(None);
+            let relay_owner = ConnectionRelay::new(Some(dir.clone()));
+            let context = relay_owner.context.clone();
             let core_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let core_udp_port = core_udp.local_addr().unwrap().port();
             let inner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -2027,7 +2240,21 @@ mod tests {
                     core_udp.send_to(&answer, from).await.unwrap();
                 }
             });
-            let address = front(context.clone(), inner_address).await;
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            lock(&relay_owner.listeners).insert(
+                address,
+                ActiveListener {
+                    inner_port: inner_address.port(),
+                    task: tokio::spawn(accept_loop(
+                        listener,
+                        inner_address,
+                        context.clone(),
+                        relay_owner.connections.clone(),
+                        relay_owner.closing.subscribe(),
+                    )),
+                },
+            );
             let mut control = TcpStream::connect(address).await.unwrap();
             control.write_all(&[5, 1, 0]).await.unwrap();
             let mut choice = [0u8; 2];
@@ -2075,9 +2302,33 @@ mod tests {
                 entry.status == ConnectionStatus::Active && entry.network == ConnectionNetwork::Udp
             }));
 
-            control.shutdown().await.unwrap();
+            // A second TCP producer remains active while the UDP association
+            // is shut down, on the same connection set and disk writer.
+            let mut parked = TcpStream::connect(address).await.unwrap();
+            parked.write_all(&[5, 1, 0]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while context.log.snapshot().len() != 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                relay_owner
+                    .shutdown(Instant::now() + Duration::from_secs(5))
+                    .await
+                    .is_ok()
+            );
+            assert!(lock(&relay_owner.connections).is_empty());
+            assert!(lock(&relay_owner.tail_thread).is_none());
+            assert!(lock(&context.log.writer_thread).is_none());
+            let logged = std::fs::read_to_string(dir.join(ACCESS_LOG_NAME)).unwrap();
+            assert_eq!(logged.lines().count(), 3);
+            assert!(logged.contains("dns.example:5353") && logged.contains("198.51.100.7:53"));
+            assert!(TcpListener::bind(address).await.is_ok());
             drop(control);
-            let entries = wait_all_finished(&context.log, 2).await;
+            drop(parked);
+            let entries = wait_all_finished(&context.log, 3).await;
             let by_target = |target: &str| {
                 entries
                     .iter()
@@ -2096,6 +2347,7 @@ mod tests {
                 assert_eq!(entry.pid, Some(std::process::id()));
             }
         });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

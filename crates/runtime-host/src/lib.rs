@@ -5,6 +5,8 @@ mod confirmation;
 mod events;
 mod host;
 mod persistence;
+#[cfg(any(windows, target_os = "linux"))]
+mod recovery;
 mod relay;
 mod secret_store;
 mod system_proxy;
@@ -18,6 +20,8 @@ pub use host::{HostConfig, RuntimeHost, SharedHost};
 pub use persistence::{
     HostPaths, PersistedState, RuntimeHostStorageError, decode_pointer, write_pointer,
 };
+#[cfg(any(windows, target_os = "linux"))]
+pub use recovery::{HeadlessHost, open_headless};
 pub use relay::{CONNECTION_LOG_CAPACITY, ConnectionLog, ConnectionRelay};
 pub use secret_store::SharedSecretStore;
 pub use system_proxy::{ProxySettings, ProxySettingsValue, SystemProxyBackend, SystemProxyError};

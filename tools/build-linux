@@ -47,8 +47,8 @@ printf 'Building headless workspace crates: target=%s mode=release offline\n' "$
 run_rust cargo build --locked --offline --release --target "$target" \
     --target-dir "$root/target" \
     -p core-ir -p plugin-sdk -p secure-store -p protocol-parser -p plugin-xray \
-    -p engine-scheduler -p runtime-host ||
-    fail 20 "Linux headless library build failed"
+    -p engine-scheduler -p runtime-host -p pcryoxy-daemon ||
+    fail 20 "Linux headless build failed"
 
 set -- \
     "target/$target/release/libcore_ir.rlib" \
@@ -57,7 +57,8 @@ set -- \
     "target/$target/release/libprotocol_parser.rlib" \
     "target/$target/release/libplugin_xray.rlib" \
     "target/$target/release/libengine_scheduler.rlib" \
-    "target/$target/release/libruntime_host.rlib"
+    "target/$target/release/libruntime_host.rlib" \
+    "target/$target/release/pcryoxy-daemon"
 
 for artifact in "$@"; do
     [ -f "$artifact" ] || fail 30 "expected library artifact is missing: $artifact"
