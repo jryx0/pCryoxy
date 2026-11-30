@@ -911,17 +911,17 @@ where
 
     /// Keeps the relay listeners in step with the core: bound only while the
     /// core is ready, on the committed business ports.
-    fn sync_connection_relay(&mut self) {
+    async fn sync_connection_relay(&mut self) {
         let Some(relay) = self.connection_relay.clone() else {
             return;
         };
         if !matches!(self.status, HostStatus::Ready) {
-            relay.stop();
+            relay.stop().await;
             self.relay_failed = false;
             return;
         }
         relay.set_labels(OutboundLabels::build(self.snapshot.as_snapshot()));
-        let healthy = relay.sync(&self.state.core_settings);
+        let healthy = relay.sync(&self.state.core_settings).await;
         if !healthy && !self.relay_failed {
             self.log(RuntimeLogRecord::CoreStartFailed);
         }
@@ -939,7 +939,7 @@ where
         let stopped = self.scheduler.stop().await;
         let restored = self.restore_owned_proxy();
         self.status = HostStatus::Stopped;
-        self.sync_connection_relay();
+        self.sync_connection_relay().await;
         write_pointer(&self.config.paths, &self.state)
             .map_err(|_| ErrorCode::DiskMemoryDiverged)?;
         stopped.map_err(|_| ErrorCode::CoreUnavailable)?;
@@ -1151,7 +1151,7 @@ where
     }
 
     pub async fn traffic_tick(&mut self) -> Result<(), ErrorCode> {
-        self.sync_connection_relay();
+        self.sync_connection_relay().await;
         if !matches!(self.status, HostStatus::Ready) {
             return Ok(());
         }
@@ -1364,7 +1364,7 @@ where
         if let Some(original) = original {
             let _ = self.remember_reply(&original, reply.clone());
         }
-        self.sync_connection_relay();
+        self.sync_connection_relay().await;
         reply
     }
 

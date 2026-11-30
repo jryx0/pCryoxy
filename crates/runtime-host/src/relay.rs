@@ -929,43 +929,76 @@ impl ConnectionRelay {
         Ok(())
     }
 
-    /// Ensures exactly the user-facing listeners described by `settings` are
-    /// bound. Returns `false` when one of them could not be bound.
-    pub fn sync(&self, settings: &CoreSettingsDto) -> bool {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return false;
-        };
-        let desired = relay_bindings(settings);
+    fn abort_all_listeners(&self) -> Vec<tokio::task::JoinHandle<()>> {
         let mut listeners = self
             .listeners
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        listeners.retain(|address, listener| {
-            let keep = desired.contains(address) && !listener.task.is_finished();
-            if !keep {
+        listeners
+            .drain()
+            .map(|(_, listener)| {
                 listener.task.abort();
-            }
-            keep
-        });
-        let mut healthy = true;
+                listener.task
+            })
+            .collect()
+    }
+
+    /// Ensures exactly the user-facing listeners described by `settings` are
+    /// bound, awaiting any retired listener tasks so their OS sockets are
+    /// closed before returning or rebinding. Returns `false` when one of them
+    /// could not be bound.
+    pub async fn sync(&self, settings: &CoreSettingsDto) -> bool {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let desired = relay_bindings(settings);
+        let avoid = [
+            settings.primary_port,
+            settings.secondary_port,
+            settings.lan_port,
+        ];
+        let mut desired_targets = Vec::with_capacity(desired.len());
         for address in desired {
-            let avoid = [
-                settings.primary_port,
-                settings.secondary_port,
-                settings.lan_port,
-            ];
-            let Some(inner_port) = self.inner_port(address.port(), &avoid) else {
+            desired_targets.push((address, self.inner_port(address.port(), &avoid)));
+        }
+        let removed = {
+            let mut listeners = self
+                .listeners
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let keys: Vec<SocketAddr> = listeners.keys().copied().collect();
+            let mut removed = Vec::new();
+            for address in keys {
+                let keep = desired_targets.iter().any(|(target, inner)| {
+                    *target == address
+                        && inner.is_some_and(|port| {
+                            listeners.get(&address).is_some_and(|listener| {
+                                listener.inner_port == port && !listener.task.is_finished()
+                            })
+                        })
+                });
+                if !keep && let Some(listener) = listeners.remove(&address) {
+                    listener.task.abort();
+                    removed.push(listener.task);
+                }
+            }
+            removed
+        };
+        for task in removed {
+            let _ = task.await;
+        }
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut healthy = true;
+        for (address, inner_port) in desired_targets {
+            let Some(inner_port) = inner_port else {
                 healthy = false;
                 continue;
             };
-            if listeners
-                .get(&address)
-                .is_some_and(|listener| listener.inner_port == inner_port)
-            {
+            if listeners.contains_key(&address) {
                 continue;
-            }
-            if let Some(previous) = listeners.remove(&address) {
-                previous.task.abort();
             }
             let Some(listener) = bind_listener(address) else {
                 healthy = false;
@@ -983,20 +1016,16 @@ impl ConnectionRelay {
         healthy
     }
 
-    pub fn stop(&self) {
-        let mut listeners = self
-            .listeners
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for (_, listener) in listeners.drain() {
-            listener.task.abort();
+    pub async fn stop(&self) {
+        for task in self.abort_all_listeners() {
+            let _ = task.await;
         }
     }
 }
 
 impl Drop for ConnectionRelay {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.abort_all_listeners();
         self.tail_stop.store(true, Ordering::Relaxed);
     }
 }
@@ -2227,5 +2256,56 @@ mod tests {
         drop(client);
         let unrelated = SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).into(), 1);
         assert_eq!(lookup_process(unrelated, unrelated), (None, None));
+    }
+
+    #[test]
+    fn relay_sync_and_stop_release_ports_before_returning() {
+        let free_port = || {
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let port_a = free_port();
+        let port_b = loop {
+            let candidate = free_port();
+            if candidate != port_a {
+                break candidate;
+            }
+        };
+        let settings_a = CoreSettingsDto {
+            primary_port: port_a,
+            secondary_enabled: false,
+            ..Default::default()
+        };
+        let settings_b = CoreSettingsDto {
+            primary_port: port_b,
+            ..settings_a.clone()
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let relay = ConnectionRelay::new(None);
+
+        runtime.block_on(async {
+            assert!(relay.sync(&settings_a).await);
+            assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port_a)).is_ok());
+            assert!(relay.sync(&settings_b).await);
+        });
+        assert!(
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port_a)).is_ok(),
+            "old primary port must be released before sync() returns"
+        );
+        runtime.block_on(async {
+            assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port_b)).is_ok());
+            relay.stop().await;
+        });
+        assert!(
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port_b)).is_ok(),
+            "active port must be released before stop() returns"
+        );
     }
 }
