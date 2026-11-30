@@ -142,7 +142,7 @@ mod tests {
                     };
                     let auth = Arc::new(LocalAuth::new(peer));
                     let commands = Arc::new(Gateway::new(
-                        Box::new(TestHost { calls: 0, events: Vec::new() }), auth.clone(),
+                        Box::new(TestHost { revision: 7, calls: 0, events: Vec::new() }), auth.clone(),
                     ));
                     let (failed, _) = watch::channel(false);
                     let mut running = require(Box::new(LocalIpc::new(&writer, failed))

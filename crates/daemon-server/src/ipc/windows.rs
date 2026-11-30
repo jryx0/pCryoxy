@@ -178,9 +178,22 @@ impl Listener {
     }
 
     pub(super) async fn accept(&mut self) -> io::Result<Stream> {
-        self.server.connect().await?;
-        let next = create_pipe(&self.address, &self.sid, false)?;
-        Ok(std::mem::replace(&mut self.server, next))
+        loop {
+            match self.server.connect().await {
+                Ok(()) => {
+                    let next = create_pipe(&self.address, &self.sid, false)?;
+                    return Ok(std::mem::replace(&mut self.server, next));
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::BrokenPipe
+                        || error.raw_os_error()
+                            == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) =>
+                {
+                    self.server = create_pipe(&self.address, &self.sid, false)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(super) fn release(self) -> Result<(), ErrorCode> {

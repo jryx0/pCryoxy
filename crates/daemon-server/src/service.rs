@@ -357,6 +357,7 @@ mod tests {
             let auth = Arc::new(LocalAuth::new(require(local_peer())));
             let host = Gateway::new(
                 Box::new(TestHost {
+                    revision: 7,
                     calls: 0,
                     events: Vec::new(),
                 }),

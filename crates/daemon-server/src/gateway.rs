@@ -189,30 +189,9 @@ impl Gateway {
         }
 
         let revision = state.host.stamp().config_revision;
-        let applicable = guarded_action(command, &envelope.payload);
-        let mut grant_id = None;
-        if let Some(action) = applicable {
-            let action = action?;
-            normalize_payload(command, &action, &mut request)?;
-            let token = envelope
-                .payload
-                .get("confirmationId")
-                .and_then(Value::as_str)
-                .ok_or(ErrorCode::ConfirmationRequired)?;
-            let grant = state
-                .grants
-                .get(token)
-                .ok_or(ErrorCode::ConfirmationRequired)?;
-            if grant.context.id != context.id
-                || grant.context.peer != context.peer
-                || grant.revision != revision
-                || envelope.expected_revision.as_deref() != Some(&revision)
-                || grant.action != digest(&action)?
-                || grant.consumed_by.as_ref().is_some_and(|prior| prior != &id)
-            {
-                return Err(ErrorCode::ConfirmationRequired);
-            }
-            grant_id = Some(token);
+        let applicable = guarded_action(command, &envelope.payload).transpose()?;
+        if let Some(action) = &applicable {
+            normalize_payload(command, action, &mut request)?;
         }
         let issued_for = if command == Command::ConfirmationOpen {
             let mut action: ConfirmationRequest = serde_json::from_value(envelope.payload.clone())
@@ -220,13 +199,6 @@ impl Gateway {
             canonicalize(&mut action);
             request["payload"] =
                 serde_json::to_value(&action).map_err(|_| ErrorCode::InternalError)?;
-            if envelope
-                .expected_revision
-                .as_deref()
-                .is_some_and(|value| value != revision)
-            {
-                return Err(ErrorCode::RevisionConflict);
-            }
             Some(digest(&action)?)
         } else {
             None
@@ -242,7 +214,8 @@ impl Gateway {
             }
             let reply =
                 serde_json::from_slice(&cached.reply).map_err(|_| ErrorCode::InternalError)?;
-            if let Some(token) = confirmation_id(&reply)
+            if command == Command::ConfirmationOpen
+                && let Some(token) = confirmation_id(&reply)
                 && !state.grants.get(token).is_some_and(|grant| {
                     grant.expires > now && grant.revision == revision && grant.consumed_by.is_none()
                 })
@@ -251,15 +224,36 @@ impl Gateway {
             }
             return Ok(reply);
         }
-        if let Some(token) = grant_id {
+        // A completed write may itself have advanced revision or outlived its
+        // grant. Only a cache miss needs permission to execute the action again.
+        if let Some(action) = applicable {
+            let token = envelope
+                .payload
+                .get("confirmationId")
+                .and_then(Value::as_str)
+                .ok_or(ErrorCode::ConfirmationRequired)?;
             let grant = state
                 .grants
                 .get_mut(token)
                 .ok_or(ErrorCode::ConfirmationRequired)?;
-            if grant.consumed_by.is_some() {
+            if grant.context.id != context.id
+                || grant.context.peer != context.peer
+                || grant.revision != revision
+                || envelope.expected_revision.as_deref() != Some(&revision)
+                || grant.action != digest(&action)?
+                || grant.consumed_by.is_some()
+            {
                 return Err(ErrorCode::ConfirmationRequired);
             }
             grant.consumed_by = Some(id.clone());
+        }
+        if issued_for.is_some()
+            && envelope
+                .expected_revision
+                .as_deref()
+                .is_some_and(|value| value != revision)
+        {
+            return Err(ErrorCode::RevisionConflict);
         }
         if issued_for.is_some() && state.grants.len() >= CONFIRM_LIMIT {
             return Err(ErrorCode::ConfirmationRequired);

@@ -32,6 +32,7 @@ pub(crate) fn fixture_base() -> std::path::PathBuf {
 }
 
 pub(crate) struct TestHost {
+    pub(crate) revision: u64,
     pub(crate) calls: u32,
     pub(crate) events: Vec<AppEvent>,
 }
@@ -39,7 +40,7 @@ pub(crate) struct TestHost {
 impl HostBackend for TestHost {
     fn stamp(&self) -> Stamp {
         Stamp {
-            config_revision: "7".into(),
+            config_revision: self.revision.to_string(),
             instance_id: None,
             epoch: None,
         }
@@ -47,11 +48,14 @@ impl HostBackend for TestHost {
 
     fn dispatch(&mut self, command: Command, _: Value) -> Call<'_, Value> {
         self.calls += 1;
+        if command.requires_revision() {
+            self.revision += 1;
+        }
         Box::pin(async move {
             if command == Command::ConfirmationOpen {
                 json!({"ok": true, "value": {"confirmationId": "fixture-grant"}})
             } else {
-                json!({"ok": true, "value": self.calls})
+                json!({"ok": true, "value": self.calls, "stamp": self.stamp()})
             }
         })
     }
@@ -116,6 +120,7 @@ fn idempotence_and_single_use_confirmation_are_scoped_to_the_authenticated_conne
         let auth = Arc::new(LocalAuth::new(peer.clone()));
         let gateway = Gateway::new(
             Box::new(TestHost {
+                revision: 7,
                 calls: 0,
                 events: Vec::new(),
             }),
@@ -149,6 +154,20 @@ fn idempotence_and_single_use_confirmation_are_scoped_to_the_authenticated_conne
             .await;
         assert_eq!(conflict["error"]["code"], "request_id_conflict");
 
+        assert_eq!(
+            gateway
+                .dispatch(
+                    a.clone(),
+                    Command::ConfirmationOpen,
+                    request(
+                        9,
+                        Some("6"),
+                        json!({"action": "remove_nodes", "nodeIds": ["node/a"]})
+                    ),
+                )
+                .await["error"]["code"],
+            "revision_conflict"
+        );
         let grant = gateway
             .dispatch(
                 a.clone(),
@@ -174,7 +193,7 @@ fn idempotence_and_single_use_confirmation_are_scoped_to_the_authenticated_conne
         };
         let accepted = remove(3, "7", json!(["node/a", "node/b"]));
         for (context, forbidden) in [
-            (b, accepted.clone()),
+            (b.clone(), accepted.clone()),
             (a.clone(), remove(3, "6", json!(["node/a", "node/b"]))),
             (a.clone(), remove(3, "7", json!(["node/different"]))),
         ] {
@@ -187,11 +206,46 @@ fn idempotence_and_single_use_confirmation_are_scoped_to_the_authenticated_conne
             .dispatch(a.clone(), Command::NodesRemove, accepted.clone())
             .await;
         assert_eq!(reply["value"], 4);
+        assert_eq!(reply["stamp"]["configRevision"], "8");
         assert_eq!(
             gateway
-                .dispatch(a.clone(), Command::NodesRemove, accepted)
+                .dispatch(
+                    a.clone(),
+                    Command::NodesRemove,
+                    remove(3, "7", json!(["node/b", "node/a", "node/b"]))
+                )
                 .await,
             reply
+        );
+        assert_eq!(
+            gateway.dispatch(b, Command::NodesRemove, accepted).await["error"]["code"],
+            "confirmation_required"
+        );
+        assert_eq!(
+            gateway
+                .dispatch(
+                    a.clone(),
+                    Command::NodesRemove,
+                    remove(3, "7", json!(["node/changed"]))
+                )
+                .await["error"]["code"],
+            "request_id_conflict"
+        );
+        assert_eq!(
+            gateway
+                .dispatch(
+                    a.clone(),
+                    Command::ConfirmationOpen,
+                    request(
+                        2,
+                        None,
+                        json!({
+                            "action": "remove_nodes", "nodeIds": ["node/a", "node/b"]
+                        })
+                    )
+                )
+                .await["error"]["code"],
+            "confirmation_required"
         );
         assert_eq!(
             gateway
@@ -224,7 +278,14 @@ fn lagging_subscriber_resyncs_and_idle_expired_session_is_disconnected() {
                 },
             })
             .collect();
-        let gateway = Gateway::new(Box::new(TestHost { calls: 0, events }), auth.clone());
+        let gateway = Gateway::new(
+            Box::new(TestHost {
+                revision: 7,
+                calls: 0,
+                events,
+            }),
+            auth.clone(),
+        );
         let cursor = || EventSubscription {
             stream_id: "stream/fixture".into(),
             sequence: 0,

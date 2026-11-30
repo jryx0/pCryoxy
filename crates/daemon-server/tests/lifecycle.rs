@@ -40,6 +40,19 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Ok(marker) = fs::read(self.0.vault.join("key-id")) {
+            assert_eq!(marker.len(), 16);
+            let id: String = marker.iter().map(|byte| format!("{byte:02x}")).collect();
+            let cleanup = Command::new("cmdkey")
+                .arg(format!("/delete:pCryoxy/v1/{id}/master"))
+                .output()
+                .expect("delete this fixture's credential");
+            assert!(
+                cleanup.status.success(),
+                "fixture credential cleanup failed"
+            );
+        }
         if self.0.root.exists() {
             fs::remove_dir_all(&self.0.root).expect("remove isolated daemon fixture");
         }
@@ -82,20 +95,21 @@ fn damaged_pointer_and_orphaned_vault_are_never_reinitialized() {
     assert_eq!(fs::read(marker).unwrap(), b"orphaned fixture");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn linux_recovers_committed_snapshot_and_rebinds_after_each_join() {
+fn recovers_committed_snapshot_and_survives_empty_connections_after_each_rebind() {
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     use daemon_server::service::run_local;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixStream;
     use tokio::sync::oneshot;
 
     let fixture = Fixture::new("ipc");
-    let endpoint = fixture.0.root.join("control.sock");
+    let guard = fixture.lock();
+    let endpoint = daemon_server::ipc::LocalIpc::endpoint(&guard);
+    drop(guard);
     let pointer = fixture.0.root.join("state.pointer.json");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -106,22 +120,42 @@ fn linux_recovers_committed_snapshot_and_rebinds_after_each_join() {
         for round in 0..3 {
             let (stop, waiter) = oneshot::channel();
             let paths = fixture.0.clone();
-            let daemon = tokio::spawn(async {
-                let result = run_local(paths, async { let _ = waiter.await; }).await;
+            let early_endpoint = endpoint.clone();
+            let daemon = tokio::spawn(async move {
+                let result = run_local(paths, async {
+                    // The endpoint is bound, but its spawned accept loop has
+                    // not been polled yet on this single-thread executor.
+                    empty_connection(&early_endpoint).await.unwrap();
+                    let _ = waiter.await;
+                }).await;
                 if let Err(code) = result {
                     daemon_server::service::report(code);
                 }
                 result
             });
+            for _ in 0..8 {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if empty_connection(&endpoint).await.is_ok() { break; }
+                        assert!(!daemon.is_finished(), "daemon failed before empty connection");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert!(!daemon.is_finished(), "empty connection terminated daemon");
+            }
             let mut connection = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let Ok(stream) = UnixStream::connect(&endpoint).await { break stream; }
+                    if let Ok(stream) = connect(&endpoint).await { break stream; }
                     assert!(!daemon.is_finished(), "daemon failed before listening");
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
-            assert_eq!(fs::metadata(&endpoint).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(fs::metadata(&fixture.0.root).unwrap().permissions().mode() & 0o777, 0o700);
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(fs::metadata(&endpoint).unwrap().permissions().mode() & 0o777, 0o600);
+                assert_eq!(fs::metadata(&fixture.0.root).unwrap().permissions().mode() & 0o777, 0o700);
+            }
             for (id, command) in ["app_snapshot", "runtime_restart_core"].into_iter().enumerate() {
                 let mut request = json!({
                     "command": command, "request": {
@@ -154,6 +188,8 @@ fn linux_recovers_committed_snapshot_and_rebinds_after_each_join() {
                 daemon_server::service::report(code);
                 panic!("daemon failed to shut down");
             }
+            drop(connection);
+            #[cfg(target_os = "linux")]
             assert!(!endpoint.exists());
             let bytes = fs::read(&pointer).unwrap();
             assert_eq!(committed.get_or_insert_with(|| bytes.clone()), &bytes);
@@ -170,4 +206,26 @@ fn linux_recovers_committed_snapshot_and_rebinds_after_each_join() {
         failed_with(fixture.run(), "disk_memory_diverged");
         assert_eq!(fs::read(&pointer).unwrap(), mismatched);
     });
+}
+
+#[cfg(target_os = "linux")]
+async fn connect(path: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(path).await
+}
+
+#[cfg(windows)]
+async fn connect(
+    path: &std::path::Path,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    tokio::net::windows::named_pipe::ClientOptions::new().open(path)
+}
+
+async fn empty_connection(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    // Unlike Tokio's client, this holds no pending overlapped read that can
+    // delay handle closure until the IO completion queue is polled.
+    drop(fs::OpenOptions::new().read(true).write(true).open(path)?);
+    #[cfg(target_os = "linux")]
+    drop(connect(path).await?);
+    Ok(())
 }

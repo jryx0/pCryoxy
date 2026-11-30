@@ -55,7 +55,9 @@ pub(crate) fn restore_state(
         }
         for node in &snapshot.as_snapshot().nodes {
             node.try_remap_secret_refs(|reference| {
-                check(reference)?;
+                if !reference.is_missing() {
+                    check(reference)?;
+                }
                 Ok::<_, &'static str>(reference)
             })?;
         }
@@ -258,4 +260,146 @@ fn check_storage_entry(path: &std::path::Path, optional: bool) -> Result<(), Err
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfirmationPrompt, HostPaths, ProxySettings, SystemProxyError};
+    use core_ir::{
+        CanonicalNodeKey, CredentialId, DisplayName, Endpoint, Fingerprint, LinkOptions, Node,
+        NodeId, NodeState, Protocol, ProtocolOptions, SecretRef, Security, SecurityOptions,
+        Transport, TransportOptions,
+    };
+
+    struct NoProxy;
+
+    impl SystemProxyBackend for NoProxy {
+        fn read(&self) -> Result<ProxySettings, SystemProxyError> {
+            panic!("unexpected proxy read")
+        }
+        fn write(&self, _: &ProxySettings) -> Result<(), SystemProxyError> {
+            panic!("unexpected proxy write")
+        }
+    }
+
+    struct NoConfirmation;
+
+    impl ConfirmationBackend for NoConfirmation {
+        fn confirm(&self, _: ConfirmationPrompt) -> bool {
+            panic!("unexpected confirmation")
+        }
+    }
+
+    struct Fixture(HostPaths);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            if let Ok(marker) = fs::read(self.0.vault.join("key-id")) {
+                assert_eq!(marker.len(), 16);
+                let id: String = marker.iter().map(|byte| format!("{byte:02x}")).collect();
+                let cleanup = std::process::Command::new("cmdkey")
+                    .arg(format!("/delete:pCryoxy/v1/{id}/master"))
+                    .output()
+                    .unwrap();
+                assert!(
+                    cleanup.status.success(),
+                    "fixture credential cleanup failed"
+                );
+            }
+            fs::remove_dir_all(&self.0.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn headless_restores_missing_node_credentials_but_rejects_dangling_references() {
+        let variable = if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "HOME"
+        };
+        let root = std::path::PathBuf::from(std::env::var_os(variable).unwrap())
+            .join(format!(".pc18-recovery-{}", std::process::id()));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        }
+        #[cfg(windows)]
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture(HostPaths::new(root));
+        let lock = fs::File::create(fixture.0.root.join(".writer.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let open = || {
+            open_headless(
+                HostConfig::windows(fixture.0.clone(), Default::default(), "http://127.0.0.1:9"),
+                Arc::new(NoProxy),
+                Arc::new(NoConfirmation),
+            )
+        };
+        let host = open().unwrap_or_else(|_| panic!("initialize fixture"));
+        let mut snapshot = host.snapshot().as_snapshot().clone();
+        drop(host);
+        let endpoint = Endpoint::new("fixture.invalid", 443).unwrap();
+        let credential_id = CredentialId::from_bytes([1; 32]);
+        let fingerprint = Fingerprint::compute(&CanonicalNodeKey {
+            protocol: Protocol::Trojan,
+            address: endpoint.address(),
+            port: 443,
+            credential_id: credential_id.as_bytes(),
+            transport: Transport::Raw,
+            security: Security::None,
+            sni: None,
+            path_or_service_name: None,
+        })
+        .unwrap();
+        snapshot.nodes.push(Node {
+            id: NodeId(1),
+            display_name: DisplayName::new("without credentials").unwrap(),
+            endpoint,
+            protocol: Protocol::Trojan,
+            options: ProtocolOptions::Trojan,
+            credentials: SecretRef::Missing,
+            credential_id,
+            fingerprint,
+            link: LinkOptions {
+                transport: Transport::Raw,
+                security: Security::None,
+                sni: None,
+                path_or_service_name: None,
+                transport_options: TransportOptions::Raw,
+                security_options: SecurityOptions::None,
+                final_mask: None,
+            },
+            state: NodeState::Unknown,
+        });
+        let mut state = load_pointer(&fixture.0).ok().flatten().unwrap();
+        for (revision, reference) in [
+            (2, SecretRef::Missing),
+            (3, SecretRef::from_stored(u64::MAX)),
+        ] {
+            snapshot.revision = std::num::NonZeroU64::new(revision).unwrap();
+            snapshot.nodes[0].credentials = reference;
+            let validated = validate_snapshot(snapshot.clone()).unwrap();
+            let encoded = validated.to_stored().encode().unwrap();
+            state.snapshot = write_snapshot(&fixture.0, revision, &encoded).ok().unwrap();
+            state.config_revision = revision;
+            assert!(write_pointer(&fixture.0, &state).is_ok());
+            let pointer = fs::read(fixture.0.root.join("state.pointer.json")).unwrap();
+            let recovered = open();
+            if reference.is_missing() {
+                let host = recovered.unwrap_or_else(|_| panic!("missing credentials are valid"));
+                assert!(host.snapshot().as_snapshot().nodes[0].has_missing_secrets());
+                assert_eq!(host.stamp().config_revision, "2");
+            } else {
+                assert!(matches!(recovered, Err(ErrorCode::DiskMemoryDiverged)));
+            }
+            assert_eq!(
+                fs::read(fixture.0.root.join("state.pointer.json")).unwrap(),
+                pointer
+            );
+        }
+        drop(lock);
+    }
 }

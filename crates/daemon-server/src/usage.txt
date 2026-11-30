@@ -12,6 +12,10 @@ with the existing lower_snake_case command name and API request envelope.
 An event connection sends {"subscribe":{"streamId":"...","sequence":"..."}}
 using a cursor from events_open. On ResyncRequired, query a fresh snapshot
 and resubscribe. Reconnecting creates a fresh logical session.
+Completed command retries with the same requestId and normalized request
+return the cached receipt only within that session, even after revision
+advances. An issued confirmation itself must still be live and unconsumed.
+Empty client disconnects do not stop the listener.
 
 Linux: <data-root>/control.sock (0600, same effective UID).
 Windows: \\.\pipe\pcryoxy-daemon-<sha256 of lowercased canonical data path

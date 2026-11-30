@@ -69,7 +69,23 @@ impl Listener {
     }
 
     pub(super) async fn accept(&mut self) -> io::Result<Stream> {
-        self.listener.accept().await.map(|(stream, _)| stream)
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, _)) => return Ok(stream),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    tokio::task::yield_now().await
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(super) fn release(self) -> Result<(), ErrorCode> {
