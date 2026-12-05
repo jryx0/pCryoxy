@@ -12,7 +12,7 @@ function ConnectionLogTable(props: { query: string; now: number }) {
   const rows = createMemo(() => filterConnectionLogs(store.connectionLogs(), props.query));
   return <div class="log-body connection-log-body">
     <table class="data-table connection-log-table" aria-label="连接明细">
-      <thead><tr><th>开始时间</th><th>时长</th><th>发起程序</th><th>目标网址</th><th>经过节点</th><th>上行 / 下行</th><th>状态</th></tr></thead>
+      <thead><tr><th>开始时间</th><th>时长</th><th>发起程序 / 来源</th><th>目标网址</th><th>经过节点</th><th>上行 / 下行</th><th>状态</th></tr></thead>
       <tbody>
         <Show when={rows().length > 0} fallback={<tr><td class="table-message" colSpan={7}>{store.connectionLogsEnabled() ? "暂无连接记录" : "连接观测未启用"}</td></tr>}>
           <For each={rows()}>{(entry) => <tr>
@@ -115,7 +115,7 @@ export function RuntimeLogPanel() {
       </Show>
       <Show when={expanded()} fallback={<span class="log-preview mono">{visible().at(-1)?.text ?? "暂无运行日志"}</span>}>
         <Show when={tab() === "runtime"} fallback={<>
-          <input aria-label="按进程、网址或节点过滤" class="input input-sm" style={{ width: "200px" }} placeholder="进程 / 网址 / 节点关键字" value={connectionQuery()} onInput={(e) => setConnectionQuery(e.currentTarget.value)} />
+          <input aria-label="按进程、来源 IP、网址或节点过滤" class="input input-sm" style={{ width: "200px" }} placeholder="进程 / 来源IP / 网址 / 节点" value={connectionQuery()} onInput={(e) => setConnectionQuery(e.currentTarget.value)} />
           <span class="log-count">{store.connectionLogs().length} 条</span>
           <button type="button" class="btn btn-xs" onClick={() => void refreshConnections()}><Icon name="refresh"/>刷新</button>
           <button type="button" class="btn btn-xs" onClick={() => void store.clearConnectionLogs()}><Icon name="delete"/>清空</button>

@@ -9534,6 +9534,75 @@ mod tests {
     }
 
     #[test]
+    fn lan_relay_keeps_core_listeners_private_without_changing_auth_or_probe() {
+        use plugin_xray::config::{BuildContext, RuntimePlatform, build_startup_config};
+
+        let mut host = host(true);
+        let mut put = |value| host.store.put(value).ok().unwrap().stored();
+        host.state.probe_username_ref = put(b"test-probe");
+        host.state.probe_password_ref = put(b"test-probe-pass");
+        host.state.lan_username_ref = Some(put(b"test-lan"));
+        host.state.lan_password_ref = Some(put(b"test-lan-pass"));
+        host.state.core_settings.allow_lan = true;
+        host.state.core_settings.secondary_enabled = true;
+        host.state.core_settings.lan_port_enabled = true;
+        host.state.core_settings.lan_auth_enabled = true;
+
+        let render = |host: &TestHost| {
+            let (inbounds, inbound_options) = host
+                .inbound_configuration(
+                    &host.state.core_settings,
+                    host.config.probe_port,
+                    &host.state,
+                )
+                .ok()
+                .unwrap();
+            let context = BuildContext {
+                platform: RuntimePlatform::Windows,
+                allow_lan: true,
+                inbounds,
+                inbound_options,
+                outbound_defaults: Default::default(),
+                probe: None,
+                geo_labels: Default::default(),
+                scheduling: Default::default(),
+            };
+            build_startup_config(&host.snapshot, &context, &host.store).unwrap()["inbounds"].clone()
+        };
+        let public = render(&host);
+        host.attach_connection_relay(ConnectionRelay::new(None));
+        let private = render(&host);
+        assert_eq!(public.as_array().unwrap().len(), 4);
+        assert_eq!(private.as_array().unwrap().len(), 4);
+        for (external, internal) in public
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(private.as_array().unwrap())
+        {
+            assert_eq!(internal["tag"], external["tag"]);
+            assert_eq!(internal["listen"], "127.0.0.1", "{}", internal["tag"]);
+            if internal["tag"] == "probe-socks" {
+                assert_eq!(internal, external);
+                assert_eq!(internal["port"], host.config.probe_port);
+            } else {
+                assert_ne!(internal["port"], external["port"]);
+            }
+        }
+        let lan = private
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "user-lan")
+            .unwrap();
+        assert_eq!(lan["settings"]["auth"], "password");
+        assert_eq!(
+            lan["settings"]["accounts"],
+            serde_json::json!([{"user":"test-lan","pass":"test-lan-pass"}])
+        );
+    }
+
+    #[test]
     fn core_settings_persist_and_keep_probe_isolated() {
         let mut host = host(true);
         let runtime = tokio::runtime::Builder::new_current_thread()

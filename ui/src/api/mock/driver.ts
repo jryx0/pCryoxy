@@ -206,15 +206,17 @@ function defaultDetail(node: MockNode): NodeDetailDto {
 export function seedConnectionLogs(scenario: ScenarioId): ConnectionLogEntry[] {
   if (scenario === "empty") return [];
   const base = Date.parse("2026-11-29T08:00:00Z");
-  const row = (id: number, offsetMs: number, durationMs: number | null, processName: string, pid: number | null, target: string, outbound: string, up: number, down: number, status: ConnectionLogEntry["status"], network: ConnectionLogEntry["network"] = "tcp"): ConnectionLogEntry => ({
+  const row = (id: number, offsetMs: number, durationMs: number | null, processName: string, pid: number | null, target: string, outbound: string, up: number, down: number, status: ConnectionLogEntry["status"], network: ConnectionLogEntry["network"] = "tcp", clientIp?: string): ConnectionLogEntry => ({
     id: String(id),
     startedAt: new Date(base + offsetMs).toISOString(),
     endedAt: durationMs === null ? null : new Date(base + offsetMs + durationMs).toISOString(),
     durationMs: String(durationMs ?? 0),
+    ...(clientIp ? { clientIp } : {}),
     processName, pid, target, network, outbound,
     uplinkBytes: String(up), downlinkBytes: String(down), status,
   });
   return [
+    row(6, 10_200, 860, "unknown", null, "cdn.example.net:443", "Mock-Node-A", 1_540, 42_180, "closed", "tcp", "192.0.2.28"),
     row(5, 9_000, null, "chrome.exe", 4120, "www.example.com:443", "Mock-Node-A", 2_310, 188_004, "active"),
     row(4, 7_500, 1_204, "Code.exe", 7788, "api.example.org:443", "自动选择 → Mock-Node-B", 1_022, 9_870, "closed"),
     row(3, 5_000, 32, "curl.exe", 9001, "203.0.113.8:80", "拒绝", 78, 0, "closed"),
