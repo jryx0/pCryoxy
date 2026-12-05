@@ -83,6 +83,7 @@ pub(crate) struct ConnectionRecord {
     id: u64,
     started_at: String,
     started: Instant,
+    client_ip: Option<String>,
     process_name: String,
     pid: Option<u32>,
     uplink: AtomicU64,
@@ -104,6 +105,7 @@ impl ConnectionRecord {
             started_at: self.started_at.clone(),
             ended_at: detail.ended_at.clone(),
             duration_ms: duration.to_string(),
+            client_ip: self.client_ip.clone(),
             process_name: self.process_name.clone(),
             pid: self.pid,
             target: detail.target.clone(),
@@ -190,8 +192,18 @@ impl ConnectionLog {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn open(
         &self,
+        process_name: Option<String>,
+        pid: Option<u32>,
+    ) -> Arc<ConnectionRecord> {
+        self.open_with_client(None, process_name, pid)
+    }
+
+    fn open_with_client(
+        &self,
+        client_ip: Option<String>,
         process_name: Option<String>,
         pid: Option<u32>,
     ) -> Arc<ConnectionRecord> {
@@ -200,6 +212,7 @@ impl ConnectionLog {
             id: state.next_id,
             started_at: iso_utc(SystemTime::now()),
             started: Instant::now(),
+            client_ip,
             process_name: process_name.unwrap_or_else(|| UNKNOWN.to_owned()),
             pid,
             uplink: AtomicU64::new(0),
@@ -733,10 +746,11 @@ impl UdpAssociation {
             );
             self.context.log.persist(&evicted.record);
         }
-        let record = self
-            .context
-            .log
-            .open(Some(self.process_name.clone()), self.pid);
+        let record = self.context.log.open_with_client(
+            non_loopback_ip(self.peer_ip),
+            Some(self.process_name.clone()),
+            self.pid,
+        );
         record.describe(target.clone(), ConnectionNetwork::Udp);
         record.dispatched.store(true, Ordering::Relaxed);
         if let Some(label) = lock(&self.outbound).as_deref() {
@@ -996,7 +1010,7 @@ impl ConnectionRelay {
         None
     }
 
-    /// Moves every user-facing inbound of the core onto its internal port.
+    /// Moves every user-facing inbound of the core onto its internal loopback port.
     pub fn rewrite_inbounds(
         &self,
         inbounds: &mut [plugin_xray::config::InboundSpec],
@@ -1012,6 +1026,7 @@ impl ConnectionRelay {
             let Some(external) = inbound.port else {
                 continue;
             };
+            inbound.listen = Ipv4Addr::LOCALHOST.into();
             inbound.port = Some(
                 self.inner_port(external, &avoid)
                     .ok_or(plugin_sdk::public_dto::ErrorCode::CoreUnavailable)?,
@@ -1244,6 +1259,11 @@ enum Outcome {
     Associated,
 }
 
+fn non_loopback_ip(ip: IpAddr) -> Option<String> {
+    let canonical = ip.to_canonical();
+    (!canonical.is_loopback()).then(|| canonical.to_string())
+}
+
 #[cfg(test)]
 pub(crate) async fn relay_connection(
     client: TcpStream,
@@ -1269,7 +1289,9 @@ async fn relay_connection_until(
             .unwrap_or((None, None)),
         None => (None, None),
     };
-    let record = context.log.open(process_name, pid);
+    let record = context
+        .log
+        .open_with_client(non_loopback_ip(peer.ip()), process_name, pid);
     let status = match forward(client, peer, local, inner, &record, &context, &mut closing).await {
         Ok(Outcome::Associated) => return,
         Ok(Outcome::Closed) => ConnectionStatus::Closed,
@@ -2125,6 +2147,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let line: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+            assert!(line.get("clientIp").is_none());
+            let legacy: ConnectionLogEntry = serde_json::from_str(written.trim()).unwrap();
+            assert_eq!(legacy.client_ip, None);
             assert_eq!(line["target"], "example.com:443");
             assert_eq!(line["status"], "closed");
             assert_eq!(line["outbound"], "Auto → Oracle-PHX");
@@ -2559,5 +2584,75 @@ mod tests {
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port_b)).is_ok(),
             "active port must be released before stop() returns"
         );
+    }
+
+    #[test]
+    fn source_ip_omits_loopback_and_canonicalizes_mapped_ipv4() {
+        assert_eq!(non_loopback_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), None);
+        assert_eq!(non_loopback_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
+        assert_eq!(non_loopback_ip("::ffff:127.0.0.1".parse().unwrap()), None);
+        assert_eq!(
+            non_loopback_ip("2001:db8::7".parse().unwrap()).as_deref(),
+            Some("2001:db8::7")
+        );
+        assert_eq!(
+            non_loopback_ip("::ffff:192.0.2.28".parse().unwrap()).as_deref(),
+            Some("192.0.2.28")
+        );
+    }
+
+    #[test]
+    fn tcp_and_udp_records_persist_the_non_loopback_peer() {
+        let dir = temp_dir("client-ip");
+        runtime().block_on(async {
+            let context = Arc::new(RelayContext::new(Some(dir.clone()), false));
+            let peer: SocketAddr = "192.0.2.28:54321".parse().unwrap();
+            let inner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let inner_address = inner.local_addr().unwrap();
+            let core = tokio::spawn(async move { drop(inner.accept().await.unwrap()) });
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            drop(client);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                relay_connection(accepted, peer, inner_address, context.clone()),
+            )
+            .await
+            .unwrap();
+            core.await.unwrap();
+
+            let association = UdpAssociation {
+                context: context.clone(),
+                process_name: UNKNOWN.to_owned(),
+                pid: None,
+                peer_ip: peer.ip(),
+                outbound: Mutex::default(),
+                flows: Mutex::default(),
+            };
+            association.flow("dns.example:53".to_owned());
+            association.finish(ConnectionStatus::Closed).await;
+            assert!(
+                context
+                    .log
+                    .shutdown(Instant::now() + Duration::from_secs(5))
+                    .await
+                    .is_ok()
+            );
+            let written = std::fs::read_to_string(dir.join(ACCESS_LOG_NAME)).unwrap();
+            let entries = written
+                .lines()
+                .map(|s| serde_json::from_str::<ConnectionLogEntry>(s).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].network, ConnectionNetwork::Tcp);
+            assert_eq!(entries[1].network, ConnectionNetwork::Udp);
+            for entry in entries {
+                assert_eq!(entry.client_ip.as_deref(), Some("192.0.2.28"));
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

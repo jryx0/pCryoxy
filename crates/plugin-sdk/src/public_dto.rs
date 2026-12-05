@@ -1066,6 +1066,9 @@ dto! {
         pub started_at: String,
         pub ended_at: Option<String>,
         pub duration_ms: U64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub client_ip: Option<String>,
         pub process_name: String,
         pub pid: Option<u32>,
         pub target: String,

@@ -21,16 +21,35 @@ export function formatDurationMs(entry: Pick<ConnectionLogEntry, "durationMs" | 
   return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
 }
 
-export function formatProcess(entry: Pick<ConnectionLogEntry, "processName" | "pid">): string {
-  return entry.pid === null ? entry.processName : `${entry.processName} (${entry.pid})`;
+function isLoopbackIp(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase();
+  return (
+    normalized === "::1"
+    || normalized.startsWith("127.")
+    || normalized.startsWith("::ffff:127.")
+  );
 }
 
-/** Case-insensitive keyword match over process, target and outbound; every whitespace-separated term must match. */
+export function formatProcess(
+  entry: Pick<ConnectionLogEntry, "processName" | "pid" | "clientIp">,
+): string {
+  const name = entry.processName.trim();
+  if (name && name.toLowerCase() !== "unknown") {
+    return entry.pid === null ? name : `${name} (${entry.pid})`;
+  }
+  const ip = entry.clientIp?.trim();
+  if (ip && !isLoopbackIp(ip)) {
+    return ip;
+  }
+  return "-";
+}
+
+/** Case-insensitive keyword match over process/source IP, target and outbound; every whitespace-separated term must match. */
 export function filterConnectionLogs(entries: readonly ConnectionLogEntry[], query: string): ConnectionLogEntry[] {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (terms.length === 0) return [...entries];
   return entries.filter((entry) => {
-    const haystack = `${formatProcess(entry)}\n${entry.target}\n${entry.outbound}`.toLowerCase();
+    const haystack = `${formatProcess(entry)}\n${entry.clientIp ?? ""}\n${entry.target}\n${entry.outbound}`.toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 }
