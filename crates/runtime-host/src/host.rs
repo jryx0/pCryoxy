@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use core_ir::{
@@ -172,33 +173,191 @@ pub struct CompletedProbeBatch {
     generation: u64,
 }
 
+#[derive(Clone, Default)]
+pub struct BlockingTracker {
+    inner: Arc<BlockingTrackerInner>,
+}
+
+#[derive(Default)]
+struct BlockingTrackerInner {
+    active: AtomicUsize,
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+struct BlockingPermit {
+    inner: Arc<BlockingTrackerInner>,
+}
+
+impl Drop for BlockingPermit {
+    fn drop(&mut self) {
+        if self.inner.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.notify.notify_waiters();
+        }
+    }
+}
+
+impl BlockingTracker {
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner.active.load(Ordering::Acquire)
+    }
+
+    pub fn spawn_blocking<F, R>(&self, f: F) -> tokio::task::JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.inner.active.fetch_add(1, Ordering::AcqRel);
+        let permit = BlockingPermit {
+            inner: Arc::clone(&self.inner),
+        };
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+    }
+
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.inner.notify.notified();
+            if self.inner.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub use plugin_xray::TrafficSample;
+
+pub trait TrafficQueryCore {
+    fn prepare_traffic_query(&self) -> Option<plugin_xray::PreparedTrafficQuery> {
+        None
+    }
+}
+
+impl<F: SecretStore> TrafficQueryCore for plugin_xray::XrayCoreAdapter<F> {
+    fn prepare_traffic_query(&self) -> Option<plugin_xray::PreparedTrafficQuery> {
+        plugin_xray::XrayCoreAdapter::prepare_traffic_query(self)
+    }
+}
+
+type CustomTrafficSampler = Box<
+    dyn FnOnce() -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<plugin_xray::TrafficSample, ErrorCode>>
+                    + Send,
+            >,
+        > + Send,
+>;
+
+enum TrafficSamplerKind {
+    Xray(plugin_xray::PreparedTrafficQuery),
+    Custom(CustomTrafficSampler),
+}
+
+pub struct PreparedTrafficTick {
+    sampler: TrafficSamplerKind,
+    stamp: (String, u64, u64),
+    revision: u64,
+    generation: u64,
+}
+
+pub struct CompletedTrafficTick {
+    stamp: (String, u64, u64),
+    revision: u64,
+    generation: u64,
+    sample: Result<plugin_xray::TrafficSample, ErrorCode>,
+}
+
+impl PreparedTrafficTick {
+    pub fn from_custom<F, Fut>(
+        instance_id: String,
+        epoch: u64,
+        config_revision: u64,
+        revision: u64,
+        generation: u64,
+        sampler: F,
+    ) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<plugin_xray::TrafficSample, ErrorCode>>
+            + Send
+            + 'static,
+    {
+        Self {
+            sampler: TrafficSamplerKind::Custom(Box::new(move || Box::pin(sampler()))),
+            stamp: (instance_id, epoch, config_revision),
+            revision,
+            generation,
+        }
+    }
+
+    pub async fn sample(self) -> CompletedTrafficTick {
+        let sample = match self.sampler {
+            TrafficSamplerKind::Xray(query) => {
+                query.sample().await.map_err(|_| ErrorCode::CoreUnavailable)
+            }
+            TrafficSamplerKind::Custom(f) => f().await,
+        };
+        CompletedTrafficTick {
+            stamp: self.stamp,
+            revision: self.revision,
+            generation: self.generation,
+            sample,
+        }
+    }
+}
+
 impl PreparedProbeBatch {
     pub fn batch_ids(&self) -> Vec<u64> {
         self.batch.iter().map(|node| node.0).collect()
     }
 
     pub async fn run(self) -> CompletedProbeBatch {
+        let tracker = BlockingTracker::default();
+        self.run_tracked(&tracker).await
+    }
+
+    pub async fn run_tracked(self, tracker: &BlockingTracker) -> CompletedProbeBatch {
         let prober = Arc::new(Http204Prober::new());
         let mut tasks = tokio::task::JoinSet::new();
         let timeout = self.timeout;
         for route in self.routes {
+            if tracker.is_cancelled() {
+                break;
+            }
             let prober = Arc::clone(&prober);
             let target = self.probe_url.clone();
-            tasks.spawn_blocking(move || {
-                (
-                    route.node_id(),
-                    engine_scheduler::ProbeTransport::probe(
-                        &*prober,
-                        &route,
-                        target.as_str(),
-                        timeout,
-                    ),
-                )
+            let node_id = route.node_id();
+            let tracker_clone = tracker.clone();
+            tasks.spawn(async move {
+                tracker_clone
+                    .spawn_blocking(move || {
+                        (
+                            node_id,
+                            engine_scheduler::ProbeTransport::probe(
+                                &*prober,
+                                &route,
+                                target.as_str(),
+                                timeout,
+                            ),
+                        )
+                    })
+                    .await
             });
         }
         let mut results = BTreeMap::new();
         while let Some(item) = tasks.join_next().await {
-            if let Ok((node, result)) = item {
+            if let Ok(Ok((node, result))) = item {
                 results.insert(node, result);
             }
         }
@@ -384,6 +543,14 @@ impl PendingSubscriptionDownload {
     pub async fn download(
         self,
     ) -> Result<DownloadedSubscription, Box<(SubscriptionDownloadCompletion, ErrorCode)>> {
+        let tracker = BlockingTracker::default();
+        self.download_tracked(&tracker).await
+    }
+
+    pub async fn download_tracked(
+        self,
+        tracker: &BlockingTracker,
+    ) -> Result<DownloadedSubscription, Box<(SubscriptionDownloadCompletion, ErrorCode)>> {
         let Self {
             url,
             route,
@@ -391,7 +558,7 @@ impl PendingSubscriptionDownload {
             headers,
             completion,
         } = self;
-        match fetch_subscription_body(url, route, user_agent, headers).await {
+        match fetch_subscription_body_tracked(url, route, user_agent, headers, tracker).await {
             Ok(body) => Ok(DownloadedSubscription { body, completion }),
             Err(code) => Err(Box::new((completion, code))),
         }
@@ -877,50 +1044,66 @@ fn remove_nodes_from_snapshot(
     active_removed
 }
 
+#[cfg(test)]
 async fn fetch_subscription_body(
     url: Zeroizing<String>,
     route: SubscriptionFetchRoute,
     user_agent: Option<String>,
     headers: Vec<SubscriptionHeader>,
 ) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
-    tokio::task::spawn_blocking(move || {
-        let limits = SubscriptionFetchLimits {
-            max_bytes: MAX_INPUT_BYTES,
-            timeout: Duration::from_secs(30),
-        };
-        let started = Instant::now();
-        match route {
-            SubscriptionFetchRoute::Direct => HttpSubscriptionFetcher::new(url)
-                .with_headers(user_agent, headers)?
-                .fetch(limits),
-            SubscriptionFetchRoute::Proxy(port) => {
-                HttpSubscriptionFetcher::via_local_socks(url, port)?
+    fetch_subscription_body_tracked(url, route, user_agent, headers, &BlockingTracker::default())
+        .await
+}
+
+async fn fetch_subscription_body_tracked(
+    url: Zeroizing<String>,
+    route: SubscriptionFetchRoute,
+    user_agent: Option<String>,
+    headers: Vec<SubscriptionHeader>,
+    tracker: &BlockingTracker,
+) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
+    if tracker.is_cancelled() {
+        return Err(ErrorCode::CoreUnavailable);
+    }
+    tracker
+        .spawn_blocking(move || {
+            let limits = SubscriptionFetchLimits {
+                max_bytes: MAX_INPUT_BYTES,
+                timeout: Duration::from_secs(30),
+            };
+            let started = Instant::now();
+            match route {
+                SubscriptionFetchRoute::Direct => HttpSubscriptionFetcher::new(url)
                     .with_headers(user_agent, headers)?
-                    .fetch(limits)
-            }
-            SubscriptionFetchRoute::AutoProxy(port) => {
-                match HttpSubscriptionFetcher::via_local_socks(url.clone(), port)?
-                    .with_headers(user_agent.clone(), headers.clone())?
-                    .fetch(limits)
-                {
-                    Ok(body) => Ok(body),
-                    Err(_) => {
-                        let timeout = limits
-                            .timeout
-                            .checked_sub(started.elapsed())
-                            .filter(|value| !value.is_zero())
-                            .ok_or(engine_scheduler::FetchError::Timeout)?;
-                        HttpSubscriptionFetcher::new(url)
-                            .with_headers(user_agent, headers)?
-                            .fetch(SubscriptionFetchLimits { timeout, ..limits })
+                    .fetch(limits),
+                SubscriptionFetchRoute::Proxy(port) => {
+                    HttpSubscriptionFetcher::via_local_socks(url, port)?
+                        .with_headers(user_agent, headers)?
+                        .fetch(limits)
+                }
+                SubscriptionFetchRoute::AutoProxy(port) => {
+                    match HttpSubscriptionFetcher::via_local_socks(url.clone(), port)?
+                        .with_headers(user_agent.clone(), headers.clone())?
+                        .fetch(limits)
+                    {
+                        Ok(body) => Ok(body),
+                        Err(_) => {
+                            let timeout = limits
+                                .timeout
+                                .checked_sub(started.elapsed())
+                                .filter(|value| !value.is_zero())
+                                .ok_or(engine_scheduler::FetchError::Timeout)?;
+                            HttpSubscriptionFetcher::new(url)
+                                .with_headers(user_agent, headers)?
+                                .fetch(SubscriptionFetchLimits { timeout, ..limits })
+                        }
                     }
                 }
             }
-        }
-    })
-    .await
-    .map_err(|_| ErrorCode::InternalError)?
-    .map_err(subscription_fetch_error)
+        })
+        .await
+        .map_err(|_| ErrorCode::InternalError)?
+        .map_err(subscription_fetch_error)
 }
 
 fn subscription_fetch_error(error: engine_scheduler::FetchError) -> ErrorCode {
@@ -1500,6 +1683,56 @@ where
             items: self.node_traffic.views(),
         });
         Ok(())
+    }
+
+    pub fn complete_traffic_tick(
+        &mut self,
+        completed: CompletedTrafficTick,
+    ) -> Result<bool, ErrorCode> {
+        if !matches!(self.status, HostStatus::Ready)
+            || self.snapshot.as_snapshot().revision.get() != completed.revision
+            || self.probe_generation != completed.generation
+        {
+            return Ok(false);
+        }
+        let Some(current_stamp) = self.scheduler.core().current_stamp() else {
+            return Ok(false);
+        };
+        if stamp_key(&current_stamp) != completed.stamp {
+            return Ok(false);
+        }
+        let sample = completed.sample?;
+        if let Some(traffic) = sample.total {
+            self.emit(EventPayload::Traffic {
+                uplink_bytes: traffic.uplink_bytes.to_string(),
+                downlink_bytes: traffic.downlink_bytes.to_string(),
+                sample_at: iso_utc_now(),
+            });
+        }
+        self.node_traffic
+            .sample(&sample.stamp, sample.outbounds, Instant::now())?;
+        self.emit(EventPayload::NodeTrafficBatch {
+            items: self.node_traffic.views(),
+        });
+        Ok(true)
+    }
+
+    pub async fn prepare_traffic_tick(&mut self) -> Option<PreparedTrafficTick>
+    where
+        C: TrafficQueryCore,
+    {
+        self.sync_connection_relay().await;
+        if !matches!(self.status, HostStatus::Ready) {
+            return None;
+        }
+        let query = self.scheduler.core().prepare_traffic_query()?;
+        let stamp = self.scheduler.core().current_stamp()?;
+        Some(PreparedTrafficTick {
+            sampler: TrafficSamplerKind::Xray(query),
+            stamp: stamp_key(&stamp),
+            revision: self.snapshot.as_snapshot().revision.get(),
+            generation: self.probe_generation,
+        })
     }
 
     async fn sample_node_traffic(&mut self) -> Result<(), ErrorCode> {
@@ -11362,5 +11595,99 @@ mod tests {
             Err(ErrorCode::InvalidInput)
         ));
         assert_eq!(host.state.config_revision, 5);
+    }
+
+    #[test]
+    fn complete_traffic_tick_rejects_stale_revision_or_generation_drift() {
+        let mut host = host(true);
+        host.start_event_feed().ok().expect("event feed");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = rt.block_on(host.dispatch(
+            Command::RuntimeSet,
+            request(
+                Command::RuntimeSet,
+                serde_json::json!({"action": "start", "mode": "system_proxy"}),
+                Some("1"),
+            ),
+        ));
+        assert_eq!(started["ok"], true);
+        let current_stamp = host
+            .scheduler
+            .core()
+            .current_stamp()
+            .expect("started core stamp");
+
+        // Matching state succeeds and emits Traffic + NodeTrafficBatch.
+        let _ = host.drain_events();
+        let fresh = PreparedTrafficTick::from_custom(
+            current_stamp.instance_id.clone(),
+            current_stamp.epoch,
+            current_stamp.config_revision,
+            host.snapshot.as_snapshot().revision.get(),
+            host.probe_generation,
+            {
+                let stamp = VersionStamp {
+                    instance_id: current_stamp.instance_id.clone(),
+                    epoch: current_stamp.epoch,
+                    config_revision: current_stamp.config_revision,
+                };
+                move || async move {
+                    Ok(plugin_xray::TrafficSample {
+                        stamp,
+                        total: Some(plugin_sdk::Traffic {
+                            uplink_bytes: 10,
+                            downlink_bytes: 20,
+                        }),
+                        outbounds: Vec::new(),
+                    })
+                }
+            },
+        );
+        let applied_fresh = host
+            .complete_traffic_tick(rt.block_on(fresh.sample()))
+            .ok()
+            .expect("complete fresh tick");
+        assert!(applied_fresh);
+        let emitted = host.drain_events();
+        assert!(
+            emitted
+                .iter()
+                .any(|ev| matches!(ev.payload, EventPayload::Traffic { .. }))
+        );
+
+        let stale = PreparedTrafficTick::from_custom(
+            current_stamp.instance_id.clone(),
+            current_stamp.epoch,
+            current_stamp.config_revision,
+            host.snapshot.as_snapshot().revision.get(),
+            host.probe_generation,
+            move || async move {
+                Ok(plugin_xray::TrafficSample {
+                    stamp: current_stamp,
+                    total: Some(plugin_sdk::Traffic {
+                        uplink_bytes: 42,
+                        downlink_bytes: 84,
+                    }),
+                    outbounds: Vec::new(),
+                })
+            },
+        );
+        let completed = rt.block_on(stale.sample());
+
+        // Simulate state drift (generation advanced) while traffic sample was in flight.
+        host.probe_generation += 1;
+        let _ = host.drain_events();
+        let applied = host
+            .complete_traffic_tick(completed)
+            .ok()
+            .expect("complete_traffic_tick");
+        assert!(
+            !applied,
+            "stale traffic sample after generation drift must be dropped"
+        );
+        assert!(host.drain_events().is_empty());
     }
 }

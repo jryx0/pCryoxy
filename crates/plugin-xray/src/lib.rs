@@ -31,7 +31,8 @@ use crate::config::{
 };
 use crate::replay::{Desired, GroupTarget, InstanceStamp, Ledger, RoutingStep, View, plan, shape};
 use crate::rpc::{
-    BalancerInfo, ControlClient, ConvertedConfig, EncodedOutbound, RpcError, is_managed_tag,
+    BalancerInfo, ControlClient, ConvertedConfig, EncodedOutbound, RpcError, StatsClient,
+    is_managed_tag,
 };
 use crate::supervisor::{
     Supervised, VerifiedCore, check_config, convert_to_protobuf, free_loopback_port, random_id,
@@ -47,6 +48,49 @@ pub struct OutboundTrafficCounter {
     pub tag: String,
     pub uplink_bytes: u64,
     pub downlink_bytes: u64,
+}
+
+/// Complete lock-free traffic sample collected from Xray's stats RPC.
+pub struct TrafficSample {
+    pub stamp: VersionStamp,
+    pub total: Option<Traffic>,
+    pub outbounds: Vec<OutboundTrafficCounter>,
+}
+
+/// Snapshot of read-only stats RPC handle + instance stamp for lock-free sampling.
+pub struct PreparedTrafficQuery {
+    client: StatsClient,
+    user_inbounds: Vec<String>,
+    stamp: VersionStamp,
+}
+
+impl PreparedTrafficQuery {
+    pub async fn sample(self) -> Result<TrafficSample, CoreError> {
+        let total = match self.client.query_stats("inbound>>>").await {
+            Ok(counters) => {
+                let sum_dir = |direction: &str| {
+                    self.user_inbounds
+                        .iter()
+                        .map(|tag| format!("inbound>>>{tag}>>>traffic>>>{direction}"))
+                        .filter_map(|name| counters.iter().find(|counter| counter.name == name))
+                        .map(|counter| u64::try_from(counter.value).unwrap_or(0))
+                        .sum()
+                };
+                Some(Traffic {
+                    uplink_bytes: sum_dir("uplink"),
+                    downlink_bytes: sum_dir("downlink"),
+                })
+            }
+            Err(_) => None,
+        };
+        let outbound_counters = self.client.query_stats("outbound>>>pool/").await?;
+        let outbounds = pool_traffic(&outbound_counters)?;
+        Ok(TrafficSample {
+            stamp: self.stamp,
+            total,
+            outbounds,
+        })
+    }
 }
 
 fn pool_traffic(counters: &[rpc::StatCounter]) -> Result<Vec<OutboundTrafficCounter>, CoreError> {
@@ -598,6 +642,23 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
             .query_stats("outbound>>>pool/")
             .await?;
         pool_traffic(&counters)
+    }
+
+    /// Captures a lock-free stats query handle for the currently running core instance.
+    pub fn prepare_traffic_query(&self) -> Option<PreparedTrafficQuery> {
+        let instance = self.instance.as_ref()?;
+        let user_inbounds = self
+            .context
+            .inbounds
+            .iter()
+            .filter(|inbound| !inbound.probe_only)
+            .map(|inbound| inbound.tag.clone())
+            .collect();
+        Some(PreparedTrafficQuery {
+            client: instance.client.stats_client(),
+            user_inbounds,
+            stamp: instance.version(),
+        })
     }
 
     /// Override and candidates the core reports for a group's balancer.

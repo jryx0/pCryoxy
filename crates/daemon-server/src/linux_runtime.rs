@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::mem::{align_of, offset_of, size_of};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -278,15 +278,16 @@ fn ensure_private_dir(path: &Path) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-/// Copies a verified bridge `.so` into a daemon-owned `0700` staging directory
-/// as a `0400` regular file, re-checks its SHA-256 and fd identity, and calls
-/// `dlopen` via `/proc/self/fd/<n>` so no path replacement can occur between
-/// verification and loading. Go `c-shared` libraries are never `dlclose`d.
+/// Copies a verified bridge `.so` into an anonymous `memfd_create` buffer,
+/// seals it against any future write, shrink, grow, or seal-mask change,
+/// re-verifies the full SHA-256 directly from the sealed fd, and calls
+/// `dlopen` via `/proc/self/fd/<n>` so no path or same-UID file replacement can
+/// occur between verification and loading. Go `c-shared` libraries are never `dlclose`d.
 pub fn load_verified_bridge(
     source_path: &Path,
     expected_size: u64,
     expected_sha256: [u8; 32],
-    data_root: &Path,
+    _data_root: &Path,
 ) -> Result<&'static AbiV2Symbols, ErrorCode> {
     if expected_size == 0 || expected_size > MAX_BRIDGE_BYTES {
         return Err(ErrorCode::IntegrityFailed);
@@ -300,109 +301,37 @@ pub fn load_verified_bridge(
         }
     }
 
-    let uid = current_uid();
-    if uid == 0 {
-        return Err(ErrorCode::PermissionDenied);
-    }
-    let mut src = open_readonly_nofollow(source_path)?;
-    let src_meta = src.metadata().map_err(|_| ErrorCode::IntegrityFailed)?;
-    if !src_meta.is_file()
-        || src_meta.is_symlink()
-        || src_meta.nlink() != 1
-        || (src_meta.uid() != uid && src_meta.uid() != 0)
-        || (src_meta.mode() & 0o022) != 0
-        || src_meta.len() != expected_size
-    {
-        return Err(ErrorCode::IntegrityFailed);
-    }
-
-    let stage_dir = data_root.join("b-lib");
-    ensure_private_dir(&stage_dir)?;
-    let mut suffix = [0u8; 8];
-    getrandom::fill(&mut suffix).map_err(|_| ErrorCode::InternalError)?;
-    let mut name = String::from("abi-");
-    for byte in suffix {
-        name.push_str(&format!("{byte:02x}"));
-    }
-    name.push_str(".so");
-    let stage_path = stage_dir.join(name);
-
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o400)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&stage_path)
-        .map_err(|_| ErrorCode::PermissionDenied)?;
-
-    let copy_result = (|| -> Result<(), ErrorCode> {
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
-        let mut total = 0u64;
-        loop {
-            let n = src.read(&mut buf).map_err(|_| ErrorCode::IntegrityFailed)?;
-            if n == 0 {
-                break;
-            }
-            total = total
-                .checked_add(n as u64)
-                .ok_or(ErrorCode::IntegrityFailed)?;
-            if total > expected_size {
-                return Err(ErrorCode::IntegrityFailed);
-            }
-            hasher.update(&buf[..n]);
-            dst.write_all(&buf[..n])
-                .map_err(|_| ErrorCode::InternalError)?;
-        }
-        if total != expected_size || hasher.finalize().as_slice() != expected_sha256 {
-            return Err(ErrorCode::IntegrityFailed);
-        }
-        dst.sync_all().map_err(|_| ErrorCode::InternalError)?;
-        Ok(())
-    })();
-    drop(dst);
-    drop(src);
-    if let Err(code) = copy_result {
-        let _ = fs::remove_file(&stage_path);
-        let _ = fs::remove_dir(&stage_dir);
-        return Err(code);
-    }
-
-    let ro = open_readonly_nofollow(&stage_path);
-    let ro = match ro {
-        Ok(file) => file,
-        Err(code) => {
-            let _ = fs::remove_file(&stage_path);
-            let _ = fs::remove_dir(&stage_dir);
-            return Err(code);
-        }
-    };
-    let ro_meta = ro.metadata().map_err(|_| ErrorCode::IntegrityFailed);
-    let ro_meta = match ro_meta {
-        Ok(meta) => meta,
-        Err(code) => {
-            let _ = fs::remove_file(&stage_path);
-            let _ = fs::remove_dir(&stage_dir);
-            return Err(code);
-        }
-    };
-    if !ro_meta.is_file()
-        || ro_meta.uid() != uid
-        || (ro_meta.mode() & 0o777) != 0o400
-        || ro_meta.len() != expected_size
-    {
-        let _ = fs::remove_file(&stage_path);
-        let _ = fs::remove_dir(&stage_dir);
-        return Err(ErrorCode::IntegrityFailed);
-    }
-
-    let fd_path = CString::new(format!("/proc/self/fd/{}", ro.as_raw_fd()))
+    let symbols =
+        load_verified_bridge_with_hook(source_path, expected_size, expected_sha256, |_| Ok(()))?;
+    let mut cache = loaded_bridges()
+        .lock()
         .map_err(|_| ErrorCode::InternalError)?;
-    // SAFETY: `fd_path` is a NUL-terminated path to a verified `0400` regular fd.
+    let leaked = *cache
+        .entry(expected_sha256)
+        .or_insert_with(|| Box::leak(Box::new(symbols)));
+    Ok(leaked)
+}
+
+/// Prepares a sealed, post-seal-verified `memfd` containing the bridge shared
+/// object and invokes `after_seal_hook(fd)` before calling `dlopen`.
+pub fn load_verified_bridge_with_hook<F>(
+    source_path: &Path,
+    expected_size: u64,
+    expected_sha256: [u8; 32],
+    after_seal_hook: F,
+) -> Result<AbiV2Symbols, ErrorCode>
+where
+    F: FnOnce(i32) -> Result<(), ErrorCode>,
+{
+    let mem_file = prepare_sealed_bridge_fd(source_path, expected_size, expected_sha256)?;
+    after_seal_hook(mem_file.as_raw_fd())?;
+
+    let fd_path = CString::new(format!("/proc/self/fd/{}", mem_file.as_raw_fd()))
+        .map_err(|_| ErrorCode::InternalError)?;
+    // SAFETY: `fd_path` refers to an immutable, sealed `memfd` whose full SHA-256
+    // was re-verified after sealing.
     let handle = unsafe { libc::dlopen(fd_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    drop(ro);
-    let _ = fs::remove_file(&stage_path);
-    let _ = fs::remove_dir(&stage_dir);
+    drop(mem_file);
     if handle.is_null() {
         return Err(ErrorCode::IntegrityFailed);
     }
@@ -454,13 +383,112 @@ pub fn load_verified_bridge(
     if unsafe { (symbols.version)() } != ABI_VERSION {
         return Err(ErrorCode::IncompatibleVersion);
     }
-    let mut cache = loaded_bridges()
-        .lock()
-        .map_err(|_| ErrorCode::InternalError)?;
-    let leaked = *cache
-        .entry(expected_sha256)
-        .or_insert_with(|| Box::leak(Box::new(symbols)));
-    Ok(leaked)
+    Ok(symbols)
+}
+
+fn prepare_sealed_bridge_fd(
+    source_path: &Path,
+    expected_size: u64,
+    expected_sha256: [u8; 32],
+) -> Result<File, ErrorCode> {
+    if expected_size == 0 || expected_size > MAX_BRIDGE_BYTES {
+        return Err(ErrorCode::IntegrityFailed);
+    }
+    let uid = current_uid();
+    if uid == 0 {
+        return Err(ErrorCode::PermissionDenied);
+    }
+    let mut src = open_readonly_nofollow(source_path)?;
+    let src_meta = src.metadata().map_err(|_| ErrorCode::IntegrityFailed)?;
+    if !src_meta.is_file()
+        || src_meta.is_symlink()
+        || src_meta.nlink() != 1
+        || (src_meta.uid() != uid && src_meta.uid() != 0)
+        || (src_meta.mode() & 0o022) != 0
+        || src_meta.len() != expected_size
+    {
+        return Err(ErrorCode::IntegrityFailed);
+    }
+
+    let name = c"pc04-abi-v2";
+    // SAFETY: `name` is a static NUL-terminated string and flags are valid `memfd_create` flags.
+    let raw_fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            name.as_ptr(),
+            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(ErrorCode::InternalError);
+    }
+    // SAFETY: `raw_fd` was just returned by `memfd_create` and is owned exclusively here.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
+    let mut mem_file = File::from(owned);
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = src.read(&mut buf).map_err(|_| ErrorCode::IntegrityFailed)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .ok_or(ErrorCode::IntegrityFailed)?;
+        if total > expected_size {
+            return Err(ErrorCode::IntegrityFailed);
+        }
+        hasher.update(&buf[..n]);
+        mem_file
+            .write_all(&buf[..n])
+            .map_err(|_| ErrorCode::InternalError)?;
+    }
+    drop(src);
+    if total != expected_size || hasher.finalize().as_slice() != expected_sha256 {
+        return Err(ErrorCode::IntegrityFailed);
+    }
+
+    const REQUIRED_SEALS: libc::c_int =
+        libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: `mem_file` is an open memfd created with `MFD_ALLOW_SEALING`.
+    if unsafe { libc::fcntl(mem_file.as_raw_fd(), libc::F_ADD_SEALS, REQUIRED_SEALS) } != 0 {
+        return Err(ErrorCode::IntegrityFailed);
+    }
+    // SAFETY: Querying seals on the open memfd.
+    let got_seals = unsafe { libc::fcntl(mem_file.as_raw_fd(), libc::F_GET_SEALS) };
+    if got_seals < 0 || (got_seals & REQUIRED_SEALS) != REQUIRED_SEALS {
+        return Err(ErrorCode::IntegrityFailed);
+    }
+
+    // Re-verify the entire payload from offset 0 AFTER sealing so the hash check
+    // is bound to the immutable kernel object that `dlopen` will map.
+    mem_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| ErrorCode::IntegrityFailed)?;
+    let mut post_hasher = Sha256::new();
+    let mut post_total = 0u64;
+    loop {
+        let n = mem_file
+            .read(&mut buf)
+            .map_err(|_| ErrorCode::IntegrityFailed)?;
+        if n == 0 {
+            break;
+        }
+        post_total = post_total
+            .checked_add(n as u64)
+            .ok_or(ErrorCode::IntegrityFailed)?;
+        if post_total > expected_size {
+            return Err(ErrorCode::IntegrityFailed);
+        }
+        post_hasher.update(&buf[..n]);
+    }
+    if post_total != expected_size || post_hasher.finalize().as_slice() != expected_sha256 {
+        return Err(ErrorCode::IntegrityFailed);
+    }
+
+    Ok(mem_file)
 }
 
 pub struct LinuxAbiRuntime {
@@ -637,4 +665,94 @@ pub fn raw_fd_is_open(fd: i32) -> bool {
 fn _adopt_fd(fd: i32) -> File {
     // SAFETY: helper kept private for static checks.
     unsafe { File::from_raw_fd(fd) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "pc18b-linux-runtime-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sealed_memfd_blocks_in_place_writes_and_source_replacement() {
+        let dir = TempDir::new("sealed");
+        let so_path = dir.0.join("bridge.so");
+        let payload = b"verified-bridge-bytes-v2";
+        fs::write(&so_path, payload).unwrap();
+        fs::set_permissions(&so_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let expected_sha: [u8; 32] = Sha256::digest(payload).into();
+
+        let mut mem_file = prepare_sealed_bridge_fd(&so_path, payload.len() as u64, expected_sha)
+            .ok()
+            .expect("prepare sealed memfd");
+
+        // Attempt in-place pwrite and ftruncate on the sealed fd: both must fail with EPERM.
+        let evil = b"evil";
+        let wrote =
+            unsafe { libc::pwrite(mem_file.as_raw_fd(), evil.as_ptr().cast(), evil.len(), 0) };
+        assert_eq!(wrote, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        let trunc = unsafe { libc::ftruncate(mem_file.as_raw_fd(), 1) };
+        assert_eq!(trunc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+
+        // Replacing the on-disk source path after sealing must not alter the sealed fd.
+        fs::write(&so_path, b"attacker-replaced-bytes!").unwrap();
+        mem_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut actual = Vec::new();
+        mem_file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual.as_slice(), payload);
+
+        // Hook invocation on an invalid ELF still observes the sealed, immutable fd.
+        let mut hook_ran = false;
+        let err = load_verified_bridge_with_hook(
+            &so_path,
+            b"attacker-replaced-bytes!".len() as u64,
+            Sha256::digest(b"attacker-replaced-bytes!").into(),
+            |fd| {
+                hook_ran = true;
+                let rc = unsafe { libc::pwrite(fd, evil.as_ptr().cast(), evil.len(), 0) };
+                assert_eq!(rc, -1);
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EPERM)
+                );
+                fs::write(&so_path, b"mutated-during-hook-xxxx").unwrap();
+                Ok(())
+            },
+        )
+        .err();
+        assert!(hook_ran);
+        assert!(matches!(err, Some(ErrorCode::IntegrityFailed)));
+    }
 }

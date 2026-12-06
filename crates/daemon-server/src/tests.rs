@@ -498,3 +498,158 @@ fn should_rebuild_on_accept_error_handles_232_and_rejects_unrelated_errors() {
         ErrorKind::NotFound
     )));
 }
+
+#[test]
+fn traffic_tick_runs_outside_gateway_lock_and_blocking_drain_gates_writer_unlock() {
+    use plugin_sdk::Traffic;
+    use plugin_sdk::plan::VersionStamp;
+    use runtime_host::{CompletedTrafficTick, HostPaths, PreparedTrafficTick, TrafficSample};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct DelayedTrafficHost {
+        revision: Arc<AtomicUsize>,
+        completed_count: Arc<AtomicUsize>,
+        sample_started: Arc<Notify>,
+        allow_finish: Arc<Notify>,
+    }
+
+    impl HostBackend for DelayedTrafficHost {
+        fn stamp(&self) -> Stamp {
+            Stamp {
+                config_revision: self.revision.load(Ordering::SeqCst).to_string(),
+                instance_id: Some("inst-1".to_owned()),
+                epoch: Some("1".to_owned()),
+            }
+        }
+
+        fn dispatch(&mut self, command: Command, _: Value) -> Call<'_, Value> {
+            let stamp = self.stamp();
+            Box::pin(async move {
+                assert!(matches!(command, Command::AppSnapshot));
+                json!({ "ok": true, "value": {}, "stamp": stamp })
+            })
+        }
+
+        fn event_snapshot(&self) -> Result<EventSubscriptionDto, ErrorCode> {
+            Err(ErrorCode::UnsupportedCapability)
+        }
+
+        fn drain_events(&mut self) -> Vec<AppEvent> {
+            Vec::new()
+        }
+
+        fn stop(&mut self) -> Call<'_, Result<(), ErrorCode>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn prepare_traffic_tick(&mut self) -> Call<'_, Option<PreparedTrafficTick>> {
+            let rev = self.revision.load(Ordering::SeqCst) as u64;
+            let started = Arc::clone(&self.sample_started);
+            let allow = Arc::clone(&self.allow_finish);
+            Box::pin(async move {
+                Some(PreparedTrafficTick::from_custom(
+                    "inst-1".to_owned(),
+                    1,
+                    rev,
+                    rev,
+                    1,
+                    move || async move {
+                        started.notify_one();
+                        allow.notified().await;
+                        Ok(TrafficSample {
+                            stamp: VersionStamp {
+                                instance_id: "inst-1".to_owned(),
+                                epoch: 1,
+                                config_revision: rev,
+                            },
+                            total: Some(Traffic {
+                                uplink_bytes: 10,
+                                downlink_bytes: 20,
+                            }),
+                            outbounds: Vec::new(),
+                        })
+                    },
+                ))
+            })
+        }
+
+        fn complete_traffic_tick(
+            &mut self,
+            _completed: CompletedTrafficTick,
+        ) -> Result<bool, ErrorCode> {
+            self.completed_count.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    let rt = runtime();
+    rt.block_on(async {
+        let peer = require(local_peer());
+        let auth = Arc::new(LocalAuth::new(peer.clone()));
+        let ctx = require(auth.authenticate(TransportEvidence(peer)).await);
+
+        let revision = Arc::new(AtomicUsize::new(1));
+        let completed_count = Arc::new(AtomicUsize::new(0));
+        let sample_started = Arc::new(Notify::new());
+        let allow_finish = Arc::new(Notify::new());
+
+        let gateway = Arc::new(Gateway::new(
+            Box::new(DelayedTrafficHost {
+                revision: Arc::clone(&revision),
+                completed_count: Arc::clone(&completed_count),
+                sample_started: Arc::clone(&sample_started),
+                allow_finish: Arc::clone(&allow_finish),
+            }),
+            auth,
+        ));
+
+        let gw_tick = Arc::clone(&gateway);
+        let tick_task = tokio::spawn(async move { gw_tick.traffic_tick().await });
+        sample_started.notified().await;
+
+        // While traffic_tick is suspended in sample(), AppSnapshot must NOT block on gateway lock.
+        let started = Instant::now();
+        let snap = tokio::time::timeout(
+            Duration::from_millis(150),
+            gateway.dispatch(ctx, Command::AppSnapshot, request(1, None, json!({}))),
+        )
+        .await
+        .expect("AppSnapshot must not block on in-flight traffic_tick");
+        assert_eq!(snap["ok"], true);
+        assert!(started.elapsed() < Duration::from_millis(150));
+
+        allow_finish.notify_one();
+        require(tick_task.await.unwrap());
+        assert_eq!(completed_count.load(Ordering::SeqCst), 1);
+
+        // BlockingTracker drain must gate WriterGuard release until the blocking closure exits.
+        let dir = fixture_base().join(format!(".pcryoxy-r4-drain-{}", std::process::id()));
+        let paths = HostPaths::new(dir.clone());
+        let writer = require(crate::WriterGuard::acquire(&paths));
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_worker = Arc::clone(&alive);
+        let _blocking_handle = gateway.blocking_tracker().spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(220));
+            alive_worker.store(false, Ordering::SeqCst);
+        });
+
+        gateway.cancel_background_work();
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+
+        // While blocking closure is still alive, WriterGuard remains exclusively held.
+        assert!(alive.load(Ordering::SeqCst));
+        assert!(matches!(
+            crate::WriterGuard::acquire(&paths),
+            Err(ErrorCode::PermissionDenied)
+        ));
+
+        require(gateway.drain_blocking_work(drain_deadline).await);
+        assert!(!alive.load(Ordering::SeqCst));
+        drop(writer);
+        let reacquired = require(crate::WriterGuard::acquire(&paths));
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

@@ -1,4 +1,7 @@
-use std::fs::{self, File, OpenOptions, TryLockError};
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
+use std::fs::{self, File, TryLockError};
+#[cfg(target_os = "linux")]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -28,51 +31,53 @@ impl WriterGuard {
             return Err(ErrorCode::InvalidInput);
         }
         #[cfg(windows)]
-        let (root, directories) = windows::open_root(&absolute)?;
+        let (root, sid, directories) = windows::open_root(&absolute)?;
         #[cfg(target_os = "linux")]
         let root = open_root(&absolute)?;
         let lock_path = root.join(".writer.lock");
-        match fs::symlink_metadata(&lock_path) {
-            Ok(meta) if is_link(&meta) || !meta.is_file() => {
-                return Err(ErrorCode::PermissionDenied);
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(ErrorCode::PermissionDenied),
-        }
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
         #[cfg(target_os = "linux")]
-        {
+        let file = {
             use std::os::unix::fs::OpenOptionsExt;
+            match fs::symlink_metadata(&lock_path) {
+                Ok(meta) if is_link(&meta) || !meta.is_file() => {
+                    return Err(ErrorCode::PermissionDenied);
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(ErrorCode::PermissionDenied),
+            }
+            let mut options = OpenOptions::new();
             options
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
+            let file = options
+                .open(&lock_path)
+                .map_err(|_| ErrorCode::PermissionDenied)?;
+            let meta = file.metadata().map_err(|_| ErrorCode::PermissionDenied)?;
+            if is_link(&meta) || !meta.is_file() || !private_file(&file, &meta) {
+                return Err(ErrorCode::PermissionDenied);
+            }
+            file
+        };
         #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            };
-            options
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-        }
-        let file = options
-            .open(lock_path)
-            .map_err(|_| ErrorCode::PermissionDenied)?;
-        let meta = file.metadata().map_err(|_| ErrorCode::PermissionDenied)?;
-        if is_link(&meta) || !meta.is_file() || !private_file(&file, &meta) {
-            return Err(ErrorCode::PermissionDenied);
-        }
+        let file = windows::open_and_verify_lock(&lock_path, &sid)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self {
-                root,
-                _file: file,
+            Ok(()) => {
                 #[cfg(windows)]
-                _directories: directories,
-            }),
+                windows::verify_lock_identity(&lock_path, &file)?;
+                #[cfg(target_os = "linux")]
+                verify_linux_lock_identity(&lock_path, &file)?;
+                Ok(Self {
+                    root,
+                    _file: file,
+                    #[cfg(windows)]
+                    _directories: directories,
+                })
+            }
             Err(TryLockError::WouldBlock) => Err(ErrorCode::PermissionDenied),
             Err(TryLockError::Error(_)) => Err(ErrorCode::InternalError),
         }
@@ -135,16 +140,18 @@ fn private_file(_: &File, meta: &fs::Metadata) -> bool {
     meta.uid() == current_uid() && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1
 }
 
-#[cfg(windows)]
-fn private_file(file: &File, _: &fs::Metadata) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // A successful call initializes the entire output structure.
-    unsafe {
-        GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) != 0
-            && info.assume_init().nNumberOfLinks == 1
+#[cfg(target_os = "linux")]
+fn verify_linux_lock_identity(lock_path: &Path, locked: &File) -> Result<(), ErrorCode> {
+    use std::os::unix::fs::MetadataExt;
+    let locked_meta = locked.metadata().map_err(|_| ErrorCode::PermissionDenied)?;
+    let path_meta = fs::symlink_metadata(lock_path).map_err(|_| ErrorCode::PermissionDenied)?;
+    if is_link(&path_meta)
+        || !path_meta.is_file()
+        || path_meta.dev() != locked_meta.dev()
+        || path_meta.ino() != locked_meta.ino()
+        || path_meta.nlink() != 1
+    {
+        return Err(ErrorCode::PermissionDenied);
     }
+    Ok(())
 }

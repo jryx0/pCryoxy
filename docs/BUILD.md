@@ -199,5 +199,13 @@ cargo check -p protocol-parser --target x86_64-unknown-linux-gnu --locked --offl
 
 ### 4. Linux Runtime ABI v2（L1 边界）
 
-- `daemon_server::linux_runtime` 实现了 `PC04ABI_v2_*` 四符号加载（`0400` 私有暂存 + SHA-256 校验 + `/proc/self/fd/<n>` `dlopen`、不 `dlclose`）、`0700` 私有父目录/`0600` 控制 socket 与 32 字节一次性 ticket 生成；生产 `supportStatus` 仍保持 `planned`，真机特权与系统代理/TUN 验收由 `PC-19a` / `PC-10` 承接。
+- `daemon_server::linux_runtime` 实现了 `PC04ABI_v2_*` 四符号加载（匿名 `memfd_create` + `F_SEAL_WRITE|SHRINK|GROW|SEAL` 不可变密封 + 密封后全量 SHA-256 复算 + `/proc/self/fd/<n>` `dlopen`、不 `dlclose`）、`0700` 私有父目录/`0600` 控制 socket 与 32 字节一次性 ticket 生成；生产 `supportStatus` 仍保持 `planned`，真机特权与系统代理/TUN 验收由 `PC-19a` / `PC-10` 承接。
+- 离线运行 Linux ABI v2 集成冒烟测试（`cargo test -p pcryoxy-daemon --test linux_abi_smoke -- --ignored`）须由调用方显式注入离线依赖环境变量，禁止硬编码本机路径或联网回退：
+  ```sh
+  PC18B_GO_BIN=<path-to-go> \
+  PC18B_ZIG_BIN=<path-to-zig> \
+  PC18B_XRAY_TARBALL=<path-to-offline-xray-676eaf66.tar.gz> \
+  GOMODCACHE=<path-to-offline-gomodcache> \
+  cargo test -p pcryoxy-daemon --test linux_abi_smoke -- --ignored --nocapture
+  ```
 

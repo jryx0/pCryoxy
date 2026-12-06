@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use plugin_sdk::public_dto::{AppEvent, Command, ErrorCode, EventSubscriptionDto, Stamp};
 use runtime_host::{
-    CompletedProbeBatch, ConfirmationBackend, ConfirmationCompletion, ConfirmationPrompt,
-    DownloadedSubscription, HeadlessHost, HostConfig, HostPaths, PendingSubscriptionDownload,
-    PreparedConfirmation, PreparedProbeBatch, ProxySettings, SubscriptionDownloadCompletion,
-    SystemProxyBackend, SystemProxyError, open_daemon,
+    CompletedProbeBatch, CompletedTrafficTick, ConfirmationBackend, ConfirmationCompletion,
+    ConfirmationPrompt, DownloadedSubscription, HeadlessHost, HostConfig, HostPaths,
+    PendingSubscriptionDownload, PreparedConfirmation, PreparedProbeBatch, PreparedTrafficTick,
+    ProxySettings, SubscriptionDownloadCompletion, SystemProxyBackend, SystemProxyError,
+    open_daemon,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -178,8 +179,15 @@ impl<B: SystemProxyBackend, K: ConfirmationBackend> HostBackend for HostAdapter<
         self.0.probe_interval()
     }
 
-    fn traffic_tick(&mut self) -> Call<'_, Result<(), ErrorCode>> {
-        Box::pin(self.0.traffic_tick())
+    fn prepare_traffic_tick(&mut self) -> Call<'_, Option<PreparedTrafficTick>> {
+        Box::pin(self.0.prepare_traffic_tick())
+    }
+
+    fn complete_traffic_tick(
+        &mut self,
+        completed: CompletedTrafficTick,
+    ) -> Result<bool, ErrorCode> {
+        self.0.complete_traffic_tick(completed)
     }
 
     fn decode_probe_nodes(&self, request: Value) -> Result<Vec<u64>, ErrorCode> {
@@ -300,13 +308,41 @@ pub async fn run_local(
     .await
 }
 
+pub async fn run_local_with_session_ttl(
+    paths: HostPaths,
+    session_ttl: Duration,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ErrorCode> {
+    let auth = Arc::new(LocalAuth::with_ttl(local_peer()?, session_ttl));
+    run_local_with_options_and_auth(
+        DaemonOptions {
+            paths,
+            core_dir: None,
+            socks_port: None,
+            probe_port: None,
+            proxy_enabled: None,
+        },
+        auth,
+        shutdown,
+    )
+    .await
+}
+
 pub async fn run_local_with_options(
     options: DaemonOptions,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ErrorCode> {
+    let auth = Arc::new(LocalAuth::new(local_peer()?));
+    run_local_with_options_and_auth(options, auth, shutdown).await
+}
+
+async fn run_local_with_options_and_auth(
+    options: DaemonOptions,
+    auth: Arc<LocalAuth>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ErrorCode> {
     let core_path = resolve_core_path(options.core_dir)?;
     let has_core = !core_path.as_os_str().is_empty();
-    let auth = Arc::new(LocalAuth::new(local_peer()?));
     let factory = NativeFactory { auth: auth.clone() };
     let mut config = HostConfig::windows(
         options.paths,
@@ -537,6 +573,7 @@ async fn run_assembly_with_options(
     let deadline = Instant::now() + STOP_TIMEOUT;
     stop_transports(&mut active, deadline, &mut result).await;
     loop_stop_tx.send_replace(true);
+    gateway.cancel_background_work();
     for mut handle in background_loops {
         match tokio::time::timeout_at(deadline.into(), &mut handle).await {
             Ok(Ok(())) => {}
@@ -548,6 +585,7 @@ async fn run_assembly_with_options(
             }
         }
     }
+    record(gateway.drain_blocking_work(deadline).await, &mut result);
     record(gateway.stop_host().await, &mut result);
     if let Some(relay) = relay {
         record(relay.shutdown(deadline).await, &mut result);

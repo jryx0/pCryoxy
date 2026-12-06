@@ -367,10 +367,96 @@ pub struct ControlClient {
     deadline: Duration,
 }
 
+/// Cloneable read-only handle for querying Xray stats counters without holding
+/// mutable access to `ControlClient`.
+#[derive(Clone)]
+pub struct StatsClient {
+    sender: SendRequest<Bytes>,
+    port: u16,
+    deadline: Duration,
+}
+
 impl Drop for ControlClient {
     fn drop(&mut self) {
         self.driver.abort();
     }
+}
+
+impl StatsClient {
+    /// Reads counters without resetting them.
+    pub async fn query_stats(&self, pattern: &str) -> Result<Vec<StatCounter>, RpcError> {
+        let body = call_with_sender(
+            &self.sender,
+            self.port,
+            self.deadline,
+            QUERY_STATS,
+            frame(&QueryStatsRequest {
+                pattern: pattern.to_owned(),
+                reset: false,
+            }),
+        )
+        .await?;
+        let response = QueryStatsResponse::decode(unframe(body.as_slice())?)
+            .map_err(|_| RpcError::Protocol)?;
+        Ok(response
+            .stat
+            .into_iter()
+            .map(|stat| StatCounter {
+                name: stat.name,
+                value: stat.value,
+            })
+            .collect())
+    }
+}
+
+async fn call_with_sender(
+    sender: &SendRequest<Bytes>,
+    port: u16,
+    deadline: Duration,
+    path: &'static str,
+    request: Bytes,
+) -> Result<SecretBuf, RpcError> {
+    let ready = timeout(deadline, sender.clone().ready()).await;
+    let Ok(Ok(mut sender)) = ready else {
+        return Err(RpcError::Unavailable);
+    };
+    let head = Request::post(format!("http://127.0.0.1:{port}{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .map_err(|_| RpcError::Unavailable)?;
+    let (response, mut stream) = sender
+        .send_request(head, false)
+        .map_err(|_| RpcError::Unavailable)?;
+    stream
+        .send_data(request, true)
+        .map_err(|_| RpcError::Unknown)?;
+    let exchange = async {
+        let response = response.await.map_err(|_| RpcError::Unknown)?;
+        let (head, mut body) = response.into_parts();
+        if head.status != StatusCode::OK {
+            return Err(RpcError::Protocol);
+        }
+        let mut received = SecretBuf::with_capacity(256);
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.map_err(|_| RpcError::Unknown)?;
+            if received.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(RpcError::Protocol);
+            }
+            received.extend(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        let trailers = body.trailers().await.map_err(|_| RpcError::Unknown)?;
+        let status = trailers
+            .as_ref()
+            .and_then(grpc_status)
+            .or_else(|| grpc_status(&head.headers))
+            .ok_or(RpcError::Protocol)?;
+        status.map(|()| received)
+    };
+    timeout(deadline, exchange)
+        .await
+        .unwrap_or(Err(RpcError::Unknown))
 }
 
 impl ControlClient {
@@ -403,48 +489,16 @@ impl ControlClient {
         self.deadline = deadline;
     }
 
+    pub fn stats_client(&self) -> StatsClient {
+        StatsClient {
+            sender: self.sender.clone(),
+            port: self.port,
+            deadline: self.deadline,
+        }
+    }
+
     async fn call(&mut self, path: &'static str, request: Bytes) -> Result<SecretBuf, RpcError> {
-        let ready = timeout(self.deadline, self.sender.clone().ready()).await;
-        let Ok(Ok(mut sender)) = ready else {
-            return Err(RpcError::Unavailable);
-        };
-        let head = Request::post(format!("http://127.0.0.1:{}{path}", self.port))
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(())
-            .map_err(|_| RpcError::Unavailable)?;
-        let (response, mut stream) = sender
-            .send_request(head, false)
-            .map_err(|_| RpcError::Unavailable)?;
-        stream
-            .send_data(request, true)
-            .map_err(|_| RpcError::Unknown)?;
-        let exchange = async {
-            let response = response.await.map_err(|_| RpcError::Unknown)?;
-            let (head, mut body) = response.into_parts();
-            if head.status != StatusCode::OK {
-                return Err(RpcError::Protocol);
-            }
-            let mut received = SecretBuf::with_capacity(256);
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk.map_err(|_| RpcError::Unknown)?;
-                if received.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    return Err(RpcError::Protocol);
-                }
-                received.extend(&chunk);
-                let _ = body.flow_control().release_capacity(chunk.len());
-            }
-            let trailers = body.trailers().await.map_err(|_| RpcError::Unknown)?;
-            let status = trailers
-                .as_ref()
-                .and_then(grpc_status)
-                .or_else(|| grpc_status(&head.headers))
-                .ok_or(RpcError::Protocol)?;
-            status.map(|()| received)
-        };
-        timeout(self.deadline, exchange)
-            .await
-            .unwrap_or(Err(RpcError::Unknown))
+        call_with_sender(&self.sender, self.port, self.deadline, path, request).await
     }
 
     async fn unary<Response: Message + Default>(

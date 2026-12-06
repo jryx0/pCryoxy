@@ -7,8 +7,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use daemon_server::linux_runtime::{
-    GeoAssetInput, GeoRootInput, LinuxAbiRuntime, PHASE_READY, TICKET_ENCODED_LEN, generate_ticket,
-    load_verified_bridge,
+    ABI_VERSION, GeoAssetInput, GeoRootInput, LinuxAbiRuntime, PHASE_READY, TICKET_ENCODED_LEN,
+    generate_ticket, load_verified_bridge, load_verified_bridge_with_hook,
 };
 use plugin_sdk::public_dto::ErrorCode;
 use sha2::{Digest, Sha256};
@@ -68,18 +68,12 @@ fn rust_loads_offline_abi_v2_and_go_client_verifies_uid_and_tickets() {
     let so_path = work.0.join("libpc04_abi.so");
     let fixtures_dir = work.0.join("fixtures");
 
-    let go_bin = std::env::var("PC18B_GO_BIN").unwrap_or_else(|_| {
-        "/mnt/c/Users/Zhn_X/.agent-tools/runtimes/copilot/linux-x86_64-gnu/go-1.27.4/bin/go"
-            .to_owned()
-    });
-    let zig_bin = std::env::var("PC18B_ZIG_BIN").unwrap_or_else(|_| {
-        "/mnt/c/Users/Zhn_X/.agent-tools/runtimes/copilot/linux-x86_64-gnu/zig-0.16.0/zig"
-            .to_owned()
-    });
-    let xray_tarball = std::env::var("PC18B_XRAY_TARBALL").unwrap_or_else(|_| {
-        "/mnt/c/Users/Zhn_X/.copilot/session-state/16845d49-d5b4-494a-a1cd-caa481a4004e/files/pc04-dependency-audit/xray-676eaf66.tar.gz"
-            .to_owned()
-    });
+    let go_bin = std::env::var("PC18B_GO_BIN").unwrap_or_else(|_| "go".to_owned());
+    let zig_bin = std::env::var("PC18B_ZIG_BIN").unwrap_or_else(|_| "zig".to_owned());
+    let xray_tarball = std::env::var("PC18B_XRAY_TARBALL").expect(
+        "PC18B_XRAY_TARBALL must point to offline xray-676eaf66.tar.gz \
+         (1318088 bytes, sha256 3932cefef227439f569eb3988ca206b505467be075967a4397452a3ffe9ef033)",
+    );
     let tarball_bytes = fs::read(&xray_tarball).expect("read cached xray-676eaf66.tar.gz");
     assert_eq!(
         tarball_bytes.len(),
@@ -133,9 +127,9 @@ fn rust_loads_offline_abi_v2_and_go_client_verifies_uid_and_tickets() {
         assert!(status.success(), "git apply {} failed", patch.display());
     }
 
-    let gomodcache = std::env::var("GOMODCACHE").unwrap_or_else(|_| {
-        "/mnt/c/Users/Zhn_X/.agent-tools/cache/pCryoxy/pc04b-gomodcache".to_owned()
-    });
+    let gomodcache = std::env::var("GOMODCACHE")
+        .or_else(|_| std::env::var("PC18B_GOMODCACHE"))
+        .expect("GOMODCACHE (or PC18B_GOMODCACHE) must point to the offline Go module cache");
 
     let bridge_copy = work.0.join("bridge");
     let copy_status = Command::new("cp")
@@ -221,6 +215,35 @@ fn rust_loads_offline_abi_v2_and_go_client_verifies_uid_and_tickets() {
 
     let so_bytes = fs::read(&so_path).unwrap();
     let expected_sha: [u8; 32] = Sha256::digest(&so_bytes).into();
+
+    // Dynamic R2 fault injection on real offline-built libpc04_abi.so:
+    // verify sealed fd blocks pwrite/ftruncate (EPERM) and post-seal disk overwrite
+    // does not affect the loaded ABI v2 object.
+    let hook_so = work.0.join("libpc04_abi_hook.so");
+    fs::copy(&so_path, &hook_so).unwrap();
+    fs::set_permissions(&hook_so, fs::Permissions::from_mode(0o600)).unwrap();
+    let hook_symbols =
+        load_verified_bridge_with_hook(&hook_so, so_bytes.len() as u64, expected_sha, |fd| {
+            let evil = b"evil";
+            let rc = unsafe { libc::pwrite(fd, evil.as_ptr().cast(), evil.len(), 0) };
+            assert_eq!(rc, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            let tr = unsafe { libc::ftruncate(fd, 1) };
+            assert_eq!(tr, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            fs::write(&hook_so, b"overwritten-after-seal").unwrap();
+            Ok(())
+        })
+        .ok()
+        .expect("load verified ABI v2 shared object after seal hook");
+    assert_eq!(unsafe { (hook_symbols.version)() }, ABI_VERSION);
+
     let stage_dir = work.0.join("stage");
     fs::create_dir_all(&stage_dir).unwrap();
     fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).unwrap();

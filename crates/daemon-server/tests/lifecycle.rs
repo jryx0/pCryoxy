@@ -378,3 +378,49 @@ fn rapid_win32_connect_disconnect_stress_recovers_endpoint() {
         assert!(res.is_ok());
     });
 }
+
+#[cfg(windows)]
+#[test]
+fn writer_guard_rejects_untrusted_lock_dacl_hardlink_and_blocks_replace() {
+    use plugin_sdk::public_dto::ErrorCode;
+
+    let fixture = Fixture::new("lock-r1");
+    let guard = fixture.lock();
+    let lock_path = fixture.0.root.join(".writer.lock");
+    assert!(
+        fs::rename(&lock_path, fixture.0.root.join(".writer.lock.replaced")).is_err(),
+        "held .writer.lock must reject rename"
+    );
+    assert!(
+        matches!(
+            WriterGuard::acquire(&fixture.0),
+            Err(ErrorCode::PermissionDenied)
+        ),
+        "second writer must be rejected while lock is held"
+    );
+    drop(guard);
+
+    // Grant Everyone modify access on .writer.lock -> must be rejected.
+    let status = Command::new("icacls")
+        .arg(&lock_path)
+        .args(["/grant", "*S-1-1-0:(M)"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(matches!(
+        WriterGuard::acquire(&fixture.0),
+        Err(ErrorCode::PermissionDenied)
+    ));
+    fs::remove_file(&lock_path).unwrap();
+
+    // Hardlinked .writer.lock -> must be rejected.
+    let other = fixture.0.root.join("other-file");
+    fs::write(&other, b"").unwrap();
+    fs::hard_link(&other, &lock_path).unwrap();
+    assert!(matches!(
+        WriterGuard::acquire(&fixture.0),
+        Err(ErrorCode::PermissionDenied)
+    ));
+    fs::remove_file(&lock_path).unwrap();
+    fs::remove_file(&other).unwrap();
+}

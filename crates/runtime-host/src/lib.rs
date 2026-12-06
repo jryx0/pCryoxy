@@ -17,9 +17,10 @@ mod windows;
 pub use confirmation::{ConfirmationBackend, ConfirmationPrompt};
 pub use events::EventReceiver;
 pub use host::{
-    CompletedProbeBatch, ConfirmationCompletion, DownloadedSubscription, HostConfig,
-    PendingSubscriptionDownload, PreparedConfirmation, PreparedProbeBatch, RuntimeHost, SharedHost,
-    SubscriptionDownloadCompletion,
+    BlockingTracker, CompletedProbeBatch, CompletedTrafficTick, ConfirmationCompletion,
+    DownloadedSubscription, HostConfig, PendingSubscriptionDownload, PreparedConfirmation,
+    PreparedProbeBatch, PreparedTrafficTick, RuntimeHost, SharedHost,
+    SubscriptionDownloadCompletion, TrafficSample,
 };
 pub use persistence::{
     HostPaths, PersistedState, RuntimeHostStorageError, decode_pointer, write_pointer,

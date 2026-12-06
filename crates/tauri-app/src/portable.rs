@@ -13,6 +13,8 @@ const CONFIG_DB_FILE: &str = "config.db";
 #[derive(Debug)]
 pub(crate) struct PortableLock {
     _file: File,
+    #[cfg(windows)]
+    _dir: File,
 }
 
 #[derive(Debug)]
@@ -193,50 +195,80 @@ fn acquire_legacy_root(legacy: &Path) -> Result<DataRootResolution, PortableErro
 }
 
 fn try_acquire_lock(dir: &Path) -> Result<LockAttempt, PortableError> {
+    #[cfg(windows)]
+    let dir_handle = win_acl::open_trusted_directory(dir)?;
+    #[cfg(not(windows))]
+    ensure_trusted_directory(dir)?;
     let lock_path = dir.join(WRITER_LOCK_FILE);
     let file = open_lock_file(&lock_path)?;
     match file.try_lock() {
-        Ok(()) => Ok(LockAttempt::Acquired(PortableLock { _file: file })),
+        Ok(()) => {
+            verify_lock_identity(&lock_path, &file)?;
+            Ok(LockAttempt::Acquired(PortableLock {
+                _file: file,
+                #[cfg(windows)]
+                _dir: dir_handle,
+            }))
+        }
         Err(TryLockError::WouldBlock) => Ok(LockAttempt::LockedByPeer),
         Err(TryLockError::Error(err)) => Err(PortableError::Io(err)),
     }
 }
 
+#[cfg(windows)]
 fn open_lock_file(lock_path: &Path) -> Result<File, PortableError> {
-    for _ in 0..4 {
-        match fs::symlink_metadata(lock_path) {
-            Ok(meta) => {
-                if is_reparse_or_symlink(&meta) || !meta.is_file() {
-                    return Err(PortableError::ReparsePoint(lock_path.to_path_buf()));
-                }
-                return OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(lock_path)
-                    .map_err(PortableError::Io);
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                match OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(lock_path)
-                {
-                    Ok(file) => return Ok(file),
-                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
-                        continue;
-                    }
-                    Err(create_err) => return Err(PortableError::Io(create_err)),
-                }
-            }
-            Err(err) => return Err(PortableError::Io(err)),
-        }
-    }
+    win_acl::open_and_verify_lock(lock_path)
+}
 
-    Err(PortableError::Io(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "unable to open writer lock file",
-    )))
+#[cfg(windows)]
+fn verify_lock_identity(lock_path: &Path, locked: &File) -> Result<(), PortableError> {
+    win_acl::verify_lock_identity(lock_path, locked)
+}
+
+#[cfg(not(windows))]
+fn open_lock_file(lock_path: &Path) -> Result<File, PortableError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) if is_reparse_or_symlink(&meta) || !meta.is_file() => {
+            return Err(PortableError::ReparsePoint(lock_path.to_path_buf()));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(PortableError::Io(err)),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path)?;
+    let meta = file.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.nlink() != 1 {
+        return Err(PortableError::ReparsePoint(lock_path.to_path_buf()));
+    }
+    if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+        return Err(PortableError::UntrustedDirectory(lock_path.to_path_buf()));
+    }
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn verify_lock_identity(lock_path: &Path, locked: &File) -> Result<(), PortableError> {
+    use std::os::unix::fs::MetadataExt;
+    let locked_meta = locked.metadata()?;
+    let path_meta = fs::symlink_metadata(lock_path)?;
+    if is_reparse_or_symlink(&path_meta)
+        || !path_meta.is_file()
+        || path_meta.dev() != locked_meta.dev()
+        || path_meta.ino() != locked_meta.ino()
+        || path_meta.nlink() != 1
+    {
+        return Err(PortableError::ReparsePoint(lock_path.to_path_buf()));
+    }
+    Ok(())
 }
 
 fn migrate_legacy_locked(legacy: &Path, portable: &Path) -> Result<(), PortableError> {
@@ -466,10 +498,12 @@ fn ensure_trusted_directory(path: &Path) -> Result<(), PortableError> {
 #[cfg(windows)]
 mod win_acl {
     use super::PortableError;
-    use std::ffi::{OsStr, c_void};
+    use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::Path;
     use std::ptr;
 
@@ -478,6 +512,23 @@ mod win_acl {
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
     // File/Directory mutating rights + ownership/DACL change + generic write/all.
     const MUTATING_RIGHTS_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
@@ -490,6 +541,33 @@ mod win_acl {
         | 0x0008_0000 // WRITE_OWNER
         | 0x1000_0000 // GENERIC_ALL
         | 0x4000_0000; // GENERIC_WRITE
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
 
     #[repr(C)]
     struct SidAndAttributes {
@@ -530,6 +608,20 @@ mod win_acl {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetFileType(h_file: *mut c_void) -> u32;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut SecurityAttributes,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
     }
 
     #[link(name = "advapi32")]
@@ -566,6 +658,12 @@ mod win_acl {
         ) -> i32;
         fn GetAce(acl: *mut Acl, ace_index: u32, ace: *mut *mut c_void) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
     }
 
     pub(super) fn current_user_sid_string() -> io::Result<String> {
@@ -624,28 +722,36 @@ mod win_acl {
         }
     }
 
-    fn is_trusted_sid(sid_str: &str, current_user_sid: &str) -> bool {
+    fn is_trusted_sid(sid_str: &str, current_user_sid: &str, allow_creator_owner: bool) -> bool {
         sid_str == current_user_sid
             || sid_str == "S-1-5-18" // LocalSystem
             || sid_str == "S-1-5-32-544" // Builtin Administrators
-            || sid_str == "S-1-3-0" // Creator Owner
+            || (allow_creator_owner && sid_str == "S-1-3-0") // Creator Owner (dir inheritance)
     }
 
-    pub(super) fn ensure_trusted_directory(path: &Path) -> Result<(), PortableError> {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const READ_CONTROL: u32 = 0x0002_0000;
+    fn handle_file_info(handle: *mut c_void) -> io::Result<ByHandleFileInformation> {
+        if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a disk file handle",
+            ));
+        }
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+        if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { info.assume_init() })
+    }
 
-        let dir_handle = std::fs::OpenOptions::new()
-            .access_mode(READ_CONTROL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-
+    fn verify_security_descriptor(
+        handle: *mut c_void,
+        path: &Path,
+        allow_creator_owner: bool,
+    ) -> Result<(), PortableError> {
         let mut needed = 0u32;
         unsafe {
             GetKernelObjectSecurity(
-                dir_handle.as_raw_handle(),
+                handle,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 ptr::null_mut(),
                 0,
@@ -659,7 +765,7 @@ mod win_acl {
         let mut sd_buf = vec![0u8; needed as usize];
         let ok = unsafe {
             GetKernelObjectSecurity(
-                dir_handle.as_raw_handle(),
+                handle,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 sd_buf.as_mut_ptr().cast(),
                 needed,
@@ -685,7 +791,7 @@ mod win_acl {
             return Err(PortableError::Io(io::Error::last_os_error()));
         }
         let owner_str = sid_to_string(owner_sid)?;
-        if !is_trusted_sid(&owner_str, &current_user) {
+        if !is_trusted_sid(&owner_str, &current_user, allow_creator_owner) {
             return Err(PortableError::UntrustedDirectory(path.to_path_buf()));
         }
 
@@ -715,19 +821,157 @@ mod win_acl {
                 return Err(PortableError::Io(io::Error::last_os_error()));
             }
             let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
-            if header.ace_type == ACCESS_ALLOWED_ACE_TYPE {
-                let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
-                if (ace.mask & MUTATING_RIGHTS_MASK) != 0 {
-                    let sid_ptr = (&ace.sid_start as *const u32).cast_mut().cast::<c_void>();
-                    let sid_str = sid_to_string(sid_ptr)?;
-                    if !is_trusted_sid(&sid_str, &current_user) {
-                        return Err(PortableError::UntrustedDirectory(path.to_path_buf()));
-                    }
+            if header.ace_type == ACCESS_DENIED_ACE_TYPE {
+                continue;
+            }
+            if header.ace_type != ACCESS_ALLOWED_ACE_TYPE {
+                return Err(PortableError::UntrustedDirectory(path.to_path_buf()));
+            }
+            let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+            if (ace.mask & MUTATING_RIGHTS_MASK) != 0 {
+                let sid_ptr = (&ace.sid_start as *const u32).cast_mut().cast::<c_void>();
+                let sid_str = sid_to_string(sid_ptr)?;
+                if !is_trusted_sid(&sid_str, &current_user, allow_creator_owner) {
+                    return Err(PortableError::UntrustedDirectory(path.to_path_buf()));
                 }
             }
         }
+        Ok(())
+    }
 
-        let _ = OsStr::new("").encode_wide();
+    pub(super) fn open_trusted_directory(path: &Path) -> Result<File, PortableError> {
+        let dir_handle = OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+
+        let info = handle_file_info(dir_handle.as_raw_handle())?;
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(PortableError::ReparsePoint(path.to_path_buf()));
+        }
+        verify_security_descriptor(dir_handle.as_raw_handle(), path, true)?;
+        Ok(dir_handle)
+    }
+
+    pub(super) fn ensure_trusted_directory(path: &Path) -> Result<(), PortableError> {
+        let _ = open_trusted_directory(path)?;
+        Ok(())
+    }
+
+    pub(super) fn open_and_verify_lock(lock_path: &Path) -> Result<File, PortableError> {
+        let user_sid = current_user_sid_string()?;
+        let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})");
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let path_wide: Vec<u16> = lock_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut sd: *mut c_void = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(PortableError::Io(io::Error::last_os_error()));
+        }
+
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &mut sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        let create_err = if handle == INVALID_HANDLE_VALUE {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe {
+            LocalFree(sd);
+        }
+
+        let file = match create_err {
+            None => unsafe { File::from_raw_handle(handle) },
+            Some(err)
+                if err.kind() == io::ErrorKind::AlreadyExists
+                    || err.raw_os_error() == Some(ERROR_FILE_EXISTS) =>
+            {
+                OpenOptions::new()
+                    .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(lock_path)
+                    .map_err(|open_err| {
+                        if let Ok(meta) = std::fs::symlink_metadata(lock_path)
+                            && (super::is_reparse_or_symlink(&meta) || !meta.is_file())
+                        {
+                            return PortableError::ReparsePoint(lock_path.to_path_buf());
+                        }
+                        PortableError::Io(open_err)
+                    })?
+            }
+            Some(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && std::fs::symlink_metadata(lock_path).is_ok_and(|meta| {
+                        super::is_reparse_or_symlink(&meta) || !meta.is_file()
+                    }) =>
+            {
+                return Err(PortableError::ReparsePoint(lock_path.to_path_buf()));
+            }
+            Some(err) => return Err(PortableError::Io(err)),
+        };
+
+        let info = handle_file_info(file.as_raw_handle())?;
+        if (info.dw_file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+            != 0
+            || info.n_number_of_links != 1
+        {
+            return Err(PortableError::ReparsePoint(lock_path.to_path_buf()));
+        }
+        verify_security_descriptor(file.as_raw_handle(), lock_path, false)?;
+        Ok(file)
+    }
+
+    pub(super) fn verify_lock_identity(
+        lock_path: &Path,
+        locked: &File,
+    ) -> Result<(), PortableError> {
+        let locked_info = handle_file_info(locked.as_raw_handle())?;
+        let reopened = OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(lock_path)?;
+        let reopened_info = handle_file_info(reopened.as_raw_handle())?;
+        if (reopened_info.dw_file_attributes
+            & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+            != 0
+            || reopened_info.n_number_of_links != 1
+            || reopened_info.dw_volume_serial_number != locked_info.dw_volume_serial_number
+            || reopened_info.n_file_index_high != locked_info.n_file_index_high
+            || reopened_info.n_file_index_low != locked_info.n_file_index_low
+        {
+            return Err(PortableError::ReparsePoint(lock_path.to_path_buf()));
+        }
         Ok(())
     }
 }
@@ -911,5 +1155,99 @@ mod tests {
         assert!(status.success());
         let err = acquire_data_root(&untrusted_exe, Some(&legacy)).unwrap_err();
         assert!(matches!(err, PortableError::UntrustedDirectory(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn untrusted_lock_file_dacl_hardlink_and_rename_while_locked_are_rejected() {
+        let root = TempDir::new("lock-r1");
+        let exe_dir = root.0.join("app");
+        let portable = exe_dir.join("data");
+        let legacy = root.0.join("legacy");
+        fs::create_dir_all(&portable).unwrap();
+
+        // 1. Pre-existing .writer.lock writable by Everyone must be rejected (never LockedByPeer).
+        let lock_path = portable.join(WRITER_LOCK_FILE);
+        fs::write(&lock_path, b"").unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&lock_path)
+            .args(["/grant", "*S-1-1-0:(M)"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = acquire_data_root(&exe_dir, Some(&legacy)).unwrap_err();
+        assert!(matches!(err, PortableError::UntrustedDirectory(_)));
+        assert!(!portable.join(STATE_POINTER_FILE).exists());
+
+        // 2. Hardlinked .writer.lock must be rejected.
+        fs::remove_file(&lock_path).unwrap();
+        let target_file = root.0.join("other-file");
+        fs::write(&target_file, b"").unwrap();
+        fs::hard_link(&target_file, &lock_path).unwrap();
+        let err = acquire_data_root(&exe_dir, Some(&legacy)).unwrap_err();
+        assert!(matches!(err, PortableError::ReparsePoint(_)));
+        fs::remove_file(&lock_path).unwrap();
+
+        // 3. Symlink .writer.lock must be rejected.
+        if std::os::windows::fs::symlink_file(&target_file, &lock_path).is_ok() {
+            let err = acquire_data_root(&exe_dir, Some(&legacy)).unwrap_err();
+            assert!(matches!(err, PortableError::ReparsePoint(_)));
+            fs::remove_file(&lock_path).unwrap();
+        }
+
+        // 4. Held lock blocks rename/replace and prevents acquiring a second writer lock.
+        let resolved = acquire_data_root(&exe_dir, Some(&legacy)).unwrap();
+        let DataRootResolution::Standalone { data_dir, lock } = resolved else {
+            panic!("expected standalone lock");
+        };
+        assert_eq!(data_dir, portable);
+        let replaced = portable.join(".writer.lock.replaced");
+        assert!(
+            fs::rename(&lock_path, &replaced).is_err(),
+            "rename of held .writer.lock must fail"
+        );
+        assert!(
+            fs::remove_file(&lock_path).is_err(),
+            "delete of held .writer.lock must fail"
+        );
+        let second = acquire_data_root(&exe_dir, Some(&legacy)).unwrap();
+        assert!(matches!(second, DataRootResolution::LockedByPeer { .. }));
+        drop(lock);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn writer_guard_and_portable_lock_are_mutually_exclusive() {
+        use daemon_server::WriterGuard;
+        use plugin_sdk::public_dto::ErrorCode;
+        use runtime_host::HostPaths;
+
+        let root = TempDir::new("interop-lock");
+        let exe_dir = root.0.join("app");
+        let portable = exe_dir.join("data");
+        let legacy = root.0.join("legacy");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        // 1. Daemon WriterGuard holds lock -> PortableLock switches to LockedByPeer with 0 writes.
+        let guard = WriterGuard::acquire(&HostPaths::new(portable.clone()))
+            .ok()
+            .expect("daemon writer guard");
+        let resolved = acquire_data_root(&exe_dir, Some(&legacy)).unwrap();
+        assert!(matches!(resolved, DataRootResolution::LockedByPeer { .. }));
+        assert!(!portable.join(STATE_POINTER_FILE).exists());
+        assert!(!portable.join(STATE_VAULT_FILE).exists());
+        drop(guard);
+
+        // 2. PortableLock holds lock -> Daemon WriterGuard is rejected with PermissionDenied.
+        let DataRootResolution::Standalone { lock, .. } =
+            acquire_data_root(&exe_dir, Some(&legacy)).unwrap()
+        else {
+            panic!("expected standalone portable lock");
+        };
+        assert!(matches!(
+            WriterGuard::acquire(&HostPaths::new(portable)),
+            Err(ErrorCode::PermissionDenied)
+        ));
+        drop(lock);
     }
 }

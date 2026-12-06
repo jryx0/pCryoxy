@@ -9,9 +9,9 @@ use plugin_sdk::public_dto::{
     EventSubscriptionDto, EventsCloseRequest, EventsCloseResponse, False, Request, Stamp, True,
 };
 use runtime_host::{
-    CompletedProbeBatch, ConfirmationCompletion, ConfirmationPrompt, DownloadedSubscription,
-    PendingSubscriptionDownload, PreparedConfirmation, PreparedProbeBatch,
-    SubscriptionDownloadCompletion,
+    BlockingTracker, CompletedProbeBatch, CompletedTrafficTick, ConfirmationCompletion,
+    ConfirmationPrompt, DownloadedSubscription, PendingSubscriptionDownload, PreparedConfirmation,
+    PreparedProbeBatch, PreparedTrafficTick, SubscriptionDownloadCompletion,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,13 +35,19 @@ const EVENT_LIMIT: usize = 64;
 pub(crate) struct LocalAuth {
     peer: Peer,
     next: AtomicU64,
+    ttl: Duration,
 }
 
 impl LocalAuth {
     pub(crate) fn new(peer: Peer) -> Self {
+        Self::with_ttl(peer, SESSION_TTL)
+    }
+
+    pub(crate) fn with_ttl(peer: Peer, ttl: Duration) -> Self {
         Self {
             peer,
             next: AtomicU64::new(1),
+            ttl,
         }
     }
 }
@@ -59,11 +65,7 @@ impl Authenticator for LocalAuth {
                 .next
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| ErrorCode::InternalError)?;
-            Ok(AuthContext::new(
-                evidence.0,
-                id,
-                Instant::now() + SESSION_TTL,
-            ))
+            Ok(AuthContext::new(evidence.0, id, Instant::now() + self.ttl))
         })
     }
 
@@ -134,8 +136,15 @@ pub(crate) trait HostBackend: Send {
         Duration::from_secs(30)
     }
 
-    fn traffic_tick(&mut self) -> Call<'_, Result<(), ErrorCode>> {
-        Box::pin(async { Ok(()) })
+    fn prepare_traffic_tick(&mut self) -> Call<'_, Option<PreparedTrafficTick>> {
+        Box::pin(async { None })
+    }
+
+    fn complete_traffic_tick(
+        &mut self,
+        _completed: CompletedTrafficTick,
+    ) -> Result<bool, ErrorCode> {
+        Ok(false)
     }
 
     fn decode_probe_nodes(&self, _request: Value) -> Result<Vec<u64>, ErrorCode> {
@@ -209,6 +218,7 @@ pub struct Gateway {
     auth: Arc<dyn Authenticator>,
     state: Mutex<State>,
     events: broadcast::Sender<Arc<AppEvent>>,
+    blocking: BlockingTracker,
 }
 
 impl Gateway {
@@ -233,7 +243,28 @@ impl Gateway {
                 ipc_confirmation,
             }),
             events: broadcast::channel(EVENT_LIMIT).0,
+            blocking: BlockingTracker::default(),
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn blocking_tracker(&self) -> &BlockingTracker {
+        &self.blocking
+    }
+
+    pub(crate) fn cancel_background_work(&self) {
+        self.blocking.cancel();
+    }
+
+    pub(crate) async fn drain_blocking_work(&self, deadline: Instant) -> Result<(), ErrorCode> {
+        if tokio::time::timeout_at(deadline.into(), self.blocking.wait_idle())
+            .await
+            .is_err()
+        {
+            self.blocking.wait_idle().await;
+            return Err(ErrorCode::DeadlineUnknown);
+        }
+        Ok(())
     }
 
     pub(crate) async fn uses_ipc_confirmation(&self) -> bool {
@@ -256,8 +287,20 @@ impl Gateway {
     }
 
     pub(crate) async fn traffic_tick(&self) -> Result<(), ErrorCode> {
+        let prepared = {
+            let mut state = self.state.lock().await;
+            let prepared = state.host.prepare_traffic_tick().await;
+            for event in state.host.drain_events() {
+                let _ = self.events.send(Arc::new(event));
+            }
+            prepared
+        };
+        let Some(prepared) = prepared else {
+            return Ok(());
+        };
+        let completed = prepared.sample().await;
         let mut state = self.state.lock().await;
-        let result = state.host.traffic_tick().await;
+        let result = state.host.complete_traffic_tick(completed).map(|_| ());
         for event in state.host.drain_events() {
             let _ = self.events.send(Arc::new(event));
         }
@@ -277,7 +320,7 @@ impl Gateway {
             for node in batch.batch_ids() {
                 probed.insert(node);
             }
-            let completed = batch.run().await;
+            let completed = batch.run_tracked(&self.blocking).await;
             let mut state = self.state.lock().await;
             let _ = state.host.complete_probe_batch(completed, true).await;
             for event in state.host.drain_events() {
@@ -304,7 +347,7 @@ impl Gateway {
         let Some(pending) = pending else {
             return;
         };
-        let result = pending.download().await;
+        let result = pending.download_tracked(&self.blocking).await;
         let mut state = self.state.lock().await;
         let reply = match result {
             Ok(downloaded) => state.host.complete_subscription_download(downloaded).await,
@@ -582,7 +625,7 @@ impl Gateway {
             Prep::Reply(reply) => return reply,
             Prep::Pending { id, hash, pending } => (id, hash, pending),
         };
-        let downloaded = pending.download().await;
+        let downloaded = pending.download_tracked(&self.blocking).await;
         let mut state = self.state.lock().await;
         let reply = match downloaded {
             Ok(downloaded) => state.host.complete_subscription_download(downloaded).await,
@@ -664,7 +707,7 @@ impl Gateway {
             for node in batch.batch_ids() {
                 probed.insert(node);
             }
-            let completed = batch.run().await;
+            let completed = batch.run_tracked(&self.blocking).await;
             let mut state = self.state.lock().await;
             let stamp = state.host.stamp();
             match state.host.complete_probe_batch(completed, true).await {
