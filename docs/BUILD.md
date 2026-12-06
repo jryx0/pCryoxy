@@ -22,7 +22,7 @@
 
 从仓库根目录执行 `pwsh -NoProfile -File tools/check-all.ps1`（Windows）或 `sh tools/check-all`（跨平台入口）。两者在任何 Cargo 步骤之前检查当前工作树的本地前端依赖；缺失时非零退出，既不跳过构建，也不安装、下载或创建 `node_modules`。先取得授权，再在该工作树根目录执行 `corepack pnpm install --frozen-lockfile --offline`；验证下载数为 0 后，重跑统一门禁。
 
-Windows `secure-store` 的 Credential Manager 测试在系统 API 返回的当前用户 LocalAppData 下共用 `pCryoxy-tests\pc03-native-fixture.lock`；工作树、进程、Cargo 输出目录和 `LOCALAPPDATA` 环境变量都不改变锁位置。各测试进程在首次访问本机夹具前取排他文件锁，持至进程退出，由操作系统释放。进程内仍可并行运行常规夹具；整前缀枚举和清理使用进程内写锁。跨进程测试的派生子进程由等待它的父进程持锁覆盖，不重复取锁；父测试发生 panic 并展开栈时，会先终止并等待尚未退出的并发子进程，再清理前缀。
+Windows `secure-store` 的 Credential Manager 测试在系统 API 返回的当前用户 LocalAppData 下共用 `pCryoxy-tests\pc03-native-fixture.lock`；工作树、进程、Cargo 输出目录和 `LOCALAPPDATA` 环境变量都不改变锁位置。各测试进程在首次访问本机夹具前取排他文件锁，持至进程退出，由操作系统释放。进程内仍可并行运行常规夹具；整前缀枚举和清理使用进程内写锁。跨进程测试的派生子进程由等待它的父进程持锁覆盖，不重复取锁；各参与进程依次创建及清理凭据，vault 提交仍并发。父测试发生 panic 并展开栈时，会先终止并等待尚未退出的并发子进程，再清理前缀。
 
 锁路径及祖先拒绝重解析点，锁文件必须为普通单链接文件。不删除锁文件、不抢锁、无需管理员权限。此锁只协调测试夹具，不参与生产凭据读写；WSL/Linux 测试使用各自的文件夹具，不访问 Windows 凭据存储。切换前先等待旧版 Windows 测试退出，使用各工作树局部锁的旧版不参与新锁协调。
 

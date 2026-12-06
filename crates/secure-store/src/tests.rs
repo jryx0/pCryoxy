@@ -601,6 +601,13 @@ fn concurrent_distinct_provisioning_preserves_all_live_keys() {
 
 struct FixtureChild(Child);
 
+impl FixtureChild {
+    fn send(&mut self, signal: &[u8]) {
+        use std::io::Write;
+        self.0.stdin.as_mut().unwrap().write_all(signal).unwrap();
+    }
+}
+
 impl Drop for FixtureChild {
     fn drop(&mut self) {
         if !self.0.try_wait().is_ok_and(|status| status.is_some()) {
@@ -610,16 +617,39 @@ impl Drop for FixtureChild {
     }
 }
 
+fn cross_process_fixtures() -> Vec<Fixture<()>> {
+    (0..8)
+        .map(|_| Fixture::new_under_fixture_guard(TEST_CREDENTIAL_PREFIX))
+        .collect()
+}
+
+fn expect_fixture_child_marker(stdout: &mut impl io::BufRead, marker: &str) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(
+            stdout.read_line(&mut line).unwrap(),
+            0,
+            "child exited before {marker}"
+        );
+        if line.trim() == marker {
+            return;
+        }
+    }
+}
+
 #[test]
 fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::BufReader;
     use std::process::Stdio;
     let _prefix_guard = TestCredentialPrefixGuard::new(TEST_CREDENTIAL_PREFIX);
     let fixture = Fixture::new_under_fixture_guard(TEST_CREDENTIAL_PREFIX);
     let mut vault = fixture.vault();
     let id = vault.put(&vec![81; 4097]).unwrap();
     let version = vault.commit_staged().unwrap();
-    // On unwind the children are stopped and reaped before prefix cleanup.
+    let local_fixtures = cross_process_fixtures();
+    // Reap children before prefix cleanup on unwind. Provision and delete keys
+    // one process at a time, but let the vault commit phases overlap.
     let mut children = Vec::new();
     for _ in 0..3 {
         let mut child = FixtureChild(
@@ -636,25 +666,15 @@ fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
                 .unwrap(),
         );
         let mut stdout = BufReader::new(child.0.stdout.take().unwrap());
-        loop {
-            let mut line = String::new();
-            assert_ne!(
-                stdout.read_line(&mut line).unwrap(),
-                0,
-                "child exited before ready"
-            );
-            if line.trim() == "pc03-process-ready" {
-                break;
-            }
-        }
+        child.send(b"prepare\n");
+        expect_fixture_child_marker(&mut stdout, "pc03-process-ready");
         children.push((child, stdout));
     }
     for (child, _) in &mut children {
-        child.0.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        child.send(b"go\n");
     }
     let work = (|| {
-        for _ in 0..8 {
-            let local = Fixture::new_under_fixture_guard(TEST_CREDENTIAL_PREFIX);
+        for local in &local_fixtures {
             let mut candidate = local.vault();
             let entry = candidate.put(&vec![81; 4097])?;
             let committed = candidate.commit_staged()?;
@@ -664,19 +684,16 @@ fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
         }
         Ok::<(), StoreError>(())
     })();
-    let outcomes: Vec<_> = children
-        .into_iter()
-        .map(|(mut child, mut stdout)| {
-            let mut text = String::new();
-            stdout.read_to_string(&mut text).unwrap();
-            (child.0.wait().unwrap(), text)
-        })
-        .collect();
-    assert_eq!(work, Ok(()));
-    for (status, text) in outcomes {
-        assert!(status.success(), "child status: {status}");
-        assert!(text.contains("pc03-process-verified"));
+    for (_, stdout) in &mut children {
+        expect_fixture_child_marker(stdout, "pc03-process-verified");
     }
+    for (mut child, mut stdout) in children {
+        child.send(b"cleanup\n");
+        io::copy(&mut stdout, &mut io::sink()).unwrap();
+        let status = child.0.wait().unwrap();
+        assert!(status.success(), "child status: {status}");
+    }
+    assert_eq!(work, Ok(()));
     let reopened = Vault::reopen(Windows::open(&fixture.root).unwrap(), version).unwrap();
     assert!(reopened.with_secret(id, |s| s == vec![81; 4097]).unwrap());
 }
@@ -687,13 +704,17 @@ fn concurrent_process_child() {
     use std::io::Write;
     // The parent holds both the process lock and the prefix guard while it waits.
     // Taking the process lock here would deadlock the parent and child.
+    let expect_signal = |expected| {
+        let mut signal = String::new();
+        std::io::stdin().read_line(&mut signal).unwrap();
+        assert_eq!(signal, expected);
+    };
+    expect_signal("prepare\n");
+    let fixtures = cross_process_fixtures();
     println!("pc03-process-ready");
     std::io::stdout().flush().unwrap();
-    let mut signal = String::new();
-    std::io::stdin().read_line(&mut signal).unwrap();
-    assert_eq!(signal, "go\n");
-    for _ in 0..8 {
-        let fixture = Fixture::new_under_fixture_guard(TEST_CREDENTIAL_PREFIX);
+    expect_signal("go\n");
+    for fixture in &fixtures {
         let mut vault = fixture.vault();
         let id = vault.put(&vec![81; 4097]).unwrap();
         let version = vault.commit_staged().unwrap();
@@ -702,6 +723,8 @@ fn concurrent_process_child() {
         assert!(reopened.with_secret(id, |s| s == vec![81; 4097]).unwrap());
     }
     println!("pc03-process-verified");
+    std::io::stdout().flush().unwrap();
+    expect_signal("cleanup\n");
 }
 
 #[test]
