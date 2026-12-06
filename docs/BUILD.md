@@ -18,6 +18,14 @@
 
 工具链从官方渠道安装到 `~/.agent-tools/`。仓库不提交工具二进制、凭据、签名证书或 Android 本地配置。
 
+## 统一门禁与本机夹具锁
+
+从仓库根目录执行 `pwsh -NoProfile -File tools/check-all.ps1`（Windows）或 `./tools/check-all`（跨平台入口）。两者在任何 Cargo 步骤之前检查当前工作树的本地前端依赖；缺失时非零退出，既不跳过构建，也不安装、下载或创建 `node_modules`。先取得授权，再在该工作树根目录执行 `corepack pnpm install --frozen-lockfile --offline`；验证下载数为 0 后，重跑统一门禁。
+
+Windows `secure-store` 的 Credential Manager 测试在系统 API 返回的当前用户 LocalAppData 下共用 `pCryoxy-tests\pc03-native-fixture.lock`，不随工作树、进程或 Cargo 输出目录改变。常规夹具取共享锁，清理凭据条目时取排他锁；派生子进程由等待它的父进程持锁覆盖，不重复取锁。锁路径及祖先拒绝重解析点，锁文件不删除、不抢占、无需管理员权限。此锁只协调测试前缀条目，不参与生产凭据读写；WSL/Linux 测试使用各自的文件夹具，不访问 Windows 凭据存储。
+
+Windows 跨工作树锁探针（不访问任何凭据）：在两棵树各自编译后，分别设置 `PC03_FIXTURE_LOCK_MODE`（`shared` 或 `exclusive`）和 `PC03_FIXTURE_LOCK_SECONDS`（持有秒数），直接运行各自的 `secure-store` 测试二进制，参数为 `--exact tests::native_fixture_lock_probe --ignored --nocapture`。`wait`、`acquire`、`release` 行记录 Unix 纪元毫秒时间戳，可区分阻塞和同时持锁。
+
 ## Windows
 
 ### PC-12a locked Geo base (offline)

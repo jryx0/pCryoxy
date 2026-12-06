@@ -14,6 +14,25 @@ esac
 
 cd "$root"
 
+frontend_missing() {
+    echo "缺少本工作树的前端依赖：$1。先取得授权再执行 corepack pnpm install --frozen-lockfile --offline。若缺少 Node.js，也须先取得工具准备授权。" >&2
+    exit 1
+}
+
+for tool in pnpm tsc vite; do
+    entry="node_modules/.bin/$tool"
+    if [ ! -f "$entry" ] || [ ! -x "$entry" ]; then
+        frontend_missing "$entry"
+    fi
+done
+for package in pnpm typescript vite vite-plugin-solid solid-js; do
+    entry="node_modules/$package/package.json"
+    if [ ! -f "$entry" ]; then
+        frontend_missing "$entry"
+    fi
+done
+command -v node >/dev/null 2>&1 || frontend_missing node
+
 echo "[1/6] Checking Rust formatting..."
 cargo fmt --all -- --check
 
@@ -30,10 +49,8 @@ cargo test --workspace --exclude pcryoxy-app --locked --offline
 echo "[4/6] Verifying generated TypeScript DTO contract (zero drift)..."
 cargo run --locked --offline -p plugin-sdk --example generate_types --features typescript -- --check ui/src/api/generated.ts
 
-if [ -x "$root/node_modules/.bin/pnpm" ]; then
-    echo "[5/6] Running frontend typecheck and Vite build..."
-    "$root/node_modules/.bin/pnpm" run build
-fi
+echo "[5/6] Running frontend typecheck and Vite build..."
+"$root/node_modules/.bin/pnpm" run build
 
 if [ -n "${PROTOC:-}" ] && [ -x "${PROTOC}" ]; then
     echo "[6/6] Verifying Protobuf descriptor and RPC lock..."

@@ -1,35 +1,180 @@
 use super::*;
 use crate::windows::Windows;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 
 const TEST_CREDENTIAL_PREFIX: &str = "pCryoxy/pc03-test/";
 
-// W4 reproduced transient and persistent 1168 results during concurrent
-// create/delete operations. Product calls serialize CredRead/Write/Delete in
-// process and retry read-back up to five times at 25 ms intervals. The fixture
-// lock excludes other test processes for the whole case; NativeFixture operations
-// do not take it, so their create/delete calls still contend on the product lock.
-// Cross-process mutation is not serialized by this mutex: root creation is
-// exclusive per vault, normal opens are read-only, and confirmed orphan cleanup
-// requires quiescent same-user clients. The cross-process fixture test exercises
-// independent roots, not an unsynchronized write/delete race.
-fn native_fixture_guard(deleting: bool) -> std::fs::File {
-    let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
-    std::fs::create_dir_all(&target).unwrap();
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
+const NATIVE_FIXTURE_LOCK: &str = "pc03-native-fixture.lock";
+
+fn local_app_data() -> io::Result<PathBuf> {
+    use windows_sys::Win32::Foundation::MAX_PATH;
+
+    const CSIDL_LOCAL_APPDATA: i32 = 0x001c;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetFolderPathW(
+            window: *mut std::ffi::c_void,
+            folder: i32,
+            token: *mut std::ffi::c_void,
+            flags: u32,
+            path: *mut u16,
+        ) -> i32;
+    }
+
+    // Resolve the current user's known folder, not a process-specific environment variable.
+    let mut path = [0; MAX_PATH as usize];
+    let result = unsafe {
+        SHGetFolderPathW(
+            std::ptr::null_mut(),
+            CSIDL_LOCAL_APPDATA,
+            std::ptr::null_mut(),
+            0,
+            path.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::other(format!(
+            "LocalAppData HRESULT {result:#x}"
+        )));
+    }
+    let end = path.iter().position(|&unit| unit == 0).unwrap();
+    Ok(std::ffi::OsString::from_wide(&path[..end]).into())
+}
+
+struct NativeFixtureGuard {
+    file: File,
+    _directories: Vec<File>,
+}
+
+fn checked_fixture_handle(file: File, directory: bool) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        || (!directory && info.nNumberOfLinks != 1)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe native fixture lock path",
+        ));
+    }
+    Ok(file)
+}
+
+fn open_native_fixture_lock(directory: &Path) -> io::Result<NativeFixtureGuard> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    if !directory.is_absolute()
+        || !matches!(directory.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || directory
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "native fixture lock requires a local absolute path",
+        ));
+    }
+
+    // Pin each checked ancestor without delete sharing before opening its child.
+    let ancestors: Vec<_> = directory.ancestors().collect();
+    let mut directories = Vec::with_capacity(ancestors.len());
+    for &path in ancestors.iter().rev() {
+        if path == directory {
+            match std::fs::create_dir(path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
+        }
+        let handle = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        directories.push(checked_fixture_handle(handle, true)?);
+    }
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(target.join("pc03-native-fixture.lock"))
-        .unwrap();
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(directory.join(NATIVE_FIXTURE_LOCK))?;
+    Ok(NativeFixtureGuard {
+        file: checked_fixture_handle(file, false)?,
+        _directories: directories,
+    })
+}
+
+// W4 reproduced transient and persistent 1168s during concurrent create/delete.
+// The fixture lock covers the whole case and excludes prefix-wide cleanup, but
+// calls inside a test still contend on the in-process product lock. The native
+// cross-process test exercises independent roots, not unsynchronized deletes.
+fn native_fixture_guard(deleting: bool) -> NativeFixtureGuard {
+    let directory = local_app_data().expect("resolve LocalAppData for test fixture lock");
+    let guard = open_native_fixture_lock(&directory.join("pCryoxy-tests"))
+        .expect("open safe native fixture lock");
     if deleting {
-        file.lock().unwrap();
+        guard.file.lock().unwrap();
     } else {
-        file.lock_shared().unwrap();
+        guard.file.lock_shared().unwrap();
     }
-    file
+    guard
+}
+
+#[test]
+#[ignore = "manual cross-worktree lock probe; does not access credentials"]
+fn native_fixture_lock_probe() {
+    use std::io::Write;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let mode = std::env::var("PC03_FIXTURE_LOCK_MODE").expect("probe mode");
+    if mode == "reject-path" {
+        let path = std::env::var_os("PC03_FIXTURE_LOCK_REJECT_ROOT").expect("unsafe probe path");
+        let error = open_native_fixture_lock(Path::new(&path))
+            .err()
+            .expect("unsafe lock path accepted");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        println!("pc03-lock rejected ({error})");
+        return;
+    }
+    let exclusive = match mode.as_str() {
+        "shared" => false,
+        "exclusive" => true,
+        _ => panic!("expected shared, exclusive or reject-path"),
+    };
+    let seconds = std::env::var("PC03_FIXTURE_LOCK_SECONDS")
+        .expect("hold duration in seconds")
+        .parse()
+        .unwrap();
+    let event = |action| {
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        println!("pc03-lock {action} {mode} {}", time.as_millis());
+        io::stdout().flush().unwrap();
+    };
+    event("wait");
+    let guard = native_fixture_guard(exclusive);
+    event("acquire");
+    std::thread::sleep(Duration::from_secs(seconds));
+    event("release");
+    drop(guard);
 }
 
 fn cleanup_test_credential_prefix(prefix: &str) {
@@ -107,7 +252,7 @@ fn assert_test_credential_prefix_empty_locked(prefix: &str) {
 }
 
 struct TestCredentialPrefixGuard {
-    _lock: std::fs::File,
+    _lock: NativeFixtureGuard,
     prefix: &'static str,
 }
 
@@ -144,7 +289,7 @@ struct Fixture {
     root: PathBuf,
     prefix: String,
     backend: Option<Windows>,
-    _fixture_guard: Option<std::fs::File>,
+    _fixture_guard: Option<NativeFixtureGuard>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -156,7 +301,7 @@ impl Fixture {
     fn new_during_exclusive_test(prefix: &str) -> Self {
         Self::new_with_guard(prefix, None)
     }
-    fn new_with_guard(prefix: &str, fixture_guard: Option<std::fs::File>) -> Self {
+    fn new_with_guard(prefix: &str, fixture_guard: Option<NativeFixtureGuard>) -> Self {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).unwrap();
         let root = std::env::current_dir()
@@ -496,6 +641,8 @@ fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
 #[ignore = "spawned and joined by the cross-process parent"]
 fn concurrent_process_child() {
     use std::io::Write;
+    // The parent holds the exclusive prefix guard until all children exit.
+    // Taking another guard here would block the very child it waits for.
     println!("pc03-process-ready");
     std::io::stdout().flush().unwrap();
     let mut signal = String::new();
@@ -567,6 +714,7 @@ fn actual_windows_large_secret_restart_hmac_and_staging() {
 #[test]
 #[ignore = "spawned with isolated assets by the restart test"]
 fn restart_child() {
+    // The parent keeps its fixture (and shared guard) alive while waiting.
     let root = std::env::var_os("PC03_TEST_ROOT").expect("parent-created test root");
     let text = std::env::var("PC03_TEST_VERSION").unwrap();
     let mut version = [0u8; 16];

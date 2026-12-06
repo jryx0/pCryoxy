@@ -10,12 +10,6 @@ if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $agentTools "runtimes\
 if (-not $env:JAVA_HOME) { $env:JAVA_HOME = Join-Path $agentTools "runtimes\jdk-21" }
 $env:RUSTUP_AUTO_INSTALL = "0"
 
-foreach ($required in @($env:CARGO_HOME, $env:RUSTUP_HOME)) {
-  if (-not (Test-Path $required)) {
-    throw "Required Rust toolchain directory missing: $required"
-  }
-}
-
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $localBin = Join-Path $repo "node_modules\.bin"
 $agentBin = Join-Path $agentTools "bin"
@@ -36,6 +30,32 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
       $env:PATH = "$dir;$env:PATH"
       break
     }
+  }
+}
+
+function Stop-MissingFrontend([string]$Missing) {
+  [Console]::Error.WriteLine("缺少本工作树的前端依赖：$Missing。先取得授权再执行 corepack pnpm install --frozen-lockfile --offline。若缺少 Node.js，也须先取得工具准备授权。")
+  exit 1
+}
+
+$pnpmCmd = Join-Path $localBin "pnpm.cmd"
+foreach ($tool in @("pnpm", "tsc", "vite")) {
+  $dependency = "node_modules\.bin\$tool.cmd"
+  if (-not (Test-Path -LiteralPath (Join-Path $repo $dependency) -PathType Leaf)) {
+    Stop-MissingFrontend $dependency
+  }
+}
+foreach ($package in @("pnpm", "typescript", "vite", "vite-plugin-solid", "solid-js")) {
+  $dependency = "node_modules\$package\package.json"
+  if (-not (Test-Path -LiteralPath (Join-Path $repo $dependency) -PathType Leaf)) {
+    Stop-MissingFrontend $dependency
+  }
+}
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Stop-MissingFrontend "node" }
+
+foreach ($required in @($env:CARGO_HOME, $env:RUSTUP_HOME)) {
+  if (-not (Test-Path $required)) {
+    throw "Required Rust toolchain directory missing: $required"
   }
 }
 
@@ -72,11 +92,6 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "TypeScript DTO drift check failed: $LASTEXITCODE" }
 
   Write-Host "[3/7] Running frontend typecheck (including tests/contracts) and Vite build..."
-  $pnpmCmd = Join-Path $localBin "pnpm.cmd"
-  if (-not (Test-Path $pnpmCmd)) {
-    corepack pnpm install --frozen-lockfile --prefer-offline
-    if ($LASTEXITCODE -ne 0) { throw "pnpm install failed: $LASTEXITCODE" }
-  }
   & $pnpmCmd run build
   if ($LASTEXITCODE -ne 0) { throw "Frontend typecheck/build failed: $LASTEXITCODE" }
 
