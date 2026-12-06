@@ -4,7 +4,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::process::Command;
+use std::process::{Child, Command};
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const TEST_CREDENTIAL_PREFIX: &str = "pCryoxy/pc03-test/";
 
@@ -45,7 +46,7 @@ fn local_app_data() -> io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_wide(&path[..end]).into())
 }
 
-struct NativeFixtureGuard {
+struct NativeFixtureLock {
     file: File,
     _directories: Vec<File>,
 }
@@ -72,7 +73,7 @@ fn checked_fixture_handle(file: File, directory: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn open_native_fixture_lock(directory: &Path) -> io::Result<NativeFixtureGuard> {
+fn open_native_fixture_lock(directory: &Path) -> io::Result<NativeFixtureLock> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -117,26 +118,42 @@ fn open_native_fixture_lock(directory: &Path) -> io::Result<NativeFixtureGuard> 
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(directory.join(NATIVE_FIXTURE_LOCK))?;
-    Ok(NativeFixtureGuard {
+    Ok(NativeFixtureLock {
         file: checked_fixture_handle(file, false)?,
         _directories: directories,
     })
 }
 
-// W4 reproduced transient and persistent 1168s during concurrent create/delete.
-// The fixture lock covers the whole case and excludes prefix-wide cleanup, but
-// calls inside a test still contend on the in-process product lock. The native
-// cross-process test exercises independent roots, not unsynchronized deletes.
-fn native_fixture_guard(deleting: bool) -> NativeFixtureGuard {
-    let directory = local_app_data().expect("resolve LocalAppData for test fixture lock");
-    let guard = open_native_fixture_lock(&directory.join("pCryoxy-tests"))
-        .expect("open safe native fixture lock");
-    if deleting {
-        guard.file.lock().unwrap();
-    } else {
-        guard.file.lock_shared().unwrap();
-    }
-    guard
+static NATIVE_FIXTURE_PROCESS_LOCK: OnceLock<NativeFixtureLock> = OnceLock::new();
+static NATIVE_FIXTURE_TEST_LOCK: RwLock<()> = RwLock::new(());
+
+fn lock_native_fixture_process() {
+    // The Credential Manager mutex only coordinates threads. Retain the file lock
+    // and its checked ancestor handles until Windows closes them on process exit.
+    NATIVE_FIXTURE_PROCESS_LOCK.get_or_init(|| {
+        let directory = local_app_data().expect("resolve LocalAppData for test fixture lock");
+        let lock = open_native_fixture_lock(&directory.join("pCryoxy-tests"))
+            .expect("open safe native fixture lock");
+        lock.file
+            .lock()
+            .expect("lock native fixtures for this process");
+        lock
+    });
+}
+
+fn native_fixture_read_guard() -> RwLockReadGuard<'static, ()> {
+    lock_native_fixture_process();
+    NATIVE_FIXTURE_TEST_LOCK
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn native_fixture_write_guard() -> RwLockWriteGuard<'static, ()> {
+    lock_native_fixture_process();
+    // The lock protects no data that needs recovery after a test panic.
+    NATIVE_FIXTURE_TEST_LOCK
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 #[test]
@@ -155,31 +172,41 @@ fn native_fixture_lock_probe() {
         println!("pc03-lock rejected ({error})");
         return;
     }
-    let exclusive = match mode.as_str() {
-        "shared" => false,
-        "exclusive" => true,
-        _ => panic!("expected shared, exclusive or reject-path"),
+    let event = |action, owner| {
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        println!("pc03-lock {action} {owner} {}", time.as_millis());
+        io::stdout().flush().unwrap();
     };
+    if mode == "local-shared" {
+        std::thread::scope(|scope| {
+            let _first = native_fixture_read_guard();
+            event("acquire", "reader-a");
+            scope
+                .spawn(|| {
+                    let _second = native_fixture_read_guard();
+                    event("acquire", "reader-b");
+                    std::thread::sleep(Duration::from_millis(50));
+                    event("release", "reader-b");
+                })
+                .join()
+                .unwrap();
+            event("release", "reader-a");
+        });
+        return;
+    }
+    assert_eq!(
+        mode, "exclusive",
+        "expected exclusive, local-shared or reject-path"
+    );
     let seconds = std::env::var("PC03_FIXTURE_LOCK_SECONDS")
         .expect("hold duration in seconds")
         .parse()
         .unwrap();
-    let event = |action| {
-        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        println!("pc03-lock {action} {mode} {}", time.as_millis());
-        io::stdout().flush().unwrap();
-    };
-    event("wait");
-    let guard = native_fixture_guard(exclusive);
-    event("acquire");
+    event("wait", "exclusive");
+    lock_native_fixture_process();
+    event("acquire", "exclusive");
     std::thread::sleep(Duration::from_secs(seconds));
-    event("release");
-    drop(guard);
-}
-
-fn cleanup_test_credential_prefix(prefix: &str) {
-    let _guard = native_fixture_guard(true);
-    cleanup_test_credential_prefix_locked(prefix);
+    event("exit", "exclusive");
 }
 
 fn test_credential_targets(prefix: &str) -> Vec<Vec<u16>> {
@@ -252,13 +279,13 @@ fn assert_test_credential_prefix_empty_locked(prefix: &str) {
 }
 
 struct TestCredentialPrefixGuard {
-    _lock: NativeFixtureGuard,
+    _lock: RwLockWriteGuard<'static, ()>,
     prefix: &'static str,
 }
 
 impl TestCredentialPrefixGuard {
     fn new(prefix: &'static str) -> Self {
-        let lock = native_fixture_guard(true);
+        let lock = native_fixture_write_guard();
         cleanup_test_credential_prefix_locked(prefix);
         assert_test_credential_prefix_empty_locked(prefix);
         Self {
@@ -285,23 +312,25 @@ impl Drop for TestCredentialPrefixGuard {
     }
 }
 
-struct Fixture {
+struct Fixture<Guard = RwLockReadGuard<'static, ()>> {
     root: PathBuf,
     prefix: String,
     backend: Option<Windows>,
-    _fixture_guard: Option<NativeFixtureGuard>,
+    _fixture_guard: Guard,
 }
 impl Fixture {
     fn new() -> Self {
-        Self::new_with_prefix(TEST_CREDENTIAL_PREFIX)
+        Self::new_with_guard(TEST_CREDENTIAL_PREFIX, native_fixture_read_guard())
     }
-    fn new_with_prefix(prefix: &str) -> Self {
-        Self::new_with_guard(prefix, Some(native_fixture_guard(false)))
+}
+impl Fixture<()> {
+    // The caller or the spawning test already holds the fixture guard.
+    fn new_under_fixture_guard(prefix: &str) -> Self {
+        Self::new_with_guard(prefix, ())
     }
-    fn new_during_exclusive_test(prefix: &str) -> Self {
-        Self::new_with_guard(prefix, None)
-    }
-    fn new_with_guard(prefix: &str, fixture_guard: Option<NativeFixtureGuard>) -> Self {
+}
+impl<Guard> Fixture<Guard> {
+    fn new_with_guard(prefix: &str, fixture_guard: Guard) -> Self {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).unwrap();
         let root = std::env::current_dir()
@@ -319,7 +348,7 @@ impl Fixture {
         Vault::empty(Windows::open_test_with_prefix(&self.root, &self.prefix).unwrap())
     }
 }
-impl Drop for Fixture {
+impl<Guard> Drop for Fixture<Guard> {
     fn drop(&mut self) {
         let key_cleanup = if let Some(backend) = self.backend.take() {
             let result = backend.remove_test_key();
@@ -349,7 +378,7 @@ impl Drop for Fixture {
 #[test]
 fn native_create_delete_distinct_targets_keep_new_credentials() {
     use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
-    let _test_guard = native_fixture_guard(true);
+    let _test_guard = native_fixture_write_guard();
     cleanup_test_credential_prefix_locked("pCryoxy/pc03-w4-native/");
     struct NativeFixture(Vec<u16>, std::sync::atomic::AtomicBool);
     impl NativeFixture {
@@ -549,6 +578,8 @@ fn native_create_delete_distinct_targets_keep_new_credentials() {
 
 #[test]
 fn concurrent_distinct_provisioning_preserves_all_live_keys() {
+    // Retain the read guard here rather than moving it in the returned fixtures.
+    let _guard = native_fixture_read_guard();
     for round in 0..8 {
         let barrier = std::sync::Barrier::new(8);
         let fixtures: Vec<_> = std::thread::scope(|scope| {
@@ -556,7 +587,7 @@ fn concurrent_distinct_provisioning_preserves_all_live_keys() {
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        Fixture::new()
+                        Fixture::new_under_fixture_guard(TEST_CREDENTIAL_PREFIX)
                     })
                 })
                 .collect();
@@ -568,30 +599,43 @@ fn concurrent_distinct_provisioning_preserves_all_live_keys() {
     }
 }
 
+struct FixtureChild(Child);
+
+impl Drop for FixtureChild {
+    fn drop(&mut self) {
+        if !self.0.try_wait().is_ok_and(|status| status.is_some()) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 #[test]
 fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::Stdio;
     let _prefix_guard = TestCredentialPrefixGuard::new(TEST_CREDENTIAL_PREFIX);
-    let fixture = Fixture::new_during_exclusive_test(TEST_CREDENTIAL_PREFIX);
+    let fixture = Fixture::new_under_fixture_guard(TEST_CREDENTIAL_PREFIX);
     let mut vault = fixture.vault();
     let id = vault.put(&vec![81; 4097]).unwrap();
     let version = vault.commit_staged().unwrap();
+    // On unwind the children are stopped and reaped before prefix cleanup.
     let mut children = Vec::new();
     for _ in 0..3 {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::concurrent_process_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut child = FixtureChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::concurrent_process_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdout = BufReader::new(child.0.stdout.take().unwrap());
         loop {
             let mut line = String::new();
             assert_ne!(
@@ -606,11 +650,11 @@ fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
         children.push((child, stdout));
     }
     for (child, _) in &mut children {
-        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        child.0.stdin.take().unwrap().write_all(b"go\n").unwrap();
     }
     let work = (|| {
         for _ in 0..8 {
-            let local = Fixture::new_during_exclusive_test(TEST_CREDENTIAL_PREFIX);
+            let local = Fixture::new_under_fixture_guard(TEST_CREDENTIAL_PREFIX);
             let mut candidate = local.vault();
             let entry = candidate.put(&vec![81; 4097])?;
             let committed = candidate.commit_staged()?;
@@ -622,10 +666,10 @@ fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
     })();
     let outcomes: Vec<_> = children
         .into_iter()
-        .map(|(child, mut stdout)| {
+        .map(|(mut child, mut stdout)| {
             let mut text = String::new();
             stdout.read_to_string(&mut text).unwrap();
-            (child.wait_with_output().unwrap().status, text)
+            (child.0.wait().unwrap(), text)
         })
         .collect();
     assert_eq!(work, Ok(()));
@@ -641,15 +685,15 @@ fn actual_cross_process_provisioning_and_commits_survive_test_cleanup() {
 #[ignore = "spawned and joined by the cross-process parent"]
 fn concurrent_process_child() {
     use std::io::Write;
-    // The parent holds the exclusive prefix guard until all children exit.
-    // Taking another guard here would block the very child it waits for.
+    // The parent holds both the process lock and the prefix guard while it waits.
+    // Taking the process lock here would deadlock the parent and child.
     println!("pc03-process-ready");
     std::io::stdout().flush().unwrap();
     let mut signal = String::new();
     std::io::stdin().read_line(&mut signal).unwrap();
     assert_eq!(signal, "go\n");
     for _ in 0..8 {
-        let fixture = Fixture::new_during_exclusive_test(TEST_CREDENTIAL_PREFIX);
+        let fixture = Fixture::new_under_fixture_guard(TEST_CREDENTIAL_PREFIX);
         let mut vault = fixture.vault();
         let id = vault.put(&vec![81; 4097]).unwrap();
         let version = vault.commit_staged().unwrap();
@@ -714,7 +758,7 @@ fn actual_windows_large_secret_restart_hmac_and_staging() {
 #[test]
 #[ignore = "spawned with isolated assets by the restart test"]
 fn restart_child() {
-    // The parent keeps its fixture (and shared guard) alive while waiting.
+    // This read-only child uses the fixture protected by the waiting parent.
     let root = std::env::var_os("PC03_TEST_ROOT").expect("parent-created test root");
     let text = std::env::var("PC03_TEST_VERSION").unwrap();
     let mut version = [0u8; 16];
@@ -1065,9 +1109,9 @@ fn failed_initialization_rolls_back_written_master_and_marker() {
 #[test]
 fn orphan_master_key_cleanup_requires_confirmation_and_exact_diagnosis() {
     const PREFIX: &str = "pCryoxy/pc03-test-orphan/";
-    cleanup_test_credential_prefix(PREFIX);
-    let active = Fixture::new_with_prefix(PREFIX);
-    let mut orphan = Fixture::new_with_prefix(PREFIX);
+    let _prefix_guard = TestCredentialPrefixGuard::new(PREFIX);
+    let active = Fixture::new_under_fixture_guard(PREFIX);
+    let mut orphan = Fixture::new_under_fixture_guard(PREFIX);
     let both_roots = [active.root.clone(), orphan.root.clone()];
     assert!(crate::windows::diagnose_orphan_master_keys_with_prefix(&[], PREFIX).is_err());
     assert!(
@@ -1874,6 +1918,7 @@ fn w5_cleanup_owned(id: &str, account: &str) -> Vec<W5Check> {
 #[test]
 #[ignore = "W5 only; invoked explicitly by run-xacct.ps1"]
 fn w5_write_own() {
+    let _guard = native_fixture_write_guard();
     let id = w5_required_env("PC03_W5_ID");
     let account = w5_required_env("PC03_W5_ACCOUNT");
     let action = w5_required_env("PC03_W5_ACTION");
@@ -1905,6 +1950,7 @@ fn w5_write_own() {
 #[test]
 #[ignore = "W5 only; invoked explicitly by run-xacct.ps1"]
 fn w5_read_foreign() {
+    let _guard = native_fixture_write_guard();
     let id = w5_required_env("PC03_W5_ID");
     let current_account = w5_required_env("PC03_W5_ACCOUNT");
     let current_sid = w5_required_env("PC03_W5_ACCOUNT_SID");

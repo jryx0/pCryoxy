@@ -22,9 +22,11 @@
 
 从仓库根目录执行 `pwsh -NoProfile -File tools/check-all.ps1`（Windows）或 `sh tools/check-all`（跨平台入口）。两者在任何 Cargo 步骤之前检查当前工作树的本地前端依赖；缺失时非零退出，既不跳过构建，也不安装、下载或创建 `node_modules`。先取得授权，再在该工作树根目录执行 `corepack pnpm install --frozen-lockfile --offline`；验证下载数为 0 后，重跑统一门禁。
 
-Windows `secure-store` 的 Credential Manager 测试在系统 API 返回的当前用户 LocalAppData 下共用 `pCryoxy-tests\pc03-native-fixture.lock`，不随工作树、进程或 Cargo 输出目录改变。常规夹具取共享锁，清理凭据条目时取排他锁；派生子进程由等待它的父进程持锁覆盖，不重复取锁。锁路径及祖先拒绝重解析点，锁文件不删除、不抢占、无需管理员权限。此锁只协调测试前缀条目，不参与生产凭据读写；WSL/Linux 测试使用各自的文件夹具，不访问 Windows 凭据存储。切换到新版前先等待旧版 Windows 测试退出：旧版的各树锁不参与新锁的协调。
+Windows `secure-store` 的 Credential Manager 测试在系统 API 返回的当前用户 LocalAppData 下共用 `pCryoxy-tests\pc03-native-fixture.lock`；工作树、进程、Cargo 输出目录和 `LOCALAPPDATA` 环境变量都不改变锁位置。各测试进程在首次访问本机夹具前取排他文件锁，持至进程退出，由操作系统释放。进程内仍可并行运行常规夹具；整前缀枚举和清理使用进程内写锁。跨进程测试的派生子进程由等待它的父进程持锁覆盖，不重复取锁；父测试发生 panic 并展开栈时，会先终止并等待尚未退出的并发子进程，再清理前缀。
 
-Windows 跨工作树锁探针（不访问任何凭据）：在两棵树各自编译后，分别设置 `PC03_FIXTURE_LOCK_MODE`（`shared` 或 `exclusive`）和 `PC03_FIXTURE_LOCK_SECONDS`（持有秒数），直接运行各自的 `secure-store` 测试二进制，参数为 `--exact tests::native_fixture_lock_probe --ignored --nocapture`。`wait`、`acquire`、`release` 分别在等待前、取锁后、释放前记录 Unix 纪元毫秒时间戳，可区分阻塞和同时持锁。
+锁路径及祖先拒绝重解析点，锁文件必须为普通单链接文件。不删除锁文件、不抢锁、无需管理员权限。此锁只协调测试夹具，不参与生产凭据读写；WSL/Linux 测试使用各自的文件夹具，不访问 Windows 凭据存储。切换前先等待旧版 Windows 测试退出，使用各工作树局部锁的旧版不参与新锁协调。
+
+Windows 跨工作树锁探针（不访问凭据）：在两棵树各自编译后，直接运行各自的 `secure-store` 测试程序，参数为 `--exact tests::native_fixture_lock_probe --ignored --nocapture`。设置 `PC03_FIXTURE_LOCK_MODE=exclusive` 与 `PC03_FIXTURE_LOCK_SECONDS`（退出前持锁秒数），启动 A，看到 `acquire` 后启动 B；B 应停在 `wait`，直到 A 正常退出或被 `Stop-Process -Id <A 的 PID>` 结束才打印 `acquire`。`wait`、`acquire`、`exit` 是 Unix 纪元毫秒时间戳；`exit` 记录于进程退出前，文件锁不是在打印时释放。`local-shared` 模式验证两个线程可同时持有进程内读锁；`reject-path` 模式通过 `PC03_FIXTURE_LOCK_REJECT_ROOT` 指定私有测试目录，验证不安全路径被拒绝。
 
 ## Windows
 
