@@ -184,11 +184,7 @@ impl Listener {
                     let next = create_pipe(&self.address, &self.sid, false)?;
                     return Ok(std::mem::replace(&mut self.server, next));
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::BrokenPipe
-                        || error.raw_os_error()
-                            == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) =>
-                {
+                Err(error) if should_rebuild_on_accept_error(&error) => {
                     self.server = create_pipe(&self.address, &self.sid, false)?;
                 }
                 Err(error) => return Err(error),
@@ -200,6 +196,11 @@ impl Listener {
         drop(self);
         Ok(())
     }
+}
+
+pub(crate) fn should_rebuild_on_accept_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::BrokenPipe
+        || error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32)
 }
 
 fn create_pipe(address: &Path, sid: &str, first: bool) -> io::Result<Stream> {

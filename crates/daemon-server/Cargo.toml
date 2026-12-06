@@ -10,6 +10,7 @@ publish.workspace = true
 name = "daemon_server"
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+getrandom = "=0.4.3"
 plugin-sdk = { path = "../plugin-sdk" }
 runtime-host = { path = "../runtime-host" }
 serde = { version = "=1.0.229", features = ["derive"] }

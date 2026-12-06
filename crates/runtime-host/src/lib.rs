@@ -16,12 +16,16 @@ mod windows;
 
 pub use confirmation::{ConfirmationBackend, ConfirmationPrompt};
 pub use events::EventReceiver;
-pub use host::{HostConfig, RuntimeHost, SharedHost};
+pub use host::{
+    CompletedProbeBatch, ConfirmationCompletion, DownloadedSubscription, HostConfig,
+    PendingSubscriptionDownload, PreparedConfirmation, PreparedProbeBatch, RuntimeHost, SharedHost,
+    SubscriptionDownloadCompletion,
+};
 pub use persistence::{
     HostPaths, PersistedState, RuntimeHostStorageError, decode_pointer, write_pointer,
 };
 #[cfg(any(windows, target_os = "linux"))]
-pub use recovery::{HeadlessHost, open_headless};
+pub use recovery::{HeadlessHost, open_daemon, open_headless};
 pub use relay::{CONNECTION_LOG_CAPACITY, ConnectionLog, ConnectionRelay};
 pub use secret_store::SharedSecretStore;
 pub use system_proxy::{ProxySettings, ProxySettingsValue, SystemProxyBackend, SystemProxyError};

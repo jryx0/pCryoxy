@@ -25,6 +25,7 @@ tokio = { version = "=1.54.1", default-features = false, features = ["rt", "sync
 zeroize = "=1.8.2"
 
 [target.'cfg(windows)'.dependencies]
+pcryoxy-daemon = { path = "../daemon-server" }
 tauri = { version = "=2.12.7", features = ["tray-icon"] }
 
 [features]

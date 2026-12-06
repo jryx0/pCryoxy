@@ -1,10 +1,11 @@
 #[cfg(any(windows, target_os = "linux"))]
 mod native {
     use std::ffi::OsStr;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use daemon_server::service::{report, run_local};
+    use daemon_server::service::{DaemonOptions, report, run_local_with_options};
     use plugin_sdk::public_dto::ErrorCode;
     use runtime_host::HostPaths;
 
@@ -52,25 +53,72 @@ mod native {
         Ok(())
     }
 
-    fn run() -> Result<(), ErrorCode> {
-        let mut args = std::env::args_os().skip(1);
-        let Some(flag) = args.next() else {
+    fn parse_args<I, S>(args: I) -> Result<Option<DaemonOptions>, ErrorCode>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<std::ffi::OsString>,
+    {
+        let mut iter = args.into_iter().map(Into::into);
+        let Some(first) = iter.next() else {
             return Err(ErrorCode::InvalidInput);
         };
-        if flag == OsStr::new("--help") && args.len() == 0 {
+        if first == OsStr::new("--help") && iter.next().is_none() {
+            return Ok(None);
+        }
+        let mut data_dir: Option<PathBuf> = None;
+        let mut core_dir: Option<PathBuf> = None;
+        let mut current = Some(first);
+        while let Some(flag) = current {
+            if flag == OsStr::new("--data-dir") {
+                if data_dir.is_some() {
+                    return Err(ErrorCode::InvalidInput);
+                }
+                let Some(val) = iter.next() else {
+                    return Err(ErrorCode::InvalidInput);
+                };
+                if val.is_empty() {
+                    return Err(ErrorCode::InvalidInput);
+                }
+                data_dir = Some(PathBuf::from(val));
+            } else if flag == OsStr::new("--core-dir") {
+                if core_dir.is_some() {
+                    return Err(ErrorCode::InvalidInput);
+                }
+                let Some(val) = iter.next() else {
+                    return Err(ErrorCode::InvalidInput);
+                };
+                if val.is_empty() {
+                    return Err(ErrorCode::InvalidInput);
+                }
+                core_dir = Some(PathBuf::from(val));
+            } else {
+                return Err(ErrorCode::InvalidInput);
+            }
+            current = iter.next();
+        }
+        let Some(root) = data_dir else {
+            return Err(ErrorCode::InvalidInput);
+        };
+        Ok(Some(DaemonOptions {
+            paths: HostPaths::new(root),
+            core_dir,
+            socks_port: None,
+            probe_port: None,
+            proxy_enabled: None,
+        }))
+    }
+
+    fn run() -> Result<(), ErrorCode> {
+        let Some(options) = parse_args(std::env::args_os().skip(1))? else {
             print!("{}", include_str!("usage.txt"));
             return Ok(());
-        }
-        let paths = match (flag == OsStr::new("--data-dir"), args.next(), args.next()) {
-            (true, Some(path), None) if !path.is_empty() => HostPaths::new(path),
-            _ => return Err(ErrorCode::InvalidInput),
         };
         install_signal_handler()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| ErrorCode::InternalError)?;
-        runtime.block_on(run_local(paths, async {
+        runtime.block_on(run_local_with_options(options, async {
             while !STOP.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }

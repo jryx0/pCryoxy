@@ -1,9 +1,10 @@
 use std::io;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use plugin_sdk::public_dto::{Command, ErrorCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -13,9 +14,10 @@ use zeroize::Zeroizing;
 use crate::contract::{
     AuthContext, Call, DaemonModule, EventSubscription, ModuleContext, Peer, RunningModule, race,
 };
-use crate::gateway::{MAX_REPLY, error, unknown_stamp};
+use crate::gateway::{Gateway, IpcConfirmationStart, MAX_REPLY, error, unknown_stamp};
 use crate::storage::WriterGuard;
 
+pub mod client;
 #[cfg(target_os = "linux")]
 mod unix;
 #[cfg(windows)]
@@ -29,10 +31,12 @@ use windows as native;
 const CLIENT_LIMIT: usize = 32;
 const MAX_REQUEST: usize = 65536;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CONFIRM_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct LocalIpc {
     endpoint: native::Address,
     failed: watch::Sender<bool>,
+    gateway: Arc<OnceLock<Arc<Gateway>>>,
 }
 
 impl LocalIpc {
@@ -40,11 +44,30 @@ impl LocalIpc {
         Self {
             endpoint: native::address(writer),
             failed,
+            gateway: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub(crate) fn with_gateway_slot(mut self, slot: Arc<OnceLock<Arc<Gateway>>>) -> Self {
+        self.gateway = slot;
+        self
     }
 
     pub fn endpoint(writer: &WriterGuard) -> std::path::PathBuf {
         native::address(writer)
+    }
+}
+
+pub fn endpoint_for_root(canonical_root: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(canonical_root.to_string_lossy().to_lowercase().as_bytes());
+        PathBuf::from(format!(r"\\.\pipe\pcryoxy-daemon-{digest:x}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        canonical_root.join("control.sock")
     }
 }
 
@@ -66,12 +89,24 @@ impl DaemonModule for LocalIpc {
         context: ModuleContext,
     ) -> Call<'static, Result<Box<dyn RunningModule>, ErrorCode>> {
         Box::pin(async move {
-            let LocalIpc { endpoint, failed } = *self;
+            let LocalIpc {
+                endpoint,
+                failed,
+                gateway,
+            } = *self;
+            let gateway = gateway.get().cloned();
             let listener = native::Listener::bind(endpoint).await?;
             let (close, receiver) = watch::channel(false);
             let close_clients = close.clone();
             let task = tokio::spawn(async move {
-                let result = serve(listener, Arc::new(context), close_clients, receiver).await;
+                let result = serve(
+                    listener,
+                    Arc::new(context),
+                    gateway,
+                    close_clients,
+                    receiver,
+                )
+                .await;
                 if result.is_err() {
                     failed.send_replace(true);
                 }
@@ -191,6 +226,7 @@ async fn wait_stop(receiver: &mut watch::Receiver<bool>) {
 async fn serve(
     mut listener: native::Listener,
     context: Arc<ModuleContext>,
+    gateway: Option<Arc<Gateway>>,
     close_clients: watch::Sender<bool>,
     mut close: watch::Receiver<bool>,
 ) -> Result<(), ErrorCode> {
@@ -232,7 +268,12 @@ async fn serve(
         .await;
         match accepted {
             Some(Ok(Some(stream))) => {
-                clients.spawn(handle_client(stream, context.clone(), close.clone()));
+                clients.spawn(handle_client(
+                    stream,
+                    context.clone(),
+                    gateway.clone(),
+                    close.clone(),
+                ));
             }
             Some(Ok(None)) => {}
             Some(Err(_)) => {
@@ -272,10 +313,39 @@ struct EventCursor {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConfirmResult {
+    nonce: String,
+    accepted: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmPromptEnvelope {
+    confirm_prompt: ConfirmPromptBody,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmPromptBody {
+    nonce: String,
+    title: String,
+    summary: String,
+    targets: Vec<String>,
+    config_revision: String,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Frame {
     Dispatch(Dispatch),
-    Subscribe { subscribe: EventCursor },
+    Subscribe {
+        subscribe: EventCursor,
+    },
+    ConfirmResult {
+        #[serde(rename = "confirmResult")]
+        confirm_result: ConfirmResult,
+    },
 }
 
 struct Revoke(AuthContext);
@@ -289,6 +359,7 @@ impl Drop for Revoke {
 async fn handle_client(
     mut stream: native::Stream,
     context: Arc<ModuleContext>,
+    gateway: Option<Arc<Gateway>>,
     mut close: watch::Receiver<bool>,
 ) {
     // On Windows a successful server-side read establishes the effective
@@ -338,13 +409,109 @@ async fn handle_client(
         }
         match frame {
             Some(Ok(Frame::Dispatch(call))) => {
-                let reply = context
-                    .commands
-                    .dispatch(auth.0.clone(), call.command, call.request)
-                    .await;
-                if write_frame(&mut stream, &reply).await.is_err() {
-                    break;
+                if call.command == Command::ConfirmationOpen
+                    && let Some(gw) = &gateway
+                    && gw.uses_ipc_confirmation().await
+                {
+                    match gw.begin_ipc_confirmation(&auth.0, call.request).await {
+                        Ok(IpcConfirmationStart::Cached(reply)) | Err(reply) => {
+                            if write_frame(&mut stream, &reply).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(IpcConfirmationStart::Prompt { nonce, prompt }) => {
+                            let envelope = ConfirmPromptEnvelope {
+                                confirm_prompt: ConfirmPromptBody {
+                                    nonce: nonce.clone(),
+                                    title: prompt.title,
+                                    summary: prompt.summary,
+                                    targets: prompt.targets,
+                                    config_revision: prompt.config_revision.to_string(),
+                                },
+                            };
+                            if write_frame(&mut stream, &envelope).await.is_err() {
+                                gw.abort_ipc_confirmation(auth.0.id, Some(&nonce)).await;
+                                break;
+                            }
+                            let confirm_size = race(
+                                async {
+                                    wait_stop(&mut close).await;
+                                    None
+                                },
+                                async {
+                                    Some(read_size_with(&mut stream, CONFIRM_WAIT_TIMEOUT).await)
+                                },
+                            )
+                            .await;
+                            let confirm_frame = match confirm_size {
+                                Some(Ok(len)) => {
+                                    if !native::evidence(&stream)
+                                        .is_ok_and(|evidence| evidence.0 == auth.0.peer)
+                                        || auth.0.validate().is_err()
+                                    {
+                                        gw.abort_ipc_confirmation(auth.0.id, Some(&nonce)).await;
+                                        let _ = write_frame(
+                                            &mut stream,
+                                            &error(ErrorCode::PermissionDenied, unknown_stamp()),
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    read_frame(&mut stream, len).await
+                                }
+                                _ => {
+                                    gw.abort_ipc_confirmation(auth.0.id, Some(&nonce)).await;
+                                    break;
+                                }
+                            };
+                            let (reply, fatal) = match confirm_frame {
+                                Ok(Frame::ConfirmResult { confirm_result })
+                                    if confirm_result.nonce == nonce =>
+                                {
+                                    (
+                                        gw.finish_ipc_confirmation(
+                                            &auth.0,
+                                            &nonce,
+                                            confirm_result.accepted,
+                                        )
+                                        .await,
+                                        false,
+                                    )
+                                }
+                                Ok(_) => {
+                                    gw.abort_ipc_confirmation(auth.0.id, Some(&nonce)).await;
+                                    (
+                                        error(ErrorCode::ConfirmationRequired, unknown_stamp()),
+                                        true,
+                                    )
+                                }
+                                Err(code) => {
+                                    gw.abort_ipc_confirmation(auth.0.id, Some(&nonce)).await;
+                                    (error(code, unknown_stamp()), true)
+                                }
+                            };
+                            if write_frame(&mut stream, &reply).await.is_err() || fatal {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let reply = context
+                        .commands
+                        .dispatch(auth.0.clone(), call.command, call.request)
+                        .await;
+                    if write_frame(&mut stream, &reply).await.is_err() {
+                        break;
+                    }
                 }
+            }
+            Some(Ok(Frame::ConfirmResult { .. })) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &error(ErrorCode::ConfirmationRequired, unknown_stamp()),
+                )
+                .await;
+                break;
             }
             Some(Ok(Frame::Subscribe { subscribe })) => {
                 let sequence = subscribe.sequence.parse::<u64>();
@@ -427,11 +594,21 @@ async fn handle_client(
             _ => break,
         }
     }
+    if let Some(gw) = &gateway {
+        gw.abort_ipc_confirmation(auth.0.id, None).await;
+    }
 }
 
 async fn read_size(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<usize> {
+    read_size_with(stream, IO_TIMEOUT).await
+}
+
+async fn read_size_with(
+    stream: &mut (impl AsyncRead + Unpin),
+    wait: Duration,
+) -> io::Result<usize> {
     let mut prefix = [0; 4];
-    tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut prefix)).await??;
+    tokio::time::timeout(wait, stream.read_exact(&mut prefix)).await??;
     let size = u32::from_be_bytes(prefix) as usize;
     if !(1..=MAX_REQUEST).contains(&size) {
         return Err(io::Error::from(io::ErrorKind::InvalidData));

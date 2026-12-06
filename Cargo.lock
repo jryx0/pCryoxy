@@ -2416,6 +2416,7 @@ dependencies = [
 name = "pcryoxy-app"
 version = "0.1.0"
 dependencies = [
+ "pcryoxy-daemon",
  "plugin-sdk",
  "runtime-host",
  "serde_json",
@@ -2429,6 +2430,7 @@ dependencies = [
 name = "pcryoxy-daemon"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "libc",
  "plugin-sdk",
  "runtime-host",

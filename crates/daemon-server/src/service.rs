@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use plugin_sdk::public_dto::{AppEvent, Command, ErrorCode, EventSubscriptionDto, Stamp};
 use runtime_host::{
-    ConfirmationBackend, ConfirmationPrompt, ConnectionRelay, HeadlessHost, HostConfig, HostPaths,
-    ProxySettings, SystemProxyBackend, SystemProxyError, open_headless,
+    CompletedProbeBatch, ConfirmationBackend, ConfirmationCompletion, ConfirmationPrompt,
+    DownloadedSubscription, HeadlessHost, HostConfig, HostPaths, PendingSubscriptionDownload,
+    PreparedConfirmation, PreparedProbeBatch, ProxySettings, SubscriptionDownloadCompletion,
+    SystemProxyBackend, SystemProxyError, open_daemon,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -86,14 +89,16 @@ impl<B: SystemProxyBackend, K: ConfirmationBackend> HostFactory<B, K> for Native
     ) -> Call<'_, Result<HostAssembly<Gateway>, ErrorCode>> {
         Box::pin(async move {
             config.paths = writer.paths();
-            let mut host = open_headless(config, proxy, confirmation)?;
+            let (mut host, relay) = open_daemon(config, proxy, confirmation)?;
             host.start_event_feed()?;
-            let relay = ConnectionRelay::new(Some(host.config().paths.logs_dir()));
-            host.attach_connection_relay(relay.clone());
             Ok(HostAssembly {
-                host: Gateway::new(Box::new(HostAdapter(host)), self.auth.clone()),
+                host: Gateway::with_ipc_confirmation(
+                    Box::new(HostAdapter(host)),
+                    self.auth.clone(),
+                    true,
+                ),
                 writer,
-                relay: Some(relay),
+                relay,
             })
         })
     }
@@ -118,6 +123,87 @@ impl<B: SystemProxyBackend, K: ConfirmationBackend> HostBackend for HostAdapter<
     }
     fn stop(&mut self) -> Call<'_, Result<(), ErrorCode>> {
         Box::pin(self.0.stop_public())
+    }
+
+    fn prepare_confirmation(
+        &mut self,
+        request: Value,
+    ) -> Result<(Option<Value>, Option<PreparedConfirmation>), Value> {
+        self.0.prepare_confirmation(request)
+    }
+
+    fn complete_confirmation(
+        &mut self,
+        completion: ConfirmationCompletion,
+        accepted: bool,
+    ) -> Value {
+        self.0.complete_confirmation(completion, accepted)
+    }
+
+    fn prepare_subscription_download(
+        &mut self,
+        command: Command,
+        request: Value,
+    ) -> Result<(Option<Value>, Option<PendingSubscriptionDownload>), Value> {
+        self.0.prepare_subscription_download(command, request)
+    }
+
+    fn complete_subscription_download(
+        &mut self,
+        downloaded: DownloadedSubscription,
+    ) -> Call<'_, Value> {
+        Box::pin(self.0.complete_subscription_download(downloaded))
+    }
+
+    fn complete_subscription_error(
+        &mut self,
+        completion: SubscriptionDownloadCompletion,
+        code: ErrorCode,
+    ) -> Value {
+        self.0.complete_subscription_error(completion, code)
+    }
+
+    fn scheduled_subscription_download(
+        &mut self,
+        now: Instant,
+    ) -> Result<Option<PendingSubscriptionDownload>, Value> {
+        self.0.scheduled_subscription_download(now)
+    }
+
+    fn record_scheduled_subscription_failure(&mut self, reply: &Value) {
+        self.0.record_scheduled_subscription_failure(reply);
+    }
+
+    fn probe_interval(&self) -> Duration {
+        self.0.probe_interval()
+    }
+
+    fn traffic_tick(&mut self) -> Call<'_, Result<(), ErrorCode>> {
+        Box::pin(self.0.traffic_tick())
+    }
+
+    fn decode_probe_nodes(&self, request: Value) -> Result<Vec<u64>, ErrorCode> {
+        self.0.decode_probe_nodes(request)
+    }
+
+    fn prepare_probe_batch(
+        &mut self,
+        explicit: Option<Vec<u64>>,
+        already_probed: BTreeSet<u64>,
+    ) -> Call<'_, Result<Option<PreparedProbeBatch>, ErrorCode>> {
+        Box::pin(async move { self.0.prepare_probe_batch(explicit, &already_probed).await })
+    }
+
+    fn complete_probe_batch(
+        &mut self,
+        completed: CompletedProbeBatch,
+        emit_events: bool,
+    ) -> Call<'_, Result<bool, ErrorCode>> {
+        Box::pin(self.0.complete_probe_batch(completed, emit_events))
+    }
+
+    fn finish_probe_command(&mut self) -> Result<Value, ErrorCode> {
+        self.0.finish_probe_command()
     }
 }
 
@@ -162,25 +248,111 @@ async fn stop_transports(
     }
 }
 
+pub struct DaemonOptions {
+    pub paths: HostPaths,
+    pub core_dir: Option<PathBuf>,
+    pub socks_port: Option<u16>,
+    pub probe_port: Option<u16>,
+    pub proxy_enabled: Option<bool>,
+}
+
+fn resolve_core_path(core_dir: Option<PathBuf>) -> Result<PathBuf, ErrorCode> {
+    let Some(dir) = core_dir else {
+        return Ok(PathBuf::new());
+    };
+    if !cfg!(windows) {
+        return Err(ErrorCode::IncompatibleVersion);
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|_| ErrorCode::InvalidInput)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(ErrorCode::InvalidInput);
+        }
+    }
+    if !meta.is_dir() || meta.is_symlink() {
+        return Err(ErrorCode::InvalidInput);
+    }
+    let canonical = std::fs::canonicalize(&dir).map_err(|_| ErrorCode::InvalidInput)?;
+    let core = canonical.join("xray.exe");
+    let core_meta = std::fs::symlink_metadata(&core).map_err(|_| ErrorCode::CoreUnavailable)?;
+    if !core_meta.is_file() || core_meta.is_symlink() {
+        return Err(ErrorCode::CoreUnavailable);
+    }
+    Ok(core)
+}
+
 pub async fn run_local(
     paths: HostPaths,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ErrorCode> {
+    run_local_with_options(
+        DaemonOptions {
+            paths,
+            core_dir: None,
+            socks_port: None,
+            probe_port: None,
+            proxy_enabled: None,
+        },
+        shutdown,
+    )
+    .await
+}
+
+pub async fn run_local_with_options(
+    options: DaemonOptions,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ErrorCode> {
+    let core_path = resolve_core_path(options.core_dir)?;
+    let has_core = !core_path.as_os_str().is_empty();
     let auth = Arc::new(LocalAuth::new(local_peer()?));
     let factory = NativeFactory { auth: auth.clone() };
-    let config = HostConfig::windows(
-        paths,
-        std::path::PathBuf::new(),
-        "https://connectivitycheck.gstatic.com/generate_204",
+    let mut config = HostConfig::windows(
+        options.paths,
+        core_path,
+        "https://www.gstatic.com/generate_204",
     );
+    config.proxy_enabled = options.proxy_enabled.unwrap_or(has_core);
+    if let Some(socks_port) = options.socks_port {
+        config.socks_port = socks_port;
+    }
+    if let Some(probe_port) = options.probe_port {
+        config.probe_port = probe_port;
+    }
     let writer = <NativeFactory as HostFactory<NoPlatformProxy, NoConfirmation>>::acquire_writer(
         &factory,
         &config.paths,
     )?;
     let (platform_stop, mut stop_requested) = watch::channel(false);
     let (ipc_failure, mut failed) = watch::channel(false);
+    let gateway_slot = Arc::new(OnceLock::new());
     let mut registry = Registry::default();
-    registry.register(Box::new(LocalIpc::new(&writer, ipc_failure.clone())))?;
+    registry.register(Box::new(
+        LocalIpc::new(&writer, ipc_failure.clone()).with_gateway_slot(Arc::clone(&gateway_slot)),
+    ))?;
+
+    #[cfg(windows)]
+    let assembly = if has_core {
+        factory
+            .recover(
+                config,
+                writer,
+                Arc::new(runtime_host::WindowsRegistryProxy),
+                Arc::new(NoConfirmation),
+            )
+            .await?
+    } else {
+        factory
+            .recover(
+                config,
+                writer,
+                Arc::new(NoPlatformProxy),
+                Arc::new(NoConfirmation),
+            )
+            .await?
+    };
+    #[cfg(not(windows))]
     let assembly = factory
         .recover(
             config,
@@ -190,7 +362,7 @@ pub async fn run_local(
         )
         .await?;
 
-    run_assembly(
+    run_assembly_with_options(
         assembly,
         auth,
         registry,
@@ -203,10 +375,13 @@ pub async fn run_local(
             .await;
         },
         &mut failed,
+        Some(gateway_slot),
+        has_core,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn run_assembly(
     assembly: HostAssembly<Gateway>,
     auth: Arc<dyn Authenticator>,
@@ -216,12 +391,41 @@ async fn run_assembly(
     shutdown: impl Future<Output = ()>,
     failed: &mut watch::Receiver<bool>,
 ) -> Result<(), ErrorCode> {
+    run_assembly_with_options(
+        assembly,
+        auth,
+        registry,
+        platform,
+        platform_stop,
+        shutdown,
+        failed,
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_assembly_with_options(
+    assembly: HostAssembly<Gateway>,
+    auth: Arc<dyn Authenticator>,
+    registry: Registry,
+    platform: Option<Box<dyn PlatformExtension>>,
+    platform_stop: watch::Sender<bool>,
+    shutdown: impl Future<Output = ()>,
+    failed: &mut watch::Receiver<bool>,
+    gateway_slot: Option<Arc<OnceLock<Arc<Gateway>>>>,
+    has_core: bool,
+) -> Result<(), ErrorCode> {
     let HostAssembly {
         host,
         writer,
         relay,
     } = assembly;
     let gateway = Arc::new(host);
+    if let Some(slot) = gateway_slot {
+        let _ = slot.set(Arc::clone(&gateway));
+    }
     let mut platform_session: Option<Box<dyn PlatformSession>> = None;
     let mut active = Vec::new();
     // The writer is held across platform unwind, including partial startup.
@@ -250,8 +454,63 @@ async fn run_assembly(
     }
     .await;
 
+    let (loop_stop_tx, loop_stop_rx) = watch::channel(false);
+    let mut background_loops: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
     let mut result = started;
     if result.is_ok() {
+        if has_core {
+            let gw_probe = Arc::clone(&gateway);
+            let mut stop_probe = loop_stop_rx.clone();
+            background_loops.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(2));
+                tick.tick().await;
+                let mut last_probe = Instant::now();
+                loop {
+                    let proceed = race(
+                        async {
+                            let _ = stop_probe.wait_for(|v| *v).await;
+                            false
+                        },
+                        async {
+                            tick.tick().await;
+                            true
+                        },
+                    )
+                    .await;
+                    if !proceed {
+                        break;
+                    }
+                    let _ = gw_probe.traffic_tick().await;
+                    if last_probe.elapsed() >= gw_probe.probe_interval().await {
+                        gw_probe.run_scheduled_probe_cycle().await;
+                        last_probe = Instant::now();
+                    }
+                }
+            }));
+            let gw_sub = Arc::clone(&gateway);
+            let mut stop_sub = loop_stop_rx;
+            background_loops.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(2));
+                loop {
+                    let proceed = race(
+                        async {
+                            let _ = stop_sub.wait_for(|v| *v).await;
+                            false
+                        },
+                        async {
+                            tick.tick().await;
+                            true
+                        },
+                    )
+                    .await;
+                    if !proceed {
+                        break;
+                    }
+                    gw_sub.run_scheduled_subscription_tick().await;
+                }
+            }));
+        }
         let gateway = gateway.clone();
         let pump = async {
             let mut tick = tokio::time::interval(Duration::from_millis(25));
@@ -277,6 +536,18 @@ async fn run_assembly(
     }
     let deadline = Instant::now() + STOP_TIMEOUT;
     stop_transports(&mut active, deadline, &mut result).await;
+    loop_stop_tx.send_replace(true);
+    for mut handle in background_loops {
+        match tokio::time::timeout_at(deadline.into(), &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => record(Err(ErrorCode::InternalError), &mut result),
+            Err(_) => {
+                handle.abort();
+                let _ = handle.await;
+                record(Err(ErrorCode::DeadlineUnknown), &mut result);
+            }
+        }
+    }
     record(gateway.stop_host().await, &mut result);
     if let Some(relay) = relay {
         record(relay.shutdown(deadline).await, &mut result);

@@ -4,18 +4,23 @@ use std::sync::Arc;
 
 use core_ir::{Snapshot, StoredSnapshot, ValidatedSnapshot, validate_snapshot};
 use engine_scheduler::{Http204Prober, MonotonicClock, Scheduler};
+use plugin_sdk::error::CoreError;
 use plugin_sdk::public_dto::{ConnectionMode, CoreSettingsDto, ErrorCode};
-use plugin_xray::config::{BuildContext, RuntimePlatform};
+use plugin_xray::config::{BuildContext, RuntimePlatform, SchedulingInput};
+use plugin_xray::supervisor::VerifiedCore;
 use plugin_xray::{AdapterOptions, XrayCoreAdapter};
 use secure_store::{Platform, Vault};
 use zeroize::Zeroizing;
 
-use crate::host::{HostConfig, RuntimeHost, validate_active_proxy_state};
+use crate::host::{
+    BufferedProber, HostConfig, RuntimeHost, choose_probe_port, core_inbound_configuration,
+    core_outbound_defaults, validate_active_proxy_state,
+};
 use crate::persistence::{
     PersistedState, apply_legacy_core_port, initialize_paths, load_pointer, migrate_v1,
     read_snapshot, vault_version_string, write_pointer, write_snapshot,
 };
-use crate::{ConfirmationBackend, SharedSecretStore, SystemProxyBackend};
+use crate::{ConfirmationBackend, ConnectionRelay, SharedSecretStore, SystemProxyBackend};
 
 type Recovered = (Vault, ValidatedSnapshot, PersistedState);
 
@@ -128,16 +133,160 @@ pub(crate) fn initialize_state(
     Ok((vault, snapshot, state))
 }
 
+pub type OpenedDaemon<B, K> = (HeadlessHost<B, K>, Option<Arc<ConnectionRelay>>);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_xray_host<B: SystemProxyBackend, K: ConfirmationBackend>(
+    mut config: HostConfig,
+    vault: Vault,
+    snapshot: ValidatedSnapshot,
+    state: PersistedState,
+    proxy: Arc<B>,
+    confirmation: Arc<K>,
+    probe_url: String,
+    with_core: bool,
+) -> Result<OpenedDaemon<B, K>, (&'static str, ErrorCode)> {
+    config.socks_port = state.core_settings.primary_port;
+    let (inbounds, inbound_options, relay, options, geo_labels) = if with_core {
+        config.probe_port = choose_probe_port(&state.core_settings, config.probe_port)
+            .map_err(|code| ("probe-port-unavailable", code))?;
+        let (mut inbounds, inbound_options) =
+            core_inbound_configuration(&state.core_settings, config.probe_port, &state)
+                .map_err(|code| ("inbound-configuration", code))?;
+        let relay = config
+            .connection_relay
+            .then(|| ConnectionRelay::new(Some(config.paths.logs_dir())));
+        if let Some(relay) = &relay {
+            relay
+                .rewrite_inbounds(&mut inbounds)
+                .map_err(|code| ("relay-port-unavailable", code))?;
+        }
+        let mut options = AdapterOptions::new(config.core_path.clone());
+        options.asset_dir = config.core_path.parent().map(ToOwned::to_owned);
+        options.rpc_deadline = std::time::Duration::from_secs(5);
+        options.startup_deadline = std::time::Duration::from_secs(20);
+        options.access_log = relay
+            .as_ref()
+            .and_then(|relay| relay.core_access_log())
+            .map(ToOwned::to_owned);
+        let geo_labels = match options.asset_dir.as_deref() {
+            Some(path) => plugin_xray::config::load_geo_labels(path)
+                .map_err(|_| ("geo-assets-invalid", ErrorCode::GeoTagMissing))?,
+            None => Default::default(),
+        };
+        (inbounds, inbound_options, relay, options, geo_labels)
+    } else {
+        config.proxy_enabled = false;
+        config.core_path.clear();
+        let relay = config
+            .connection_relay
+            .then(|| ConnectionRelay::new(Some(config.paths.logs_dir())));
+        (
+            Vec::new(),
+            Default::default(),
+            relay,
+            AdapterOptions::new(config.core_path.clone()),
+            Default::default(),
+        )
+    };
+    let shared = SharedSecretStore::new(vault);
+    let context = BuildContext {
+        platform: if cfg!(windows) {
+            RuntimePlatform::Windows
+        } else {
+            RuntimePlatform::Linux
+        },
+        allow_lan: with_core && state.core_settings.allow_lan,
+        inbound_options,
+        outbound_defaults: if with_core {
+            core_outbound_defaults(&state.core_settings)
+        } else {
+            Default::default()
+        },
+        inbounds,
+        probe: None,
+        geo_labels,
+        scheduling: SchedulingInput::default(),
+    };
+    let adapter = XrayCoreAdapter::new(options, context, shared.clone());
+    let prober = Arc::new(BufferedProber::new());
+    let clock = Arc::new(MonotonicClock::default());
+    let mut scheduler = if with_core {
+        Scheduler::new(
+            adapter,
+            Arc::clone(&prober) as Arc<dyn engine_scheduler::ProbeTransport>,
+            Arc::clone(&clock) as Arc<dyn engine_scheduler::Clock>,
+            Zeroizing::new(probe_url),
+        )
+    } else {
+        Scheduler::new(
+            adapter,
+            Arc::new(Http204Prober::new()),
+            Arc::new(MonotonicClock::default()),
+            Zeroizing::new(probe_url),
+        )
+    };
+    scheduler
+        .set_policy(
+            state
+                .health_settings
+                .policy()
+                .map_err(|_| ("health-settings", ErrorCode::DiskMemoryDiverged))?,
+        )
+        .map_err(|_| ("health-settings", ErrorCode::DiskMemoryDiverged))?;
+    let mut host = RuntimeHost::new(
+        config,
+        shared,
+        scheduler,
+        snapshot,
+        state,
+        proxy,
+        confirmation,
+    );
+    if with_core {
+        host.attach_probe_runtime(prober, clock);
+    }
+    if let Some(relay) = &relay {
+        host.attach_connection_relay(Arc::clone(relay));
+    }
+    Ok((host, relay))
+}
+
 /// Caller holds the data root's exclusive writer lock until shutdown.
 pub fn open_headless<B: SystemProxyBackend, K: ConfirmationBackend>(
     mut config: HostConfig,
     proxy: Arc<B>,
     confirmation: Arc<K>,
 ) -> Result<HeadlessHost<B, K>, ErrorCode> {
+    config.core_path.clear();
+    let (host, _) = open_daemon(config, proxy, confirmation)?;
+    Ok(host)
+}
+
+/// Caller holds the data root's exclusive writer lock until shutdown.
+pub fn open_daemon<B: SystemProxyBackend, K: ConfirmationBackend>(
+    config: HostConfig,
+    proxy: Arc<B>,
+    confirmation: Arc<K>,
+) -> Result<OpenedDaemon<B, K>, ErrorCode> {
     #[cfg(target_os = "linux")]
     use secure_store::linux::Linux as Backend;
     #[cfg(windows)]
     use secure_store::windows::Windows as Backend;
+
+    let with_core = !config.core_path.as_os_str().is_empty();
+    if with_core {
+        if !cfg!(windows) {
+            return Err(ErrorCode::IncompatibleVersion);
+        }
+        VerifiedCore::verify(&config.core_path, config.core_path.parent()).map_err(|error| {
+            match error {
+                CoreError::IncompatibleVersion => ErrorCode::IncompatibleVersion,
+                CoreError::VerificationFailed => ErrorCode::IntegrityFailed,
+                _ => ErrorCode::CoreUnavailable,
+            }
+        })?;
+    }
 
     // Refuse storage links before either recovery or initialization touches them.
     let paths = &config.paths;
@@ -186,54 +335,25 @@ pub fn open_headless<B: SystemProxyBackend, K: ConfirmationBackend>(
         }
     };
     initialize_paths(paths).map_err(|_| ErrorCode::RepairRequired)?;
-    config.socks_port = state.core_settings.primary_port;
-    config.proxy_enabled = false;
-    config.core_path.clear();
-    let shared = SharedSecretStore::new(vault);
-    let adapter = XrayCoreAdapter::new(
-        AdapterOptions::new(config.core_path.clone()),
-        BuildContext {
-            platform: if cfg!(windows) {
-                RuntimePlatform::Windows
-            } else {
-                RuntimePlatform::Linux
-            },
-            allow_lan: false,
-            inbound_options: Default::default(),
-            outbound_defaults: Default::default(),
-            inbounds: Vec::new(),
-            probe: None,
-            geo_labels: Default::default(),
-            scheduling: Default::default(),
-        },
-        shared.clone(),
-    );
-    let mut scheduler = Scheduler::new(
-        adapter,
-        Arc::new(Http204Prober::new()),
-        Arc::new(MonotonicClock::default()),
-        Zeroizing::new(state.probe_url.clone()),
-    );
-    scheduler
-        .set_policy(
-            state
-                .health_settings
-                .policy()
-                .map_err(|_| ErrorCode::DiskMemoryDiverged)?,
-        )
-        .map_err(|_| ErrorCode::DiskMemoryDiverged)?;
-    let mut host = RuntimeHost::new(
+    let probe_url = state.probe_url.clone();
+    let (mut host, relay) = build_xray_host(
         config,
-        shared,
-        scheduler,
+        vault,
         snapshot,
         state,
         proxy,
         confirmation,
-    );
-    host.enable_headless_mode();
+        probe_url,
+        with_core,
+    )
+    .map_err(|(_, code)| code)?;
+    if with_core {
+        host.enable_daemon_core_mode();
+    } else {
+        host.enable_headless_mode();
+    }
     host.recover_proxy()?;
-    Ok(host)
+    Ok((host, relay))
 }
 
 fn check_storage_entry(path: &std::path::Path, optional: bool) -> Result<(), ErrorCode> {

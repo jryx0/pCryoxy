@@ -170,3 +170,34 @@ cargo check -p protocol-parser --target x86_64-unknown-linux-gnu --locked --offl
 ```
 
 `Cargo.lock` 当前仅新增 `protocol-parser` 工作区成员引用，外部包均来自既有锁或随既有 Tauri/secure-store 依赖已锁定；三平台检查不得通过联网隐式补齐缓存来代替 `--locked --offline` 结果。
+
+## PC-18b 常驻 Daemon、瘦客户端与 Linux Runtime ABI v2 边界
+
+### 1. 常驻 Daemon 启动与 `--core-dir`
+
+- 无内核管理模式（`DaemonNoCore`，保持 `supportStatus: "planned"`）：
+  ```powershell
+  pcryoxy-daemon.exe --data-dir <isolated-data-dir>
+  ```
+- Windows 真实内核模式（`DaemonWithCore`，校验 `xray.exe` 签名/完整性及 Geo 标签并接管 `WindowsRegistryProxy`）：
+  ```powershell
+  pcryoxy-daemon.exe --data-dir <isolated-data-dir> --core-dir <dir-containing-xray-and-geo>
+  ```
+- 停机顺序固定为：先停止 IPC 与传输模块，通知后台探活/订阅周期循环退出并 `join`，再停止宿主与 `ConnectionRelay`，最后释放 `.writer.lock`。后台网络等待与确认弹窗等待期间均不持有网关/宿主锁。
+
+### 2. 单写者锁仲裁与瘦客户端（关窗不断流）
+
+- `pcryoxy` 桌面端启动时先校验目录重解析点与安全 ACL，再尝试获取 `<data_dir>\.writer.lock`：
+  - 未被占用时进入 **Standalone** 模式（持有 `PortableLock`）；
+  - 仅在真实锁占用（`WouldBlock`）时切换为 **Client** 模式，连接同数据根的已鉴权命名管道（校验服务端进程 PID/Session/User SID/Logon SID），不再重复写库或启动本地定时调度；权限错误、重解析点或 I/O 异常直接拒绝启动，不伪装为锁占用；
+  - 瘦客户端关闭窗口或彻底退出（`RunEvent::Exit`）仅断开本地事件流与客户端连接，不调用 `stop_public`，保持 daemon 代理连接不断流。
+- **B1 / C18-2 延迟项**：瘦客户端模式下，文件导入/备份票据命令（`import_from_file`、`config_export_backup`、`config_import_backup`、`__pcryoxy_import_stage_file`、`__pcryoxy_backup_*`）与 IPC 凭据明文读取/替换命令统一返回 `unsupported_capability`（零孤儿票据、零假成功），留待后续独立授权路径。
+
+### 3. 隔离人工测试目录要求
+
+- 人工测试必须使用独立目录，且在首次启动 `pcryoxy.exe` 前预建空的 `<bundle>\data\` 目录，确保 `portable.rs` 不会触发 `%LOCALAPPDATA%` 旧配置迁移；验证完成后若需清理凭据，请使用 `cmdkey /list` 检查并仅删除本次测试目录对应的 `pCryoxy/v1/<hex-id>/master`。
+
+### 4. Linux Runtime ABI v2（L1 边界）
+
+- `daemon_server::linux_runtime` 实现了 `PC04ABI_v2_*` 四符号加载（`0400` 私有暂存 + SHA-256 校验 + `/proc/self/fd/<n>` `dlopen`、不 `dlclose`）、`0700` 私有父目录/`0600` 控制 socket 与 32 字节一次性 ticket 生成；生产 `supportStatus` 仍保持 `planned`，真机特权与系统代理/TUN 验收由 `PC-19a` / `PC-10` 承接。
+

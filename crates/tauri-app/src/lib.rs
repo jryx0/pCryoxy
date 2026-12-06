@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod client_mode;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod portable;
 
@@ -20,8 +22,12 @@ mod desktop {
     type Host =
         runtime_host::WindowsRuntimeHost<WindowsRegistryProxy, WindowsMessageBoxConfirmation>;
 
-    struct DesktopState {
-        host: Arc<Mutex<Host>>,
+    enum DesktopState {
+        Standalone {
+            host: Arc<Mutex<Host>>,
+            _lock: crate::portable::PortableLock,
+        },
+        Client(Arc<crate::client_mode::ClientState>),
     }
 
     fn show_main(app: &AppHandle) {
@@ -66,31 +72,59 @@ mod desktop {
             )
         };
         let state = app.state::<DesktopState>();
-        let mut host = state.host.lock().await;
         let query = serde_json::json!({"apiVersion":1,"requestId":next_id(),"expectedRevision":null,"payload":{}});
-        let snapshot = host.dispatch(Command::AppSnapshot, query).await;
-        let success = if let Ok(ApiResult::Ok { value, stamp, .. }) =
-            serde_json::from_value::<ApiResult<AppSnapshotDto>>(snapshot)
-        {
-            let Some(request) = tray_runtime_request(
-                value.runtime.phase,
-                value.runtime.connection_mode,
-                stamp,
-                next_id(),
-            ) else {
-                return;
-            };
-            host.dispatch(Command::RuntimeSet, request)
-                .await
-                .get("ok")
-                .and_then(Value::as_bool)
-                == Some(true)
-        } else {
-            false
+        let success = match &*state {
+            DesktopState::Standalone { host, .. } => {
+                let mut host = host.lock().await;
+                let snapshot = host.dispatch(Command::AppSnapshot, query).await;
+                let success = if let Ok(ApiResult::Ok { value, stamp, .. }) =
+                    serde_json::from_value::<ApiResult<AppSnapshotDto>>(snapshot)
+                {
+                    let Some(request) = tray_runtime_request(
+                        value.runtime.phase,
+                        value.runtime.connection_mode,
+                        stamp,
+                        next_id(),
+                    ) else {
+                        return;
+                    };
+                    host.dispatch(Command::RuntimeSet, request)
+                        .await
+                        .get("ok")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                } else {
+                    false
+                };
+                let events = host.drain_events();
+                drop(host);
+                emit_events(&app, events);
+                success
+            }
+            DesktopState::Client(client) => {
+                let snapshot = client.dispatch(&app, Command::AppSnapshot, query).await;
+                if let Ok(ApiResult::Ok { value, stamp, .. }) =
+                    serde_json::from_value::<ApiResult<AppSnapshotDto>>(snapshot)
+                {
+                    let Some(request) = tray_runtime_request(
+                        value.runtime.phase,
+                        value.runtime.connection_mode,
+                        stamp,
+                        next_id(),
+                    ) else {
+                        return;
+                    };
+                    client
+                        .dispatch(&app, Command::RuntimeSet, request)
+                        .await
+                        .get("ok")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                } else {
+                    false
+                }
+            }
         };
-        let events = host.drain_events();
-        drop(host);
-        emit_events(&app, events);
         let tooltip = if success {
             "pCryoxy"
         } else {
@@ -162,13 +196,18 @@ mod desktop {
         command: Command,
         request: Value,
     ) -> Value {
-        let (reply, events) = {
-            let mut host = state.host.lock().await;
-            let reply = host.dispatch(command, request).await;
-            (reply, host.drain_events())
-        };
-        emit_events(app, events);
-        reply
+        match &**state {
+            DesktopState::Standalone { host, .. } => {
+                let (reply, events) = {
+                    let mut host = host.lock().await;
+                    let reply = host.dispatch(command, request).await;
+                    (reply, host.drain_events())
+                };
+                emit_events(app, events);
+                reply
+            }
+            DesktopState::Client(client) => client.dispatch(app, command, request).await,
+        }
     }
 
     async fn dispatch_subscription_and_emit(
@@ -177,33 +216,38 @@ mod desktop {
         command: Command,
         request: Value,
     ) -> Value {
-        let prepared = {
-            let mut host = state.host.lock().await;
-            host.prepare_subscription_download(command, request)
-        };
-        let (cached, pending) = match prepared {
-            Ok(prepared) => prepared,
-            Err(reply) => return reply,
-        };
-        if let Some(reply) = cached {
-            return reply;
-        }
-        let pending =
-            pending.expect("subscription preparation must produce work or a cached reply");
-        let downloaded = pending.download().await;
-        let (reply, events) = {
-            let mut host = state.host.lock().await;
-            let reply = match downloaded {
-                Ok(downloaded) => host.complete_subscription_download(downloaded).await,
-                Err(failure) => {
-                    let (completion, code) = *failure;
-                    host.complete_subscription_error(completion, code)
+        match &**state {
+            DesktopState::Standalone { host, .. } => {
+                let prepared = {
+                    let mut host = host.lock().await;
+                    host.prepare_subscription_download(command, request)
+                };
+                let (cached, pending) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(reply) => return reply,
+                };
+                if let Some(reply) = cached {
+                    return reply;
                 }
-            };
-            (reply, host.drain_events())
-        };
-        emit_events(app, events);
-        reply
+                let pending =
+                    pending.expect("subscription preparation must produce work or a cached reply");
+                let downloaded = pending.download().await;
+                let (reply, events) = {
+                    let mut host = host.lock().await;
+                    let reply = match downloaded {
+                        Ok(downloaded) => host.complete_subscription_download(downloaded).await,
+                        Err(failure) => {
+                            let (completion, code) = *failure;
+                            host.complete_subscription_error(completion, code)
+                        }
+                    };
+                    (reply, host.drain_events())
+                };
+                emit_events(app, events);
+                reply
+            }
+            DesktopState::Client(client) => client.dispatch(app, command, request).await,
+        }
     }
 
     macro_rules! public_command {
@@ -308,9 +352,12 @@ mod desktop {
         state: State<'_, DesktopState>,
         request: Value,
     ) -> Result<Value, String> {
-        let (stamp, path) = {
-            let host = state.host.lock().await;
-            (host.stamp(), host.config().paths.root.clone())
+        let (stamp, path) = match &*state {
+            DesktopState::Standalone { host, .. } => {
+                let host = host.lock().await;
+                (host.stamp(), host.config().paths.root.clone())
+            }
+            DesktopState::Client(client) => (client.stamp(), client.data_dir().to_path_buf()),
         };
         open_data_dir_with(request, stamp, &path, |path| {
             let windows = std::env::var_os("WINDIR")
@@ -386,30 +433,38 @@ mod desktop {
         state: State<'_, DesktopState>,
         request: Value,
     ) -> Result<Value, String> {
-        let prepared = {
-            let mut host = state.host.lock().await;
-            host.prepare_confirmation(request)
-        };
-        let (cached, pending) = match prepared {
-            Ok(prepared) => prepared,
-            Err(reply) => return Ok(reply),
-        };
-        if let Some(reply) = cached {
-            return Ok(reply);
-        }
-        let pending = pending.ok_or_else(|| "confirmation_prepare_failed".to_owned())?;
-        let (prompt, completion) = pending.into_parts();
-        let accepted =
-            tokio::task::spawn_blocking(move || WindowsMessageBoxConfirmation.confirm(prompt))
+        match &*state {
+            DesktopState::Standalone { host, .. } => {
+                let prepared = {
+                    let mut host = host.lock().await;
+                    host.prepare_confirmation(request)
+                };
+                let (cached, pending) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(reply) => return Ok(reply),
+                };
+                if let Some(reply) = cached {
+                    return Ok(reply);
+                }
+                let pending = pending.ok_or_else(|| "confirmation_prepare_failed".to_owned())?;
+                let (prompt, completion) = pending.into_parts();
+                let accepted = tokio::task::spawn_blocking(move || {
+                    WindowsMessageBoxConfirmation.confirm(prompt)
+                })
                 .await
                 .map_err(|_| "confirmation_task_failed".to_owned())?;
-        let (reply, events) = {
-            let mut host = state.host.lock().await;
-            let reply = host.complete_confirmation(completion, accepted);
-            (reply, host.drain_events())
-        };
-        emit_events(&app, events);
-        Ok(reply)
+                let (reply, events) = {
+                    let mut host = host.lock().await;
+                    let reply = host.complete_confirmation(completion, accepted);
+                    (reply, host.drain_events())
+                };
+                emit_events(&app, events);
+                Ok(reply)
+            }
+            DesktopState::Client(client) => Ok(client
+                .dispatch(&app, Command::ConfirmationOpen, request)
+                .await),
+        }
     }
 
     #[tauri::command]
@@ -417,12 +472,14 @@ mod desktop {
         state: State<'_, DesktopState>,
         bytes: Vec<u8>,
     ) -> Result<String, String> {
-        state
-            .host
-            .lock()
-            .await
-            .stage_import_file(Zeroizing::new(bytes))
-            .map_err(|_| "invalid_import_file".to_owned())
+        match &*state {
+            DesktopState::Standalone { host, .. } => host
+                .lock()
+                .await
+                .stage_import_file(Zeroizing::new(bytes))
+                .map_err(|_| "invalid_import_file".to_owned()),
+            DesktopState::Client(_) => Err("unsupported_capability".to_owned()),
+        }
     }
 
     #[tauri::command]
@@ -430,12 +487,14 @@ mod desktop {
         state: State<'_, DesktopState>,
         ticket: String,
     ) -> Result<Vec<u8>, String> {
-        state
-            .host
-            .lock()
-            .await
-            .take_backup_export(&ticket)
-            .map_err(|_| "invalid_backup_ticket".to_owned())
+        match &*state {
+            DesktopState::Standalone { host, .. } => host
+                .lock()
+                .await
+                .take_backup_export(&ticket)
+                .map_err(|_| "invalid_backup_ticket".to_owned()),
+            DesktopState::Client(_) => Err("unsupported_capability".to_owned()),
+        }
     }
 
     #[tauri::command]
@@ -443,25 +502,37 @@ mod desktop {
         state: State<'_, DesktopState>,
         bytes: Vec<u8>,
     ) -> Result<String, String> {
-        state
-            .host
-            .lock()
-            .await
-            .stage_backup_file(Zeroizing::new(bytes))
-            .map_err(|_| "invalid_backup_file".to_owned())
+        match &*state {
+            DesktopState::Standalone { host, .. } => host
+                .lock()
+                .await
+                .stage_backup_file(Zeroizing::new(bytes))
+                .map_err(|_| "invalid_backup_file".to_owned()),
+            DesktopState::Client(_) => Err("unsupported_capability".to_owned()),
+        }
     }
 
     fn emit_and_stop(app: &AppHandle) {
         let Some(state) = app.try_state::<DesktopState>() else {
             return;
         };
-        let host = Arc::clone(&state.host);
-        tauri::async_runtime::block_on(async move {
-            let mut host = host.lock().await;
-            if host.stop_public().await.is_err() {
-                eprintln!("runtime shutdown failed");
+        match &*state {
+            DesktopState::Standalone { host, .. } => {
+                let host = Arc::clone(host);
+                tauri::async_runtime::block_on(async move {
+                    let mut host = host.lock().await;
+                    if host.stop_public().await.is_err() {
+                        eprintln!("runtime shutdown failed");
+                    }
+                });
             }
-        });
+            DesktopState::Client(client) => {
+                let client = Arc::clone(client);
+                tauri::async_runtime::block_on(async move {
+                    client.disconnect().await;
+                });
+            }
+        }
     }
 
     fn start_scheduler_loop(app: AppHandle) {
@@ -469,7 +540,10 @@ mod desktop {
             let Some(state) = app.try_state::<DesktopState>() else {
                 return;
             };
-            let host = Arc::clone(&state.host);
+            let DesktopState::Standalone { host, .. } = &*state else {
+                return;
+            };
+            let host = Arc::clone(host);
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             interval.tick().await;
             let mut last_probe = tokio::time::Instant::now();
@@ -496,7 +570,10 @@ mod desktop {
             let Some(state) = app.try_state::<DesktopState>() else {
                 return;
             };
-            let host = Arc::clone(&state.host);
+            let DesktopState::Standalone { host, .. } = &*state else {
+                return;
+            };
+            let host = Arc::clone(host);
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 interval.tick().await;
@@ -534,6 +611,34 @@ mod desktop {
         });
     }
 
+    fn show_startup_error(message: &str) {
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONERROR: u32 = 0x0000_0010;
+        const MB_SETFOREGROUND: u32 = 0x0001_0000;
+        const MB_TOPMOST: u32 = 0x0004_0000;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(
+                h_wnd: *mut std::ffi::c_void,
+                lp_text: *const u16,
+                lp_caption: *const u16,
+                u_type: u32,
+            ) -> i32;
+        }
+
+        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        let caption: Vec<u16> = "pCryoxy".encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
+            );
+        }
+    }
+
     pub fn run() {
         tauri::Builder::default()
             .setup(|app| {
@@ -543,27 +648,52 @@ mod desktop {
                     .parent()
                     .ok_or("pCryoxy executable has no parent")?;
                 let legacy = app.path().app_local_data_dir().ok();
-                let data_dir = crate::portable::resolve_data_dir(exe_dir, legacy.as_deref())
-                    .ok_or("pCryoxy data directory unavailable")?;
-                let core = crate::portable::core_path(exe_dir);
-                let config = HostConfig::windows(
-                    HostPaths::new(data_dir),
-                    core,
-                    "https://www.gstatic.com/generate_204",
-                );
-                let host = open_windows(
-                    config,
-                    Arc::new(WindowsRegistryProxy),
-                    Arc::new(WindowsMessageBoxConfirmation),
-                )
-                .map_err(|error| format!("runtime initialization: {error}"))?;
-                app.manage(DesktopState {
-                    host: host.into_shared(),
-                });
-                install_tray(app)?;
-                start_scheduler_loop(app.handle().clone());
-                start_subscription_loop(app.handle().clone());
-                Ok(())
+                match crate::portable::acquire_data_root(exe_dir, legacy.as_deref()) {
+                    Ok(crate::portable::DataRootResolution::Standalone { data_dir, lock }) => {
+                        let core = crate::portable::core_path(exe_dir);
+                        let config = HostConfig::windows(
+                            HostPaths::new(data_dir),
+                            core,
+                            "https://www.gstatic.com/generate_204",
+                        );
+                        let host = open_windows(
+                            config,
+                            Arc::new(WindowsRegistryProxy),
+                            Arc::new(WindowsMessageBoxConfirmation),
+                        )
+                        .map_err(|error| format!("runtime initialization: {error}"))?;
+                        app.manage(DesktopState::Standalone {
+                            host: host.into_shared(),
+                            _lock: lock,
+                        });
+                        install_tray(app)?;
+                        start_scheduler_loop(app.handle().clone());
+                        start_subscription_loop(app.handle().clone());
+                        Ok(())
+                    }
+                    Ok(crate::portable::DataRootResolution::LockedByPeer { data_dir }) => {
+                        let client =
+                            crate::client_mode::ClientState::connect(data_dir).map_err(|code| {
+                                let code_str = serde_json::to_value(code)
+                                    .ok()
+                                    .and_then(|v| v.as_str().map(str::to_owned))
+                                    .unwrap_or_else(|| "unknown".to_owned());
+                                let msg = format!(
+                                    "数据目录已被其他实例锁定，但无法连接后台服务（{code_str}）。"
+                                );
+                                show_startup_error(&msg);
+                                msg
+                            })?;
+                        app.manage(DesktopState::Client(Arc::new(client)));
+                        install_tray(app)?;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let msg = format!("pCryoxy 无法安全访问数据目录：{error}");
+                        show_startup_error(&msg);
+                        Err(msg.into())
+                    }
+                }
             })
             .on_window_event(|window, event| {
                 if window.label() == "main"

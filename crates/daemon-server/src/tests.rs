@@ -307,3 +307,194 @@ fn lagging_subscriber_resyncs_and_idle_expired_session_is_disconnected() {
         ));
     });
 }
+
+struct MultiPeerAuth;
+
+impl Authenticator for MultiPeerAuth {
+    fn authenticate(
+        &self,
+        evidence: TransportEvidence,
+    ) -> Call<'_, Result<crate::contract::AuthContext, ErrorCode>> {
+        Box::pin(async move {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(crate::contract::AuthContext::new(
+                evidence.0,
+                id,
+                Instant::now() + Duration::from_secs(60),
+            ))
+        })
+    }
+
+    fn authorize(
+        &self,
+        context: &crate::contract::AuthContext,
+        _: Command,
+    ) -> Result<(), ErrorCode> {
+        context.validate()
+    }
+}
+
+struct OpHost {
+    calls: u32,
+}
+
+impl HostBackend for OpHost {
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            config_revision: "1".into(),
+            instance_id: None,
+            epoch: None,
+        }
+    }
+
+    fn dispatch(&mut self, command: Command, _: Value) -> Call<'_, Value> {
+        self.calls += 1;
+        let calls = self.calls;
+        Box::pin(async move {
+            if command == Command::UpdatesCheck {
+                json!({"ok": true, "value": {"operationId": "op-owned-by-a"}, "stamp": self.stamp()})
+            } else {
+                json!({"ok": true, "value": calls, "stamp": self.stamp()})
+            }
+        })
+    }
+
+    fn event_snapshot(&self) -> Result<EventSubscriptionDto, ErrorCode> {
+        unreachable!("unused in OpHost")
+    }
+
+    fn drain_events(&mut self) -> Vec<AppEvent> {
+        Vec::new()
+    }
+
+    fn stop(&mut self) -> Call<'_, Result<(), ErrorCode>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn c18_2_and_b1_blocks_cache_exclusions_and_operation_ownership() {
+    runtime().block_on(async {
+        let peer_a = require(local_peer());
+        #[cfg(windows)]
+        let peer_b = crate::contract::Peer::Windows {
+            sid: "S-1-5-21-0-0-0-1001".into(),
+            session: 99,
+        };
+        #[cfg(not(windows))]
+        let peer_b = crate::contract::Peer::Unix(99999);
+
+        let auth = Arc::new(MultiPeerAuth);
+        let gateway = Gateway::new(Box::new(OpHost { calls: 0 }), auth.clone());
+        let ctx_a = require(auth.authenticate(TransportEvidence(peer_a)).await);
+        let ctx_b = require(auth.authenticate(TransportEvidence(peer_b)).await);
+
+        let blocked = [
+            (Command::NodeCredentialsReveal, json!({"id": "1"})),
+            (
+                Command::NodeCredentialsReplace,
+                json!({"id": "1", "credentials": {"kind": "vless", "uuid": "x"}}),
+            ),
+            (
+                Command::ImportSubmit,
+                json!({"input": {"kind": "node_credentials", "protocol": "vless"}}),
+            ),
+            (
+                Command::NodeUpdate,
+                json!({"id": "1", "credentials": {"kind": "vless"}}),
+            ),
+            (Command::ImportFromFile, json!({"ticket": "t-1"})),
+            (
+                Command::ConfigExportBackup,
+                json!({"includeCredentials": false}),
+            ),
+            (Command::ConfigImportBackup, json!({"ticket": "b-1"})),
+        ];
+        for (idx, (cmd, payload)) in blocked.into_iter().enumerate() {
+            let reply = gateway
+                .dispatch(
+                    ctx_a.clone(),
+                    cmd,
+                    request(10 + idx as u32, Some("1"), payload),
+                )
+                .await;
+            assert_eq!(
+                reply["error"]["code"],
+                "unsupported_capability",
+                "command {} must be blocked",
+                cmd.name()
+            );
+        }
+
+        // Sensitive reply (NodeDetailGet) is never served from gateway cache.
+        let detail_req = request(30, None, json!({"id": "1"}));
+        let first = gateway
+            .dispatch(ctx_a.clone(), Command::NodeDetailGet, detail_req.clone())
+            .await;
+        let second = gateway
+            .dispatch(ctx_a.clone(), Command::NodeDetailGet, detail_req)
+            .await;
+        assert_ne!(first["value"], second["value"]);
+
+        // Operation ownership: UpdatesCheck on A creates op-owned-by-a; B cannot get/cancel it.
+        let started = gateway
+            .dispatch(
+                ctx_a.clone(),
+                Command::UpdatesCheck,
+                request(40, None, json!({})),
+            )
+            .await;
+        assert_eq!(started["value"]["operationId"], "op-owned-by-a");
+        let denied_get = gateway
+            .dispatch(
+                ctx_b.clone(),
+                Command::OperationGet,
+                request(41, None, json!({"id": "op-owned-by-a"})),
+            )
+            .await;
+        assert_eq!(denied_get["error"]["code"], "permission_denied");
+        let denied_cancel = gateway
+            .dispatch(
+                ctx_b,
+                Command::OperationCancel,
+                request(42, None, json!({"id": "op-owned-by-a"})),
+            )
+            .await;
+        assert_eq!(denied_cancel["error"]["code"], "permission_denied");
+        let allowed_get = gateway
+            .dispatch(
+                ctx_a,
+                Command::OperationGet,
+                request(43, None, json!({"id": "op-owned-by-a"})),
+            )
+            .await;
+        assert_eq!(allowed_get["ok"], true);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn should_rebuild_on_accept_error_handles_232_and_rejects_unrelated_errors() {
+    use crate::ipc::windows::should_rebuild_on_accept_error;
+    use std::io::{Error, ErrorKind};
+
+    assert!(should_rebuild_on_accept_error(&Error::from_raw_os_error(
+        232
+    )));
+    assert!(should_rebuild_on_accept_error(&Error::from(
+        ErrorKind::BrokenPipe
+    )));
+    assert!(!should_rebuild_on_accept_error(&Error::from(
+        ErrorKind::ConnectionReset
+    )));
+    assert!(!should_rebuild_on_accept_error(&Error::from_raw_os_error(
+        5
+    )));
+    assert!(!should_rebuild_on_accept_error(&Error::from(
+        ErrorKind::PermissionDenied
+    )));
+    assert!(!should_rebuild_on_accept_error(&Error::from(
+        ErrorKind::NotFound
+    )));
+}

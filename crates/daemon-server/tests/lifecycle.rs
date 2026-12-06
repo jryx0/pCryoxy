@@ -229,3 +229,152 @@ async fn empty_connection(path: &std::path::Path) -> std::io::Result<()> {
     drop(connect(path).await?);
     Ok(())
 }
+
+#[test]
+fn writer_guard_and_std_try_lock_are_mutually_exclusive() {
+    use std::fs::{OpenOptions, TryLockError};
+
+    let fixture = Fixture::new("writer-lock-mutex");
+    let guard = fixture.lock();
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.0.root.join(".writer.lock"))
+        .expect("open writer lock");
+    assert!(matches!(
+        lock_file.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    drop(guard);
+
+    lock_file.try_lock().expect("lock after guard drop");
+    assert!(WriterGuard::acquire(&fixture.0).is_err());
+    drop(lock_file);
+}
+
+#[cfg(windows)]
+#[test]
+fn rapid_win32_connect_disconnect_stress_recovers_endpoint() {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::time::Duration;
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let fixture = Fixture::new("stress-232");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let paths = fixture.0.clone();
+        let daemon = tokio::spawn(async move {
+            daemon_server::service::run_local(paths, async {
+                let _ = shutdown.await;
+            })
+            .await
+        });
+
+        let snap_req = serde_json::json!({
+            "apiVersion": 1,
+            "requestId": "00000000-0000-4000-8000-000000000001",
+            "expectedRevision": null,
+            "payload": {}
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let Ok(client) =
+                daemon_server::ipc::client::DaemonClient::for_data_root(&fixture.0.root)
+                && client
+                    .send_command(
+                        plugin_sdk::public_dto::Command::AppSnapshot,
+                        snap_req.clone(),
+                        |_| Box::pin(async { false }),
+                    )
+                    .await
+                    .is_ok()
+            {
+                break client;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "daemon did not become ready"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        client.disconnect().await;
+
+        let endpoint = client.endpoint().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let wide: Vec<u16> = endpoint
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            for _ in 0..1000 {
+                let handle = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        ptr::null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        ptr::null_mut(),
+                    )
+                };
+                if handle != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                }
+                std::thread::yield_now();
+            }
+        })
+        .await
+        .unwrap();
+
+        let reply = client
+            .send_command(
+                plugin_sdk::public_dto::Command::AppSnapshot,
+                serde_json::json!({
+                    "apiVersion": 1,
+                    "requestId": "00000000-0000-4000-8000-000000000002",
+                    "expectedRevision": null,
+                    "payload": {}
+                }),
+                |_| Box::pin(async { false }),
+            )
+            .await
+            .ok()
+            .expect("daemon client recovers after 1000 immediate drops");
+        assert_eq!(reply["ok"], true);
+        client.disconnect().await;
+
+        let _ = stop.send(());
+        let res = tokio::time::timeout(Duration::from_secs(10), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_ok());
+    });
+}

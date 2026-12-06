@@ -9,7 +9,7 @@ use core_ir::{
     NodeId, ParsedChange, PortRange, ProxyGroup, RoutingRule, RuleId, SniffProtocol, Strategy,
     ValidatedSnapshot, validate_change,
 };
-use engine_scheduler::{ProbePolicy, Scheduler, SchedulerCore};
+use engine_scheduler::{Http204Prober, ProbePolicy, Scheduler, SchedulerCore};
 use plugin_sdk::error::CoreError;
 use plugin_sdk::plan::{ReloadMode, RoutePlan, VersionStamp};
 use plugin_sdk::public_dto::{
@@ -90,6 +90,124 @@ impl HostConfig {
             event_capacity: DEFAULT_EVENT_CAPACITY,
             proxy_enabled: true,
             connection_relay: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) enum HostMode {
+    Desktop,
+    DaemonNoCore,
+    DaemonWithCore,
+}
+
+pub(crate) struct BufferedProber {
+    fallback: Http204Prober,
+    staged: std::sync::Mutex<Option<BTreeMap<NodeId, engine_scheduler::ProbeResult>>>,
+}
+
+impl BufferedProber {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(crate) fn new() -> Self {
+        Self {
+            fallback: Http204Prober::new(),
+            staged: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn install(&self, results: BTreeMap<NodeId, engine_scheduler::ProbeResult>) {
+        if let Ok(mut guard) = self.staged.lock() {
+            *guard = Some(results);
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.staged.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl engine_scheduler::ProbeTransport for BufferedProber {
+    fn probe(
+        &self,
+        route: &plugin_xray::ProbeRoute,
+        target: &str,
+        timeout: Duration,
+    ) -> engine_scheduler::ProbeResult {
+        if let Ok(mut guard) = self.staged.lock()
+            && let Some(map) = guard.as_mut()
+            && let Some(result) = map.remove(&route.node_id())
+        {
+            return result;
+        }
+        self.fallback.probe(route, target, timeout)
+    }
+}
+
+fn stamp_key(stamp: &VersionStamp) -> (String, u64, u64) {
+    (
+        stamp.instance_id.clone(),
+        stamp.epoch,
+        stamp.config_revision,
+    )
+}
+
+pub struct PreparedProbeBatch {
+    batch: Vec<NodeId>,
+    routes: Vec<plugin_xray::ProbeRoute>,
+    probe_url: Zeroizing<String>,
+    timeout: Duration,
+    stamp: (String, u64, u64),
+    revision: u64,
+    generation: u64,
+}
+
+pub struct CompletedProbeBatch {
+    batch: Vec<NodeId>,
+    results: BTreeMap<NodeId, engine_scheduler::ProbeResult>,
+    stamp: (String, u64, u64),
+    revision: u64,
+    generation: u64,
+}
+
+impl PreparedProbeBatch {
+    pub fn batch_ids(&self) -> Vec<u64> {
+        self.batch.iter().map(|node| node.0).collect()
+    }
+
+    pub async fn run(self) -> CompletedProbeBatch {
+        let prober = Arc::new(Http204Prober::new());
+        let mut tasks = tokio::task::JoinSet::new();
+        let timeout = self.timeout;
+        for route in self.routes {
+            let prober = Arc::clone(&prober);
+            let target = self.probe_url.clone();
+            tasks.spawn_blocking(move || {
+                (
+                    route.node_id(),
+                    engine_scheduler::ProbeTransport::probe(
+                        &*prober,
+                        &route,
+                        target.as_str(),
+                        timeout,
+                    ),
+                )
+            });
+        }
+        let mut results = BTreeMap::new();
+        while let Some(item) = tasks.join_next().await {
+            if let Ok((node, result)) = item {
+                results.insert(node, result);
+            }
+        }
+        CompletedProbeBatch {
+            batch: self.batch,
+            results,
+            stamp: self.stamp,
+            revision: self.revision,
+            generation: self.generation,
         }
     }
 }
@@ -298,8 +416,12 @@ pub struct RuntimeHost<C, S, B, K> {
     snapshot: ValidatedSnapshot,
     status: HostStatus,
     state_diverged: bool,
-    headless: bool,
+    mode: HostMode,
     support_status: SupportStatus,
+    prober_buffer: Option<Arc<BufferedProber>>,
+    probe_clock: Option<Arc<engine_scheduler::MonotonicClock>>,
+    probe_generation: u64,
+    last_probe_stamp: Option<(String, u64, u64)>,
     events: Option<EventReceiver>,
     events_serialized: VecDeque<AppEvent>,
     operation_counter: u64,
@@ -866,8 +988,12 @@ where
             snapshot,
             status: HostStatus::Stopped,
             state_diverged: false,
-            headless: false,
+            mode: HostMode::Desktop,
             support_status: SupportStatus::Supported,
+            prober_buffer: None,
+            probe_clock: None,
+            probe_generation: 0,
+            last_probe_stamp: None,
             events: None,
             events_serialized: VecDeque::new(),
             operation_counter: 0,
@@ -894,8 +1020,24 @@ where
 
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn enable_headless_mode(&mut self) {
-        self.headless = true;
+        self.mode = HostMode::DaemonNoCore;
         self.support_status = SupportStatus::Planned;
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn enable_daemon_core_mode(&mut self) {
+        self.mode = HostMode::DaemonWithCore;
+        self.support_status = SupportStatus::Supported;
+    }
+
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(crate) fn attach_probe_runtime(
+        &mut self,
+        prober: Arc<BufferedProber>,
+        clock: Arc<engine_scheduler::MonotonicClock>,
+    ) {
+        self.prober_buffer = Some(prober);
+        self.probe_clock = Some(clock);
     }
 
     pub fn start_event_feed(&mut self) -> Result<(), ErrorCode> {
@@ -964,6 +1106,8 @@ where
         let stopped = self.scheduler.stop().await;
         let restored = self.restore_owned_proxy();
         self.status = HostStatus::Stopped;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.last_probe_stamp = None;
         self.sync_connection_relay().await;
         write_pointer(&self.config.paths, &self.state)
             .map_err(|_| ErrorCode::DiskMemoryDiverged)?;
@@ -1151,6 +1295,170 @@ where
         Ok(())
     }
 
+    pub async fn prepare_probe_batch(
+        &mut self,
+        explicit: Option<Vec<u64>>,
+        already_probed: &BTreeSet<u64>,
+    ) -> Result<Option<PreparedProbeBatch>, ErrorCode> {
+        if !matches!(self.status, HostStatus::Ready) {
+            return if explicit.is_some() {
+                Err(ErrorCode::CoreUnavailable)
+            } else {
+                Ok(None)
+            };
+        }
+        let stamp = self
+            .scheduler
+            .core_mut()
+            .recover()
+            .await
+            .map_err(|_| ErrorCode::CoreUnavailable)?;
+        let key = stamp_key(&stamp);
+        if self.last_probe_stamp.as_ref() != Some(&key) {
+            self.scheduler
+                .accept_snapshot(self.snapshot.clone(), &stamp)
+                .await
+                .map_err(|_| ErrorCode::CoreUnavailable)?;
+            self.last_probe_stamp = Some(key.clone());
+        }
+        let policy = self.scheduler.policy();
+        let available: BTreeSet<NodeId> = self
+            .snapshot
+            .as_snapshot()
+            .nodes
+            .iter()
+            .filter(|node| !node.has_missing_secrets())
+            .map(|node| node.id)
+            .collect();
+        let due: Vec<NodeId> = if let Some(requested) = explicit {
+            let mut wanted = BTreeSet::new();
+            for id in requested {
+                let node = NodeId(id);
+                if available.contains(&node) && !already_probed.contains(&id) {
+                    wanted.insert(node);
+                }
+            }
+            wanted.into_iter().collect()
+        } else {
+            let now = self
+                .probe_clock
+                .as_ref()
+                .map(|clock| engine_scheduler::Clock::now(&**clock))
+                .unwrap_or_default();
+            self.scheduler
+                .health_observations()
+                .into_iter()
+                .filter(|item| {
+                    available.contains(&item.node_id)
+                        && !already_probed.contains(&item.node_id.0)
+                        && item
+                            .observed_at
+                            .is_none_or(|observed| now.saturating_sub(observed) >= policy.period)
+                })
+                .map(|item| item.node_id)
+                .collect()
+        };
+        let batch: Vec<NodeId> = due.into_iter().take(policy.concurrency).collect();
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        self.scheduler
+            .core_mut()
+            .replace_probe_nodes(batch.clone())
+            .await
+            .map_err(|_| ErrorCode::CoreUnavailable)?;
+        let routes = self
+            .scheduler
+            .core()
+            .probe_routes()
+            .map_err(|_| ErrorCode::CoreUnavailable)?;
+        Ok(Some(PreparedProbeBatch {
+            batch,
+            routes,
+            probe_url: Zeroizing::new(self.state.probe_url.clone()),
+            timeout: policy.timeout,
+            stamp: key,
+            revision: self.snapshot.as_snapshot().revision.get(),
+            generation: self.probe_generation,
+        }))
+    }
+
+    pub async fn complete_probe_batch(
+        &mut self,
+        completed: CompletedProbeBatch,
+        emit_events: bool,
+    ) -> Result<bool, ErrorCode> {
+        if !matches!(self.status, HostStatus::Ready)
+            || self.snapshot.as_snapshot().revision.get() != completed.revision
+            || self
+                .scheduler
+                .core()
+                .current_stamp()
+                .as_ref()
+                .map(stamp_key)
+                != Some(completed.stamp)
+            || self.probe_generation != completed.generation
+        {
+            return Ok(false);
+        }
+        struct BufferGuard(Option<Arc<BufferedProber>>);
+        impl Drop for BufferGuard {
+            fn drop(&mut self) {
+                if let Some(buffer) = &self.0 {
+                    buffer.clear();
+                }
+            }
+        }
+        let baseline = self.probe_baseline();
+        if let Some(buffer) = &self.prober_buffer {
+            buffer.install(completed.results);
+        }
+        let _guard = BufferGuard(self.prober_buffer.clone());
+        self.scheduler
+            .probe_round_for(completed.batch)
+            .await
+            .map_err(|_| ErrorCode::CoreUnavailable)?;
+        self.log_probe(baseline);
+        if emit_events {
+            self.emit_health_batch();
+        }
+        Ok(true)
+    }
+
+    pub fn finish_probe_command(&mut self) -> Result<serde_json::Value, ErrorCode> {
+        let operation = self
+            .operation(OperationKind::Probe, OperationState::Applied)
+            .map_err(|_| ErrorCode::InternalError)?;
+        self.emit(EventPayload::OperationChanged {
+            operation: {
+                let bytes = serde_json::to_vec(&operation).map_err(|_| ErrorCode::InternalError)?;
+                serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InternalError)?
+            },
+        });
+        let stamp = self.stamp();
+        api_ok(Accepted::new(operation.id), stamp)
+    }
+
+    pub fn decode_probe_nodes(&self, request: serde_json::Value) -> Result<Vec<u64>, ErrorCode> {
+        let request = Self::decode_request::<ProbeRequest>(Command::ProbeStart, request)?;
+        if request.payload.node_ids.is_empty() {
+            Ok(self
+                .snapshot
+                .as_snapshot()
+                .nodes
+                .iter()
+                .map(|node| node.id.0)
+                .collect())
+        } else {
+            request
+                .payload
+                .node_ids
+                .iter()
+                .map(|id| decimal_id(id, "node"))
+                .collect::<Result<Vec<_>, _>>()
+        }
+    }
+
     pub fn probe_interval(&self) -> Duration {
         self.scheduler.policy().period
     }
@@ -1299,7 +1607,7 @@ where
         if self.state_diverged && !command.is_query() {
             return api_err(ErrorCode::DiskMemoryDiverged, self.stamp());
         }
-        if self.headless
+        if matches!(self.mode, HostMode::DaemonNoCore)
             && !matches!(
                 command,
                 Command::AppSnapshot
@@ -1321,7 +1629,7 @@ where
             };
             return api_err(code, self.stamp());
         }
-        let original = (!self.headless
+        let original = (matches!(self.mode, HostMode::Desktop)
             && !matches!(
                 command,
                 Command::NodeCredentialsReveal
@@ -1428,13 +1736,13 @@ where
     fn runtime_dto(&self) -> RuntimeDto {
         let stamp = self.stamp();
         RuntimeDto {
-            platform: if self.headless && cfg!(target_os = "linux") {
+            platform: if !matches!(self.mode, HostMode::Desktop) && cfg!(target_os = "linux") {
                 Platform::Linux
             } else {
                 Platform::Windows
             },
             arch: std::env::consts::ARCH.to_owned(),
-            libc: if self.headless && cfg!(target_os = "linux") {
+            libc: if !matches!(self.mode, HostMode::Desktop) && cfg!(target_os = "linux") {
                 Some(if cfg!(target_env = "musl") {
                     plugin_sdk::public_dto::Libc::Musl
                 } else {
@@ -1461,7 +1769,8 @@ where
                 ConnectionMode::Vpn => ConnectionMode::Vpn,
             },
             stamp,
-            core_version: (!self.headless).then(|| "v26.11.9".to_owned()),
+            core_version: (!matches!(self.mode, HostMode::DaemonNoCore))
+                .then(|| "v26.11.9".to_owned()),
             bridge_version: None,
             geo_version: None,
             sync_state: if self.state_diverged {
@@ -4303,6 +4612,7 @@ where
             .set_policy(policy)
             .map_err(|_| ErrorCode::InvalidInput)?;
         self.state = state;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
         let stamp = self.stamp();
         api_ok(
             self.operation(OperationKind::ConfigApply, OperationState::Applied)
@@ -4445,6 +4755,8 @@ where
                 }
                 self.state.connection_mode = mode;
                 self.status = HostStatus::Ready;
+                self.probe_generation = self.probe_generation.wrapping_add(1);
+                self.last_probe_stamp = Some(stamp_key(&stamp));
                 if write_pointer(&self.config.paths, &self.state).is_err() {
                     let _ = self.restore_owned_proxy();
                     let _ = self.scheduler.stop().await;
@@ -4471,6 +4783,8 @@ where
                 let restored = self.restore_owned_proxy();
                 self.state.connection_mode = ConnectionMode::LocalProxy;
                 self.status = HostStatus::Stopped;
+                self.probe_generation = self.probe_generation.wrapping_add(1);
+                self.last_probe_stamp = None;
                 write_pointer(&self.config.paths, &self.state)
                     .map_err(|_| ErrorCode::DiskMemoryDiverged)?;
                 self.emit(EventPayload::RuntimeChanged {

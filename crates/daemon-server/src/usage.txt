@@ -1,10 +1,10 @@
-Usage: pcryoxy-daemon --data-dir <private-data-root>
+Usage: pcryoxy-daemon --data-dir <private-data-root> [--core-dir <verified-core-dir>]
 
 Runs in the foreground on Windows or Linux until Ctrl+C (or SIGTERM on
 Linux). Use a dedicated local data root, not one shared with a running
 desktop host. Linux requires a non-root identity and a 0700 data root.
 The daemon opens the control endpoint only after recovering committed state.
-The data plane is not implemented in PC-18a (stopped/planned).
+Without --core-dir (or on Linux), the data plane remains stopped/planned.
 
 Local control frames are a 32-bit big-endian byte length followed by UTF-8
 JSON (requests up to 64 KiB). Use {"command": "...", "request": {...}}
