@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,11 +14,18 @@ use tauri::{AppHandle, Emitter};
 
 const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(250);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
-const RESYNC_OPEN_MAX_ATTEMPTS: usize = 20;
 
 struct EventTaskHandle {
     intentional_close: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) struct ClientState {
@@ -28,17 +35,31 @@ pub(crate) struct ClientState {
     event_task: tokio::sync::Mutex<Option<EventTaskHandle>>,
     disconnected: Arc<AtomicBool>,
     resync_pending: Arc<AtomicBool>,
+    open_generation: Arc<AtomicU64>,
+    resync_open_in_flight: Arc<AtomicUsize>,
+    resync_open_attempts: Arc<AtomicUsize>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     retry_base: Duration,
+    max_retry_backoff: Duration,
 }
 
 impl ClientState {
     pub(crate) fn connect(data_dir: PathBuf) -> Result<Self, ErrorCode> {
-        Self::connect_with_retry_base(data_dir, DEFAULT_RETRY_BASE)
+        Self::connect_with_backoff(data_dir, DEFAULT_RETRY_BASE, MAX_RETRY_BACKOFF)
     }
 
+    #[cfg(test)]
     pub(crate) fn connect_with_retry_base(
         data_dir: PathBuf,
         retry_base: Duration,
+    ) -> Result<Self, ErrorCode> {
+        Self::connect_with_backoff(data_dir, retry_base, MAX_RETRY_BACKOFF)
+    }
+
+    pub(crate) fn connect_with_backoff(
+        data_dir: PathBuf,
+        retry_base: Duration,
+        max_retry_backoff: Duration,
     ) -> Result<Self, ErrorCode> {
         let client = Arc::new(DaemonClient::for_data_root(&data_dir)?);
         let snapshot_req = json!({
@@ -63,8 +84,18 @@ impl ClientState {
             event_task: tokio::sync::Mutex::new(None),
             disconnected: Arc::new(AtomicBool::new(false)),
             resync_pending: Arc::new(AtomicBool::new(false)),
+            open_generation: Arc::new(AtomicU64::new(0)),
+            resync_open_in_flight: Arc::new(AtomicUsize::new(0)),
+            resync_open_attempts: Arc::new(AtomicUsize::new(0)),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
             retry_base,
+            max_retry_backoff,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resync_open_attempts(&self) -> usize {
+        self.resync_open_attempts.load(Ordering::SeqCst)
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -132,84 +163,75 @@ impl ClientState {
         F: FnOnce() -> Arc<dyn Fn(AppEvent) + Send + Sync>,
     {
         if command == Command::EventsClose {
+            if self.resync_open_in_flight.load(Ordering::SeqCst) > 0 {
+                self.resync_pending.store(false, Ordering::SeqCst);
+            }
+            self.open_generation.fetch_add(1, Ordering::SeqCst);
+            self.cancel_notify.notify_waiters();
             self.stop_event_task().await;
             return self.send(Command::EventsClose, request).await;
         }
 
         if command == Command::EventsOpen {
+            let my_gen = self.open_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.cancel_notify.notify_waiters();
             let is_resync = self.resync_pending.load(Ordering::SeqCst);
-            let mut backoff = self.retry_base.max(Duration::from_millis(5));
+            let max_backoff = self.max_retry_backoff.max(Duration::from_millis(5));
+            let mut backoff = self
+                .retry_base
+                .max(Duration::from_millis(5))
+                .min(max_backoff);
             let opened = if is_resync {
-                let mut attempt = 0usize;
+                self.resync_open_in_flight.fetch_add(1, Ordering::SeqCst);
+                let _in_flight = InFlightGuard(Arc::clone(&self.resync_open_in_flight));
                 loop {
-                    if self.disconnected.load(Ordering::SeqCst) {
-                        return gateway_error(ErrorCode::CoreUnavailable, self.stamp());
+                    if self.disconnected.load(Ordering::SeqCst)
+                        || self.open_generation.load(Ordering::SeqCst) != my_gen
+                    {
+                        break Err(ErrorCode::CoreUnavailable);
                     }
                     let reply = self.send_raw(Command::EventsOpen, request.clone()).await;
                     match reply {
                         Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
-                            let Some(stream_id) = reply
-                                .pointer("/value/streamId")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
+                            let Ok((stream_id, sequence, initial_sequence)) =
+                                extract_stream_info(&reply)
                             else {
                                 return gateway_error(ErrorCode::InternalError, self.stamp());
                             };
-                            let Some(sequence) = reply
-                                .pointer("/value/sequence")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                            else {
-                                return gateway_error(ErrorCode::InternalError, self.stamp());
-                            };
-                            let initial_sequence = sequence.parse::<u64>().unwrap_or(0);
                             match self.client.subscribe_events(&stream_id, &sequence).await {
                                 Ok(stream) => {
                                     break Ok((reply, stream, stream_id, initial_sequence));
                                 }
-                                Err(
-                                    code
-                                    @ (ErrorCode::CoreUnavailable | ErrorCode::DeadlineUnknown),
-                                ) => {
-                                    attempt += 1;
-                                    if attempt >= RESYNC_OPEN_MAX_ATTEMPTS {
-                                        break Err(code);
-                                    }
+                                Err(ErrorCode::CoreUnavailable | ErrorCode::DeadlineUnknown) => {
+                                    self.resync_open_attempts.fetch_add(1, Ordering::SeqCst);
                                 }
                                 Err(code) => break Err(code),
                             }
                         }
                         Ok(reply) => return reply,
-                        Err(code @ (ErrorCode::CoreUnavailable | ErrorCode::DeadlineUnknown)) => {
-                            attempt += 1;
-                            if attempt >= RESYNC_OPEN_MAX_ATTEMPTS {
-                                break Err(code);
-                            }
+                        Err(ErrorCode::CoreUnavailable | ErrorCode::DeadlineUnknown) => {
+                            self.resync_open_attempts.fetch_add(1, Ordering::SeqCst);
                         }
                         Err(code) => break Err(code),
                     }
-                    tokio::time::sleep(backoff).await;
-                    backoff = backoff.saturating_mul(2).min(MAX_RETRY_BACKOFF);
+                    let notified = self.cancel_notify.notified();
+                    if self.disconnected.load(Ordering::SeqCst)
+                        || self.open_generation.load(Ordering::SeqCst) != my_gen
+                    {
+                        break Err(ErrorCode::CoreUnavailable);
+                    }
+                    let _ = tokio::time::timeout(backoff, notified).await;
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
                 }
             } else {
                 let reply = self.send_raw(Command::EventsOpen, request).await;
                 match reply {
                     Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
-                        let Some(stream_id) = reply
-                            .pointer("/value/streamId")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
+                        let Ok((stream_id, sequence, initial_sequence)) =
+                            extract_stream_info(&reply)
                         else {
                             return gateway_error(ErrorCode::InternalError, self.stamp());
                         };
-                        let Some(sequence) = reply
-                            .pointer("/value/sequence")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                        else {
-                            return gateway_error(ErrorCode::InternalError, self.stamp());
-                        };
-                        let initial_sequence = sequence.parse::<u64>().unwrap_or(0);
                         match self.client.subscribe_events(&stream_id, &sequence).await {
                             Ok(stream) => Ok((reply, stream, stream_id, initial_sequence)),
                             Err(code) => Err(code),
@@ -224,6 +246,12 @@ impl ClientState {
                 Ok(parts) => parts,
                 Err(code) => return gateway_error(code, self.stamp()),
             };
+
+            if self.disconnected.load(Ordering::SeqCst)
+                || self.open_generation.load(Ordering::SeqCst) != my_gen
+            {
+                return gateway_error(ErrorCode::CoreUnavailable, self.stamp());
+            }
 
             self.resync_pending.store(false, Ordering::SeqCst);
             self.stop_event_task().await;
@@ -244,6 +272,7 @@ impl ClientState {
                         intentional_close: close_flag,
                         resync_pending,
                         retry_base,
+                        max_retry_backoff: max_backoff,
                     },
                     stream,
                     move |event| emitter(event),
@@ -267,9 +296,26 @@ impl ClientState {
     pub(crate) async fn disconnect(&self) {
         self.disconnected.store(true, Ordering::SeqCst);
         self.resync_pending.store(false, Ordering::SeqCst);
+        self.open_generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
         self.stop_event_task().await;
         self.client.disconnect().await;
     }
+}
+
+fn extract_stream_info(reply: &Value) -> Result<(String, String, u64), ErrorCode> {
+    let stream_id = reply
+        .pointer("/value/streamId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or(ErrorCode::InternalError)?;
+    let sequence = reply
+        .pointer("/value/sequence")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or(ErrorCode::InternalError)?;
+    let initial_sequence = sequence.parse::<u64>().unwrap_or(0);
+    Ok((stream_id, sequence, initial_sequence))
 }
 
 fn stamp_from_mutex(last_stamp: &Mutex<Value>) -> Stamp {
@@ -297,6 +343,7 @@ pub(crate) struct EventPumpConfig {
     pub(crate) intentional_close: Arc<AtomicBool>,
     pub(crate) resync_pending: Arc<AtomicBool>,
     pub(crate) retry_base: Duration,
+    pub(crate) max_retry_backoff: Duration,
 }
 
 pub(crate) async fn run_event_pump<F>(
@@ -314,6 +361,7 @@ pub(crate) async fn run_event_pump<F>(
         intentional_close,
         resync_pending,
         retry_base,
+        max_retry_backoff,
     } = config;
     let mut next_sequence = initial_sequence;
 
@@ -341,12 +389,13 @@ pub(crate) async fn run_event_pump<F>(
         return;
     }
 
-    let mut backoff = retry_base.max(Duration::from_millis(5));
+    let max_backoff = max_retry_backoff.max(Duration::from_millis(5));
+    let mut backoff = retry_base.max(Duration::from_millis(5)).min(max_backoff);
     let mut first_probe = true;
     loop {
         if !first_probe {
             tokio::time::sleep(backoff).await;
-            backoff = backoff.saturating_mul(2).min(MAX_RETRY_BACKOFF);
+            backoff = backoff.saturating_mul(2).min(max_backoff);
         }
         first_probe = false;
         if intentional_close.load(Ordering::SeqCst) {
@@ -512,6 +561,7 @@ mod tests {
                     intentional_close: Arc::clone(&intentional),
                     resync_pending: Arc::new(AtomicBool::new(false)),
                     retry_base: Duration::from_millis(20),
+                    max_retry_backoff: MAX_RETRY_BACKOFF,
                 },
                 stream,
                 move |ev| {
@@ -569,6 +619,7 @@ mod tests {
                     intentional_close: Arc::clone(&intentional2),
                     resync_pending: Arc::new(AtomicBool::new(false)),
                     retry_base: Duration::from_millis(20),
+                    max_retry_backoff: MAX_RETRY_BACKOFF,
                 },
                 stream2,
                 move |ev| {
@@ -647,6 +698,7 @@ mod tests {
                     intentional_close: Arc::clone(&intentional),
                     resync_pending: Arc::new(AtomicBool::new(false)),
                     retry_base: Duration::from_millis(30),
+                    max_retry_backoff: MAX_RETRY_BACKOFF,
                 },
                 stream,
                 move |ev| {
@@ -713,6 +765,7 @@ mod tests {
                         intentional_close: Arc::clone(&cyc_close),
                         resync_pending: Arc::new(AtomicBool::new(false)),
                         retry_base: Duration::from_millis(20),
+                        max_retry_backoff: MAX_RETRY_BACKOFF,
                     },
                     st,
                     move |ev| {
@@ -916,6 +969,307 @@ mod tests {
 
             let _ = stop3_tx.send(());
             let _ = tokio::time::timeout(Duration::from_secs(5), daemon3).await;
+        });
+    }
+
+    #[test]
+    fn resync_open_survives_more_than_twenty_failed_retries_and_recovers_automatically() {
+        let root = TempDataRoot::new("exhaust");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop1_tx, stop1_rx) = oneshot::channel();
+            let paths1 = runtime_host::HostPaths::new(root.0.clone());
+            let daemon1 = tokio::spawn(async move {
+                daemon_server::service::run_local(paths1, async {
+                    let _ = stop1_rx.await;
+                })
+                .await
+            });
+
+            let _ = wait_client(&root.0).await;
+            let data_dir = root.0.clone();
+            let client_state = Arc::new(
+                tokio::task::spawn_blocking(move || {
+                    ClientState::connect_with_backoff(
+                        data_dir,
+                        Duration::from_millis(5),
+                        Duration::from_millis(10),
+                    )
+                })
+                .await
+                .unwrap()
+                .ok()
+                .expect("ClientState::connect_with_backoff"),
+            );
+
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+            let make_emitter = || {
+                let ev_tx = ev_tx.clone();
+                let f: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(move |ev| {
+                    let _ = ev_tx.send(ev);
+                });
+                f
+            };
+
+            let mut subscribed = true;
+            let mut resync_count = 0u32;
+
+            let open_res = client_state
+                .dispatch_with_emitter(Command::EventsOpen, req(200), make_emitter)
+                .await;
+            assert_eq!(open_res["ok"], true);
+            let stream_id = open_res["value"]["streamId"].as_str().unwrap().to_owned();
+
+            // 1. Stop daemon 1 -> start daemon 2 -> wait for first ResyncRequired.
+            let _ = stop1_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), daemon1).await;
+            let (stop2_tx, stop2_rx) = oneshot::channel();
+            let paths2 = runtime_host::HostPaths::new(root.0.clone());
+            let daemon2 = tokio::spawn(async move {
+                daemon_server::service::run_local(paths2, async {
+                    let _ = stop2_rx.await;
+                })
+                .await
+            });
+
+            let ev = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+                .await
+                .expect("first ResyncRequired")
+                .expect("event channel open");
+            assert!(matches!(ev.payload, EventPayload::ResyncRequired));
+
+            // 2. Stop daemon 2 BEFORE UI runs close -> open (exhausts >20 retries).
+            let _ = stop2_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), daemon2).await;
+
+            let _ = client_state
+                .dispatch_with_emitter(
+                    Command::EventsClose,
+                    json!({
+                        "apiVersion": 1,
+                        "requestId": "00000000-0000-4000-8000-000000000201",
+                        "expectedRevision": null,
+                        "payload": { "streamId": stream_id }
+                    }),
+                    make_emitter,
+                )
+                .await;
+
+            let cs = Arc::clone(&client_state);
+            let ev_tx_reopen = ev_tx.clone();
+            let reopen_task = tokio::spawn(async move {
+                cs.dispatch_with_emitter(Command::EventsOpen, req(202), move || {
+                    let f: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(move |ev| {
+                        let _ = ev_tx_reopen.send(ev);
+                    });
+                    f
+                })
+                .await
+            });
+
+            // Keep daemon offline until attempts strictly exceed the old 20-attempt cap.
+            let wait_start = tokio::time::Instant::now();
+            while client_state.resync_open_attempts() < 25 {
+                assert!(
+                    wait_start.elapsed() < Duration::from_secs(5),
+                    "expected >20 resync_open_attempts"
+                );
+                assert!(!reopen_task.is_finished(), "must not fail and detach UI");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(subscribed);
+
+            // 3. Start daemon 3 -> in-flight EventsOpen must recover automatically.
+            let (stop3_tx, stop3_rx) = oneshot::channel();
+            let paths3 = runtime_host::HostPaths::new(root.0.clone());
+            let daemon3 = tokio::spawn(async move {
+                daemon_server::service::run_local(paths3, async {
+                    let _ = stop3_rx.await;
+                })
+                .await
+            });
+
+            let open_res2 = tokio::time::timeout(Duration::from_secs(5), reopen_task)
+                .await
+                .expect("reopen finishes automatically after daemon 3 recovers")
+                .unwrap();
+            if open_res2.get("ok").and_then(Value::as_bool) != Some(true) {
+                subscribed = false;
+            } else {
+                resync_count += 1;
+            }
+            assert!(subscribed);
+            assert_eq!(resync_count, 1);
+            let stream_id2 = open_res2["value"]["streamId"].as_str().unwrap().to_owned();
+
+            // 4. Verify the newly installed pump also recovers on a subsequent restart.
+            while ev_rx.try_recv().is_ok() {}
+            let _ = stop3_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), daemon3).await;
+            let (stop4_tx, stop4_rx) = oneshot::channel();
+            let paths4 = runtime_host::HostPaths::new(root.0.clone());
+            let daemon4 = tokio::spawn(async move {
+                daemon_server::service::run_local(paths4, async {
+                    let _ = stop4_rx.await;
+                })
+                .await
+            });
+            let ev2 = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+                .await
+                .expect("second ResyncRequired on daemon 4")
+                .expect("event channel open");
+            assert!(matches!(ev2.payload, EventPayload::ResyncRequired));
+            let _ = client_state
+                .dispatch_with_emitter(
+                    Command::EventsClose,
+                    json!({
+                        "apiVersion": 1,
+                        "requestId": "00000000-0000-4000-8000-000000000203",
+                        "expectedRevision": null,
+                        "payload": { "streamId": stream_id2 }
+                    }),
+                    make_emitter,
+                )
+                .await;
+            let open_res3 = client_state
+                .dispatch_with_emitter(Command::EventsOpen, req(204), make_emitter)
+                .await;
+            assert_eq!(open_res3["ok"], true);
+            resync_count += 1;
+            assert_eq!(resync_count, 2);
+
+            client_state.disconnect().await;
+            let _ = stop4_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), daemon4).await;
+        });
+    }
+
+    #[test]
+    fn in_flight_resync_open_cancels_cleanly_on_close_supersede_and_disconnect() {
+        let root = TempDataRoot::new("cancel");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop1_tx, stop1_rx) = oneshot::channel();
+            let paths1 = runtime_host::HostPaths::new(root.0.clone());
+            let daemon1 = tokio::spawn(async move {
+                daemon_server::service::run_local(paths1, async {
+                    let _ = stop1_rx.await;
+                })
+                .await
+            });
+            let _ = wait_client(&root.0).await;
+            let data_dir = root.0.clone();
+            let client_state = Arc::new(
+                tokio::task::spawn_blocking(move || {
+                    ClientState::connect_with_backoff(
+                        data_dir,
+                        Duration::from_millis(10),
+                        Duration::from_millis(20),
+                    )
+                })
+                .await
+                .unwrap()
+                .ok()
+                .expect("ClientState::connect_with_backoff"),
+            );
+
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+            let make_emitter = || {
+                let ev_tx = ev_tx.clone();
+                let f: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(move |ev| {
+                    let _ = ev_tx.send(ev);
+                });
+                f
+            };
+
+            let _ = stop1_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), daemon1).await;
+
+            // A. Explicit EventsClose cancels an in-flight resync EventsOpen immediately.
+            client_state.resync_pending.store(true, Ordering::SeqCst);
+            let cs_a = Arc::clone(&client_state);
+            let ev_tx_a = ev_tx.clone();
+            let task_a = tokio::spawn(async move {
+                cs_a.dispatch_with_emitter(Command::EventsOpen, req(300), move || {
+                    let f: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(move |ev| {
+                        let _ = ev_tx_a.send(ev);
+                    });
+                    f
+                })
+                .await
+            });
+            while client_state.resync_open_attempts() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = client_state
+                .dispatch_with_emitter(
+                    Command::EventsClose,
+                    json!({
+                        "apiVersion": 1,
+                        "requestId": "00000000-0000-4000-8000-000000000301",
+                        "expectedRevision": null,
+                        "payload": { "streamId": "00000000-0000-4000-8000-000000000000" }
+                    }),
+                    make_emitter,
+                )
+                .await;
+            let res_a = tokio::time::timeout(Duration::from_millis(500), task_a)
+                .await
+                .expect("EventsClose cancels in-flight EventsOpen")
+                .unwrap();
+            assert_eq!(res_a["error"]["code"], "core_unavailable");
+            assert!(!client_state.resync_pending.load(Ordering::SeqCst));
+
+            // B. Concurrent EventsOpen supersedes old wait without leaving orphan tasks.
+            client_state.resync_pending.store(true, Ordering::SeqCst);
+            let before_b = client_state.resync_open_attempts();
+            let cs_b1 = Arc::clone(&client_state);
+            let ev_tx_b1 = ev_tx.clone();
+            let task_b1 = tokio::spawn(async move {
+                cs_b1
+                    .dispatch_with_emitter(Command::EventsOpen, req(302), move || {
+                        let f: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(move |ev| {
+                            let _ = ev_tx_b1.send(ev);
+                        });
+                        f
+                    })
+                    .await
+            });
+            while client_state.resync_open_attempts() < before_b + 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let cs_b2 = Arc::clone(&client_state);
+            let ev_tx_b2 = ev_tx.clone();
+            let task_b2 = tokio::spawn(async move {
+                cs_b2
+                    .dispatch_with_emitter(Command::EventsOpen, req(303), move || {
+                        let f: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(move |ev| {
+                            let _ = ev_tx_b2.send(ev);
+                        });
+                        f
+                    })
+                    .await
+            });
+            let res_b1 = tokio::time::timeout(Duration::from_millis(500), task_b1)
+                .await
+                .expect("superseding EventsOpen cancels old wait")
+                .unwrap();
+            assert_eq!(res_b1["error"]["code"], "core_unavailable");
+
+            // C. disconnect() cancels remaining in-flight EventsOpen and leaves zero events.
+            client_state.disconnect().await;
+            let res_b2 = tokio::time::timeout(Duration::from_millis(500), task_b2)
+                .await
+                .expect("disconnect cancels in-flight EventsOpen")
+                .unwrap();
+            assert_eq!(res_b2["error"]["code"], "core_unavailable");
+            assert!(ev_rx.try_recv().is_err());
         });
     }
 }
