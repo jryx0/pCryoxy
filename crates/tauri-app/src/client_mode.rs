@@ -110,8 +110,8 @@ impl ClientState {
         record_stamp_value(&self.last_stamp, reply);
     }
 
-    async fn stop_event_task(&self) {
-        if let Some(handle) = self.event_task.lock().await.take() {
+    fn stop_event_task_locked(slot: &mut Option<EventTaskHandle>) {
+        if let Some(handle) = slot.take() {
             handle.intentional_close.store(true, Ordering::SeqCst);
             handle.task.abort();
         }
@@ -163,12 +163,15 @@ impl ClientState {
         F: FnOnce() -> Arc<dyn Fn(AppEvent) + Send + Sync>,
     {
         if command == Command::EventsClose {
-            if self.resync_open_in_flight.load(Ordering::SeqCst) > 0 {
-                self.resync_pending.store(false, Ordering::SeqCst);
+            {
+                let mut guard = self.event_task.lock().await;
+                if self.resync_open_in_flight.load(Ordering::SeqCst) > 0 {
+                    self.resync_pending.store(false, Ordering::SeqCst);
+                }
+                self.open_generation.fetch_add(1, Ordering::SeqCst);
+                self.cancel_notify.notify_waiters();
+                Self::stop_event_task_locked(&mut guard);
             }
-            self.open_generation.fetch_add(1, Ordering::SeqCst);
-            self.cancel_notify.notify_waiters();
-            self.stop_event_task().await;
             return self.send(Command::EventsClose, request).await;
         }
 
@@ -253,15 +256,22 @@ impl ClientState {
                 return gateway_error(ErrorCode::CoreUnavailable, self.stamp());
             }
 
+            let emitter = make_emitter();
+            let mut guard = self.event_task.lock().await;
+            if self.disconnected.load(Ordering::SeqCst)
+                || self.open_generation.load(Ordering::SeqCst) != my_gen
+            {
+                drop(stream);
+                return gateway_error(ErrorCode::CoreUnavailable, self.stamp());
+            }
             self.resync_pending.store(false, Ordering::SeqCst);
-            self.stop_event_task().await;
+            Self::stop_event_task_locked(&mut guard);
             let intentional_close = Arc::new(AtomicBool::new(false));
             let client = Arc::clone(&self.client);
             let last_stamp = Arc::clone(&self.last_stamp);
             let close_flag = Arc::clone(&intentional_close);
             let resync_pending = Arc::clone(&self.resync_pending);
             let retry_base = self.retry_base;
-            let emitter = make_emitter();
             let task = tokio::spawn(async move {
                 run_event_pump(
                     EventPumpConfig {
@@ -279,14 +289,11 @@ impl ClientState {
                 )
                 .await;
             });
-            let mut guard = self.event_task.lock().await;
-            if let Some(previous) = guard.replace(EventTaskHandle {
+            *guard = Some(EventTaskHandle {
                 intentional_close,
                 task,
-            }) {
-                previous.intentional_close.store(true, Ordering::SeqCst);
-                previous.task.abort();
-            }
+            });
+            drop(guard);
             return reply;
         }
 
@@ -294,11 +301,14 @@ impl ClientState {
     }
 
     pub(crate) async fn disconnect(&self) {
-        self.disconnected.store(true, Ordering::SeqCst);
-        self.resync_pending.store(false, Ordering::SeqCst);
-        self.open_generation.fetch_add(1, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.stop_event_task().await;
+        {
+            let mut guard = self.event_task.lock().await;
+            self.disconnected.store(true, Ordering::SeqCst);
+            self.resync_pending.store(false, Ordering::SeqCst);
+            self.open_generation.fetch_add(1, Ordering::SeqCst);
+            self.cancel_notify.notify_waiters();
+            Self::stop_event_task_locked(&mut guard);
+        }
         self.client.disconnect().await;
     }
 }
@@ -1270,6 +1280,124 @@ mod tests {
                 .unwrap();
             assert_eq!(res_b2["error"]["code"], "core_unavailable");
             assert!(ev_rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn events_close_during_install_window_prevents_stale_pump() {
+        let root = TempDataRoot::new("install_race");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let paths = runtime_host::HostPaths::new(root.0.clone());
+            let daemon = tokio::spawn(async move {
+                daemon_server::service::run_local(paths, async {
+                    let _ = stop_rx.await;
+                })
+                .await
+            });
+            let _ = wait_client(&root.0).await;
+            let data_dir = root.0.clone();
+            let client_state = Arc::new(
+                tokio::task::spawn_blocking(move || {
+                    ClientState::connect_with_backoff(
+                        data_dir,
+                        Duration::from_millis(10),
+                        Duration::from_millis(20),
+                    )
+                })
+                .await
+                .unwrap()
+                .ok()
+                .expect("ClientState::connect_with_backoff"),
+            );
+
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+            let ev_tx1 = ev_tx.clone();
+            let open1_res = client_state
+                .dispatch_with_emitter(Command::EventsOpen, req(400), move || {
+                    let f: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(move |ev| {
+                        let _ = ev_tx1.send(ev);
+                    });
+                    f
+                })
+                .await;
+            assert_eq!(open1_res["ok"], true);
+            let stream_id1 = open1_res["value"]["streamId"]
+                .as_str()
+                .expect("streamId1")
+                .to_owned();
+
+            let entered_barrier = Arc::new(std::sync::Barrier::new(2));
+            let release_barrier = Arc::new(std::sync::Barrier::new(2));
+            let cs2 = Arc::clone(&client_state);
+            let entered2 = Arc::clone(&entered_barrier);
+            let release2 = Arc::clone(&release_barrier);
+            let ev_tx2 = ev_tx.clone();
+            let open2_task = tokio::spawn(async move {
+                cs2.dispatch_with_emitter(Command::EventsOpen, req(401), move || {
+                    entered2.wait();
+                    release2.wait();
+                    let f: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(move |ev| {
+                        let _ = ev_tx2.send(ev);
+                    });
+                    f
+                })
+                .await
+            });
+
+            // Wait until open2 passes the pre-check and is paused inside make_emitter().
+            let entered_wait = tokio::task::spawn_blocking(move || {
+                entered_barrier.wait();
+            });
+            entered_wait.await.unwrap();
+
+            // Interleave EventsClose and let it complete before releasing open2.
+            let close_res = client_state
+                .dispatch_with_emitter(
+                    Command::EventsClose,
+                    json!({
+                        "apiVersion": 1,
+                        "requestId": "00000000-0000-4000-8000-000000000402",
+                        "expectedRevision": null,
+                        "payload": { "streamId": stream_id1 }
+                    }),
+                    || Arc::new(|_| {}),
+                )
+                .await;
+            assert_eq!(close_res["ok"], true);
+            assert!(
+                client_state.event_task.lock().await.is_none(),
+                "event_task must remain empty immediately after EventsClose"
+            );
+
+            let release_wait = tokio::task::spawn_blocking(move || {
+                release_barrier.wait();
+            });
+            release_wait.await.unwrap();
+
+            let open2_res = tokio::time::timeout(Duration::from_secs(5), open2_task)
+                .await
+                .expect("open2 completes")
+                .unwrap();
+            assert_ne!(open2_res["ok"], true);
+            assert_eq!(open2_res["error"]["code"], "core_unavailable");
+            assert!(
+                client_state.event_task.lock().await.is_none(),
+                "stale EventsOpen must not install an orphan pump after EventsClose"
+            );
+
+            // Stopping the daemon must not emit any orphan ResyncRequired event.
+            let _ = stop_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(ev_rx.try_recv().is_err());
+
+            client_state.disconnect().await;
         });
     }
 }

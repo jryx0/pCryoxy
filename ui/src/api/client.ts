@@ -46,6 +46,8 @@ export interface ClientCallbacks {
   onDriverUnavailable?: (driver: DriverKind, detail: string) => void;
 }
 
+const NIL_STREAM_ID = "00000000-0000-4000-8000-000000000000";
+
 export class ApiClient {
   private driver: Driver;
   private stamp: Stamp = { configRevision: "0", instanceId: null, epoch: null };
@@ -54,6 +56,8 @@ export class ApiClient {
   private unsubDriver: (() => void) | null = null;
   private confirmHandler: ConfirmationHandler | null = null;
   private resyncing = false;
+  private eventEpoch = 0;
+  private activeOpenEpoch: number | null = null;
   private callbacks: ClientCallbacks;
 
   constructor(callbacks: ClientCallbacks = {}, initialDriver: DriverKind = "mock") {
@@ -166,25 +170,43 @@ export class ApiClient {
   }
 
   async openEvents(): Promise<Result<"events_open">> {
+    const epoch = ++this.eventEpoch;
+    const driver = this.driver;
     this.detachEvents();
-    this.unsubDriver = this.driver.subscribe((event) => this.handleRawEvent(event));
-    const res = await this.call("events_open", {});
-    if (!res.ok) {
-      this.detachEvents();
+    this.activeOpenEpoch = epoch;
+    this.unsubDriver = driver.subscribe((event) => {
+      if (this.eventEpoch !== epoch || this.driver !== driver) return;
+      this.handleRawEvent(event);
+    });
+    try {
+      const res = await this.call("events_open", {});
+      if (this.eventEpoch !== epoch || this.driver !== driver) {
+        return { ok: false, error: transportError("core_unavailable", true), stamp: this.stamp };
+      }
+      if (!res.ok) {
+        this.detachEvents();
+        return res;
+      }
+      this.stamp = res.value.snapshot.stamp;
+      this.streamId = res.value.streamId;
+      this.cursor = new EventCursor(res.value.streamId, res.value.sequence);
+      driver.attachStream(res.value.streamId, res.value.sequence);
       return res;
+    } finally {
+      if (this.activeOpenEpoch === epoch) {
+        this.activeOpenEpoch = null;
+      }
     }
-    this.stamp = res.value.snapshot.stamp;
-    this.streamId = res.value.streamId;
-    this.cursor = new EventCursor(res.value.streamId, res.value.sequence);
-    this.driver.attachStream(res.value.streamId, res.value.sequence);
-    return res;
   }
 
   async closeEvents(): Promise<void> {
     const sid = this.streamId;
+    const hadPendingOpen = this.activeOpenEpoch !== null;
+    this.eventEpoch += 1;
+    this.activeOpenEpoch = null;
     this.detachEvents();
-    if (sid) {
-      await this.call("events_close", { streamId: sid });
+    if (sid !== null || hadPendingOpen) {
+      await this.call("events_close", { streamId: sid ?? NIL_STREAM_ID });
     }
   }
 
@@ -216,10 +238,15 @@ export class ApiClient {
   async triggerResync(): Promise<void> {
     if (this.resyncing) return;
     this.resyncing = true;
+    const startDriver = this.driver;
+    const beforeCloseEpoch = this.eventEpoch;
     try {
       await this.closeEvents();
+      if (this.eventEpoch !== beforeCloseEpoch + 1 || this.driver !== startDriver) {
+        return;
+      }
       const res = await this.openEvents();
-      if (res.ok) {
+      if (res.ok && this.streamId === res.value.streamId && this.driver === startDriver) {
         this.callbacks.onResync?.(res.value);
       }
     } finally {
@@ -241,7 +268,7 @@ export class ApiClient {
       this.driver.dispose();
       this.driver = new MockDriver(scenario);
       const res = await this.openEvents();
-      if (res.ok) this.callbacks.onResync?.(res.value);
+      if (res.ok && this.streamId === res.value.streamId) this.callbacks.onResync?.(res.value);
       return;
     }
     this.driver.loadScenario(scenario);
@@ -249,7 +276,20 @@ export class ApiClient {
   }
 
   dispose(): void {
+    const sid = this.streamId;
+    const hadPendingOpen = this.activeOpenEpoch !== null;
+    this.eventEpoch += 1;
+    this.activeOpenEpoch = null;
     this.detachEvents();
+    if (sid !== null || hadPendingOpen) {
+      const request: Envelope<"events_close"> = {
+        apiVersion: 1,
+        requestId: uuidV4(),
+        expectedRevision: null,
+        payload: { streamId: sid ?? NIL_STREAM_ID },
+      };
+      void this.driver.invoke("events_close", request).catch(() => undefined);
+    }
     this.driver.dispose();
   }
 }
