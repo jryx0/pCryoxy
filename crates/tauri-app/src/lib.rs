@@ -699,8 +699,8 @@ mod desktop {
                             .unwrap_or_else(|| "unknown".to_owned());
                         format!("数据目录已被其他实例锁定，但无法连接后台服务（{code_str}）。")
                     })?;
-                // Client mode does not hold PortableLock; isolate WebView2 cache under a client-scoped
-                // subdirectory or data/webview after confirming peer ownership.
+                // Client mode does not hold PortableLock; prepare data/webview after confirming
+                // peer daemon ownership via IPC.
                 let webview_dir = crate::portable::prepare_webview_data_dir(&data_dir)?;
                 app.manage(DesktopState::Client(Arc::new(client)));
                 install_tray(app)?;

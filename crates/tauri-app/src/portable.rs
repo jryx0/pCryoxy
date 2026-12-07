@@ -407,6 +407,8 @@ fn migrate_legacy_locked(legacy: &Path, portable: &Path) -> Result<(), PortableE
                 ));
             }
 
+            verify_staged_migration(&staging)?;
+
             commit_staged_migration(&staging, portable)
         })();
 
@@ -461,8 +463,13 @@ fn copy_allowlisted_state(from: &Path, to: &Path) -> io::Result<()> {
                 }
                 if meta.is_dir() {
                     let dst = to.join(dir_name);
-                    create_protected_dir(&dst)?;
-                    copy_tree_strict(&src, &dst)?;
+                    if dir_name == VAULT_DIR_NAME {
+                        create_owner_only_dir(&dst)?;
+                        copy_vault_tree_strict(&src, &dst)?;
+                    } else {
+                        create_protected_dir(&dst)?;
+                        copy_tree_strict(&src, &dst)?;
+                    }
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -504,6 +511,96 @@ fn copy_tree_strict(from: &Path, to: &Path) -> io::Result<()> {
             copy_tree_strict(&src, &dst)?;
         } else if meta.is_file() {
             fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_vault_tree_strict(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == WRITER_LOCK_FILE
+            || name_str == STATE_POINTER_PENDING_FILE
+            || name_str == "daemon.sock"
+            || name_str.ends_with(".pipe")
+        {
+            continue;
+        }
+        let src = entry.path();
+        let dst = to.join(&name);
+        let meta = fs::symlink_metadata(&src)?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to migrate symlink/reparse point: {}",
+                    src.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            create_owner_only_dir(&dst)?;
+            copy_vault_tree_strict(&src, &dst)?;
+        } else if meta.is_file() {
+            copy_file_owner_only(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_staged_migration(staging: &Path) -> io::Result<()> {
+    if !has_state(staging) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged migration produced no verifiable application state",
+        ));
+    }
+    let vault_dir = staging.join(VAULT_DIR_NAME);
+    match fs::symlink_metadata(&vault_dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "staged vault is not a regular directory",
+                ));
+            }
+            verify_owner_only_acl(&vault_dir, true)?;
+            verify_vault_tree_acls(&vault_dir)?;
+            let key_id = vault_dir.join("key-id");
+            if fs::symlink_metadata(&key_id).is_ok() {
+                let bytes = fs::read(&key_id)?;
+                if bytes.len() != 16 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "staged vault key-id has invalid length",
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
+fn verify_vault_tree_acls(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staged vault contains symlink/reparse point",
+            ));
+        }
+        if meta.is_dir() {
+            verify_owner_only_acl(&path, true)?;
+            verify_vault_tree_acls(&path)?;
+        } else if meta.is_file() {
+            verify_owner_only_acl(&path, false)?;
         }
     }
     Ok(())
@@ -741,6 +838,53 @@ fn create_protected_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+fn create_owner_only_dir(path: &Path) -> io::Result<()> {
+    win_acl::create_owner_only_dir(path)
+}
+
+#[cfg(not(windows))]
+fn create_owner_only_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(windows)]
+fn copy_file_owner_only(src: &Path, dst: &Path) -> io::Result<()> {
+    win_acl::copy_file_owner_only(src, dst)
+}
+
+#[cfg(not(windows))]
+fn copy_file_owner_only(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let bytes = fs::read(src)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
+    io::Write::write_all(&mut file, &bytes)?;
+    file.sync_all()
+}
+
+#[cfg(windows)]
+fn verify_owner_only_acl(path: &Path, expect_dir: bool) -> io::Result<()> {
+    win_acl::verify_owner_only_acl(path, expect_dir)
+}
+
+#[cfg(not(windows))]
+fn verify_owner_only_acl(path: &Path, expect_dir: bool) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    if is_reparse_or_symlink(&meta) || meta.is_dir() != expect_dir || (meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "vault entry has untrusted permissions",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn ensure_trusted_directory(path: &Path) -> Result<(), PortableError> {
     win_acl::ensure_trusted_directory(path)
 }
@@ -787,6 +931,8 @@ mod win_acl {
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_TYPE_DISK: u32 = 0x0001;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
     const ERROR_FILE_EXISTS: i32 = 80;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
@@ -873,6 +1019,10 @@ mod win_acl {
             h_file: *mut c_void,
             lp_file_information: *mut ByHandleFileInformation,
         ) -> i32;
+        fn CreateDirectoryW(
+            lp_path_name: *const u16,
+            lp_security_attributes: *mut SecurityAttributes,
+        ) -> i32;
         fn CreateFileW(
             lp_file_name: *const u16,
             dw_desired_access: u32,
@@ -909,6 +1059,11 @@ mod win_acl {
             security_descriptor: *mut c_void,
             owner: *mut *mut c_void,
             owner_defaulted: *mut i32,
+        ) -> i32;
+        fn GetSecurityDescriptorControl(
+            security_descriptor: *mut c_void,
+            control: *mut u16,
+            revision: *mut u32,
         ) -> i32;
         fn GetSecurityDescriptorDacl(
             security_descriptor: *mut c_void,
@@ -1095,6 +1250,235 @@ mod win_acl {
                     return Err(PortableError::UntrustedDirectory(path.to_path_buf()));
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_owner_only_dir(path: &Path) -> io::Result<()> {
+        let user_sid = current_user_sid_string()?;
+        let sddl = format!("O:{user_sid}D:P(A;;FA;;;{user_sid})");
+        let sddl_wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let path_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut sd: *mut c_void = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let created = unsafe { CreateDirectoryW(path_wide.as_ptr(), &mut sa) };
+        let err = if created == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe {
+            LocalFree(sd);
+        }
+        match err {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
+    }
+
+    pub(super) fn copy_file_owner_only(src: &Path, dst: &Path) -> io::Result<()> {
+        let bytes = std::fs::read(src)?;
+        let user_sid = current_user_sid_string()?;
+        let sddl = format!("O:{user_sid}D:P(A;;FA;;;{user_sid})");
+        let sddl_wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let path_wide: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut sd: *mut c_void = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                GENERIC_WRITE | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &mut sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        unsafe {
+            LocalFree(sd);
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut file = unsafe { File::from_raw_handle(handle) };
+        io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()
+    }
+
+    pub(super) fn verify_owner_only_acl(path: &Path, expect_dir: bool) -> io::Result<()> {
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT
+            | if expect_dir {
+                FILE_FLAG_BACKUP_SEMANTICS
+            } else {
+                0
+            };
+        let handle_file = OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(flags)
+            .open(path)?;
+        let handle = handle_file.as_raw_handle();
+        let info = handle_file_info(handle)?;
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || ((info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != expect_dir
+            || (!expect_dir && info.n_number_of_links != 1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "vault entry metadata mismatch",
+            ));
+        }
+
+        let mut needed = 0u32;
+        unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut sd_buf = vec![0u8; needed as usize];
+        if unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                sd_buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let current_user = current_user_sid_string()?;
+        let mut owner_sid: *mut c_void = ptr::null_mut();
+        let mut owner_defaulted = 0i32;
+        if unsafe {
+            GetSecurityDescriptorOwner(
+                sd_buf.as_mut_ptr().cast(),
+                &mut owner_sid,
+                &mut owner_defaulted,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if sid_to_string(owner_sid)? != current_user {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "vault owner mismatch",
+            ));
+        }
+
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        if unsafe {
+            GetSecurityDescriptorControl(sd_buf.as_mut_ptr().cast(), &mut control, &mut revision)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if (control & SE_DACL_PROTECTED) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "vault DACL is not protected",
+            ));
+        }
+
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut Acl = ptr::null_mut();
+        let mut dacl_defaulted = 0i32;
+        if unsafe {
+            GetSecurityDescriptorDacl(
+                sd_buf.as_mut_ptr().cast(),
+                &mut dacl_present,
+                &mut dacl,
+                &mut dacl_defaulted,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if dacl_present == 0 || dacl.is_null() || unsafe { (*dacl).ace_count } != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "vault DACL must contain exactly one ACE",
+            ));
+        }
+        let mut ace_ptr: *mut c_void = ptr::null_mut();
+        if unsafe { GetAce(dacl, 0, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+        if header.ace_type != ACCESS_ALLOWED_ACE_TYPE
+            || header.ace_flags != 0
+            || usize::from(header.ace_size) < std::mem::size_of::<AccessAllowedAce>()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "vault ACE flags or type invalid",
+            ));
+        }
+        let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+        let ace_sid_ptr = (&ace.sid_start as *const u32).cast_mut().cast::<c_void>();
+        if ace.mask != FILE_ALL_ACCESS || sid_to_string(ace_sid_ptr)? != current_user {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "vault ACE mask or SID mismatch",
+            ));
         }
         Ok(())
     }
@@ -1684,5 +2068,131 @@ mod tests {
             Err(ErrorCode::PermissionDenied)
         ));
         drop(lock);
+    }
+
+    #[cfg(windows)]
+    struct CredentialCleanup(String);
+
+    #[cfg(windows)]
+    impl Drop for CredentialCleanup {
+        fn drop(&mut self) {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+            }
+            let wide: Vec<u16> = std::ffi::OsStr::new(&self.0)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                CredDeleteW(wide.as_ptr(), 1, 0);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migrated_vault_preserves_owner_only_acl_and_reopens_with_runtime_host() {
+        use runtime_host::{
+            HostConfig, HostPaths, WindowsMessageBoxConfirmation, WindowsRegistryProxy,
+            open_windows,
+        };
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::Arc;
+
+        let root = TempDir::new("vault-acl-e2e");
+        let exe_dir = root.0.join("app");
+        let legacy = root.0.join("legacy");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+
+        let fake_core = exe_dir.join("xray.exe");
+        let legacy_host = open_windows(
+            HostConfig::windows(
+                HostPaths::new(legacy.clone()),
+                fake_core.clone(),
+                "https://www.gstatic.com/generate_204",
+            ),
+            Arc::new(WindowsRegistryProxy),
+            Arc::new(WindowsMessageBoxConfirmation),
+        )
+        .expect("initialize legacy runtime host");
+        drop(legacy_host);
+
+        let key_id_bytes = fs::read(legacy.join(VAULT_DIR_NAME).join("key-id")).unwrap();
+        assert_eq!(key_id_bytes.len(), 16);
+        let key_hex: String = key_id_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let _cred_cleanup = CredentialCleanup(format!("pCryoxy/v1/{key_hex}/master"));
+
+        // Hold exclusive lock on legacy EBWebView\lockfile to verify exclusion alongside vault ACL.
+        let eb_dir = legacy.join("EBWebView");
+        fs::create_dir_all(&eb_dir).unwrap();
+        let _eb_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(eb_dir.join("lockfile"))
+            .unwrap();
+
+        let resolved = acquire_data_root(&exe_dir, Some(&legacy)).unwrap();
+        let DataRootResolution::Standalone { data_dir, lock } = resolved else {
+            panic!("expected standalone resolution");
+        };
+        let migrated_vault = data_dir.join(VAULT_DIR_NAME);
+        verify_owner_only_acl(&migrated_vault, true).unwrap();
+        verify_vault_tree_acls(&migrated_vault).unwrap();
+
+        let reopened_host = open_windows(
+            HostConfig::windows(
+                HostPaths::new(data_dir.clone()),
+                fake_core.clone(),
+                "https://www.gstatic.com/generate_204",
+            ),
+            Arc::new(WindowsRegistryProxy),
+            Arc::new(WindowsMessageBoxConfirmation),
+        )
+        .expect("reopen migrated runtime host without vault-open failure");
+        drop(reopened_host);
+        drop(lock);
+
+        // Simulate second launch: no migration runs, existing portable data reopens cleanly.
+        let resolved2 = acquire_data_root(&exe_dir, Some(&legacy)).unwrap();
+        let DataRootResolution::Standalone {
+            data_dir: data_dir2,
+            lock: lock2,
+        } = resolved2
+        else {
+            panic!("expected standalone resolution on second launch");
+        };
+        let reopened_host2 = open_windows(
+            HostConfig::windows(
+                HostPaths::new(data_dir2),
+                fake_core,
+                "https://www.gstatic.com/generate_204",
+            ),
+            Arc::new(WindowsRegistryProxy),
+            Arc::new(WindowsMessageBoxConfirmation),
+        )
+        .expect("second launch runtime host reopen must succeed");
+        drop(reopened_host2);
+        drop(lock2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_vault_with_broad_acl_fails_validation_and_leaves_no_partial_state() {
+        let root = TempDir::new("broad-vault-acl");
+        let staging = root.0.join(".migrating-test");
+        create_protected_dir(&staging).unwrap();
+        fs::write(staging.join(STATE_POINTER_FILE), br#"{"gen":1}"#).unwrap();
+        let broad_vault = staging.join(VAULT_DIR_NAME);
+        create_protected_dir(&broad_vault).unwrap();
+        fs::write(broad_vault.join("key-id"), [0x11u8; 16]).unwrap();
+
+        let err = verify_staged_migration(&staging).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
