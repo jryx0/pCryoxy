@@ -190,6 +190,7 @@ cargo check -p protocol-parser --target x86_64-unknown-linux-gnu --locked --offl
 - `pcryoxy` 桌面端启动时先校验目录重解析点与安全 ACL，再尝试获取 `<data_dir>\.writer.lock`：
   - 未被占用时进入 **Standalone** 模式（持有 `PortableLock`）；
   - 仅在真实锁占用（`WouldBlock`）时切换为 **Client** 模式，连接同数据根的已鉴权命名管道（校验服务端进程 PID/Session/User SID/Logon SID），不再重复写库或启动本地定时调度；权限错误、重解析点或 I/O 异常直接拒绝启动，不伪装为锁占用；
+  - 平台锁边界（PC-18b 人类裁定方案 A 范围例外）：Windows 端通过目录与锁文件句柄省略 `FILE_SHARE_DELETE` 在持锁期阻止重命名/删除替换；Linux 端通过 `0700`/`0600` 归属权限与取锁期 `(st_dev, st_ino, nlink)` 校验防止跨用户干扰及链接替换，但 POSIX `unlink` 受父目录写权限控制，同 UID 外部进程在持锁期间主动删除 `.writer.lock` 路径不在本卡抵御范围内（实现自身永不删除锁文件或按 PID 抢占，后续需同步至 `docs/05`）；
   - 瘦客户端关闭窗口或彻底退出（`RunEvent::Exit`）仅断开本地事件流与客户端连接，不调用 `stop_public`，保持 daemon 代理连接不断流。
 - **B1 / C18-2 延迟项**：瘦客户端模式下，文件导入/备份票据命令（`import_from_file`、`config_export_backup`、`config_import_backup`、`__pcryoxy_import_stage_file`、`__pcryoxy_backup_*`）与 IPC 凭据明文读取/替换命令统一返回 `unsupported_capability`（零孤儿票据、零假成功），留待后续独立授权路径。
 

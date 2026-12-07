@@ -140,6 +140,13 @@ fn private_file(_: &File, meta: &fs::Metadata) -> bool {
     meta.uid() == current_uid() && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1
 }
 
+/// Re-verifies `(st_dev, st_ino, nlink)` on Linux after `try_lock()`.
+///
+/// Platform boundary (PC-18b Option A decision): Windows prevents held lock
+/// rename/delete by omitting `FILE_SHARE_DELETE`; POSIX `unlink` is governed by
+/// the parent `0700` directory, so active same-UID deletion of `.writer.lock`
+/// while held is an accepted same-UID threat-model boundary rather than a
+/// guarantee (this implementation itself never deletes or steals the lock file).
 #[cfg(target_os = "linux")]
 fn verify_linux_lock_identity(lock_path: &Path, locked: &File) -> Result<(), ErrorCode> {
     use std::os::unix::fs::MetadataExt;
