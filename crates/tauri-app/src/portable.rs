@@ -2,6 +2,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const PORTABLE_DIR_NAME: &str = "data";
 const WRITER_LOCK_FILE: &str = ".writer.lock";
@@ -9,6 +11,23 @@ const STATE_POINTER_FILE: &str = "state.pointer.json";
 const STATE_POINTER_PENDING_FILE: &str = "state.pointer.pending";
 const STATE_VAULT_FILE: &str = "state.vault";
 const CONFIG_DB_FILE: &str = "config.db";
+const VAULT_DIR_NAME: &str = "vault";
+const SNAPSHOTS_DIR_NAME: &str = "snapshots";
+const IMPORT_TICKETS_DIR_NAME: &str = "import-tickets";
+const WEBVIEW_DIR_NAME: &str = "webview";
+const MIGRATING_DIR_PREFIX: &str = ".migrating-";
+
+static MIGRATION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_MIGRATION_AT_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_migration_in_staging() {
+    FAIL_MIGRATION_AT_STAGE.set(true);
+}
 
 #[derive(Debug)]
 pub(crate) struct PortableLock {
@@ -92,6 +111,33 @@ pub(crate) fn core_path(exe_dir: &Path) -> PathBuf {
     }
 
     exe_dir.join("xray.exe")
+}
+
+/// Returns the isolated WebView2 user data directory inside `data_dir` (`data/webview`).
+/// Must only be called after `acquire_data_root` has acquired the data root lock.
+pub(crate) fn prepare_webview_data_dir(data_dir: &Path) -> Result<PathBuf, PortableError> {
+    ensure_not_reparse(data_dir)?;
+    ensure_trusted_directory(data_dir)?;
+    let webview_dir = data_dir.join(WEBVIEW_DIR_NAME);
+    match fs::symlink_metadata(&webview_dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) {
+                return Err(PortableError::ReparsePoint(webview_dir));
+            }
+            if !meta.is_dir() {
+                return Err(PortableError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "webview data path is not a directory",
+                )));
+            }
+            ensure_trusted_directory(&webview_dir)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            create_protected_dir(&webview_dir)?;
+        }
+        Err(err) => return Err(PortableError::Io(err)),
+    }
+    Ok(webview_dir)
 }
 
 pub(crate) fn acquire_data_root(
@@ -271,6 +317,37 @@ fn verify_lock_identity(lock_path: &Path, locked: &File) -> Result<(), PortableE
     Ok(())
 }
 
+/// Strict allowlist of application state files at the root of `data/`.
+const MIGRATION_FILE_ALLOWLIST: &[&str] = &[
+    STATE_VAULT_FILE,
+    CONFIG_DB_FILE,
+    "config.db-wal",
+    "config.db-shm",
+];
+
+/// Strict allowlist of application state subdirectories under `data/`.
+/// Explicitly excludes `EBWebView`, `webview`, `logs`, and any browser/temp caches.
+const MIGRATION_DIR_ALLOWLIST: &[&str] =
+    &[VAULT_DIR_NAME, SNAPSHOTS_DIR_NAME, IMPORT_TICKETS_DIR_NAME];
+
+fn next_staging_dir(portable: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = MIGRATION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    portable.join(format!(
+        "{MIGRATING_DIR_PREFIX}{}-{nanos:x}-{seq:x}",
+        std::process::id()
+    ))
+}
+
+fn cleanup_staging_dir(staging: &Path) {
+    if fs::symlink_metadata(staging).is_ok() {
+        let _ = fs::remove_dir_all(staging);
+    }
+}
+
 fn migrate_legacy_locked(legacy: &Path, portable: &Path) -> Result<(), PortableError> {
     ensure_not_reparse(legacy)?;
     ensure_trusted_directory(legacy)?;
@@ -280,36 +357,128 @@ fn migrate_legacy_locked(legacy: &Path, portable: &Path) -> Result<(), PortableE
     };
 
     if has_state(legacy) && !has_state(portable) {
-        copy_tree_without_pointer(legacy, portable)?;
-        let pointer_src = legacy.join(STATE_POINTER_FILE);
-        if pointer_src.is_file() {
-            let pending = portable.join(STATE_POINTER_PENDING_FILE);
-            let target = portable.join(STATE_POINTER_FILE);
-            let bytes = fs::read(&pointer_src)?;
-            {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&pending)?;
-                io::Write::write_all(&mut file, &bytes)?;
-                file.sync_all()?;
-            }
-            fs::rename(&pending, &target)?;
+        let staging = next_staging_dir(portable);
+        if let Err(err) = create_protected_dir(&staging) {
+            cleanup_staging_dir(&staging);
+            drop(legacy_lock);
+            return Err(PortableError::Io(err));
         }
+
+        let res = (|| -> io::Result<()> {
+            copy_allowlisted_state(legacy, &staging)?;
+
+            #[cfg(test)]
+            if FAIL_MIGRATION_AT_STAGE.replace(false) {
+                return Err(io::Error::other("injected staging migration failure"));
+            }
+
+            let pointer_src = legacy.join(STATE_POINTER_FILE);
+            if let Ok(meta) = fs::symlink_metadata(&pointer_src) {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to migrate symlink/reparse point: {}",
+                            pointer_src.display()
+                        ),
+                    ));
+                }
+                if meta.is_file() {
+                    let pending = staging.join(STATE_POINTER_PENDING_FILE);
+                    let target = staging.join(STATE_POINTER_FILE);
+                    let bytes = fs::read(&pointer_src)?;
+                    {
+                        let mut file = OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&pending)?;
+                        io::Write::write_all(&mut file, &bytes)?;
+                        file.sync_all()?;
+                    }
+                    fs::rename(&pending, &target)?;
+                }
+            }
+
+            if !has_state(&staging) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "staged migration produced no verifiable application state",
+                ));
+            }
+
+            commit_staged_migration(&staging, portable)
+        })();
+
+        if let Err(err) = res {
+            cleanup_staging_dir(&staging);
+            drop(legacy_lock);
+            return Err(PortableError::Io(err));
+        }
+        cleanup_staging_dir(&staging);
     }
 
     drop(legacy_lock);
     Ok(())
 }
 
-fn copy_tree_without_pointer(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_allowlisted_state(from: &Path, to: &Path) -> io::Result<()> {
+    for &file_name in MIGRATION_FILE_ALLOWLIST {
+        let src = from.join(file_name);
+        match fs::symlink_metadata(&src) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to migrate symlink/reparse point: {}",
+                            src.display()
+                        ),
+                    ));
+                }
+                if meta.is_file() {
+                    let dst = to.join(file_name);
+                    fs::copy(&src, &dst)?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    for &dir_name in MIGRATION_DIR_ALLOWLIST {
+        let src = from.join(dir_name);
+        match fs::symlink_metadata(&src) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to migrate symlink/reparse point: {}",
+                            src.display()
+                        ),
+                    ));
+                }
+                if meta.is_dir() {
+                    let dst = to.join(dir_name);
+                    create_protected_dir(&dst)?;
+                    copy_tree_strict(&src, &dst)?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
+}
+
+fn copy_tree_strict(from: &Path, to: &Path) -> io::Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == WRITER_LOCK_FILE
-            || name_str == STATE_POINTER_FILE
             || name_str == STATE_POINTER_PENDING_FILE
             || name_str == "daemon.sock"
             || name_str.ends_with(".pipe")
@@ -332,11 +501,102 @@ fn copy_tree_without_pointer(from: &Path, to: &Path) -> io::Result<()> {
             if !dst.exists() {
                 create_protected_dir(&dst)?;
             }
-            copy_tree_without_pointer(&src, &dst)?;
-        } else {
+            copy_tree_strict(&src, &dst)?;
+        } else if meta.is_file() {
             fs::copy(&src, &dst)?;
         }
     }
+    Ok(())
+}
+
+/// Atomically promotes staged items into `portable`, committing `state.pointer.json` last.
+/// On any failure after partial promotion, rolls back newly promoted entries in `portable`.
+fn commit_staged_migration(staging: &Path, portable: &Path) -> io::Result<()> {
+    let mut promoted: Vec<PathBuf> = Vec::new();
+    let promote_result = (|| -> io::Result<()> {
+        for &dir_name in MIGRATION_DIR_ALLOWLIST {
+            let src = staging.join(dir_name);
+            if src.is_dir() {
+                let dst = portable.join(dir_name);
+                if let Ok(meta) = fs::symlink_metadata(&dst) {
+                    if is_reparse_or_symlink(&meta) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("refusing to overwrite reparse point at {}", dst.display()),
+                        ));
+                    }
+                    if meta.is_dir() {
+                        fs::remove_dir_all(&dst)?;
+                    } else {
+                        fs::remove_file(&dst)?;
+                    }
+                }
+                fs::rename(&src, &dst)?;
+                promoted.push(dst);
+            }
+        }
+
+        for &file_name in MIGRATION_FILE_ALLOWLIST {
+            let src = staging.join(file_name);
+            if src.is_file() {
+                let dst = portable.join(file_name);
+                if let Ok(meta) = fs::symlink_metadata(&dst) {
+                    if is_reparse_or_symlink(&meta) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("refusing to overwrite reparse point at {}", dst.display()),
+                        ));
+                    }
+                    if meta.is_dir() {
+                        fs::remove_dir_all(&dst)?;
+                    } else {
+                        fs::remove_file(&dst)?;
+                    }
+                }
+                fs::rename(&src, &dst)?;
+                promoted.push(dst);
+            }
+        }
+
+        let pointer_src = staging.join(STATE_POINTER_FILE);
+        if pointer_src.is_file() {
+            let pointer_dst = portable.join(STATE_POINTER_FILE);
+            if let Ok(meta) = fs::symlink_metadata(&pointer_dst) {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to overwrite reparse point at {}",
+                            pointer_dst.display()
+                        ),
+                    ));
+                }
+                if meta.is_dir() {
+                    fs::remove_dir_all(&pointer_dst)?;
+                } else {
+                    fs::remove_file(&pointer_dst)?;
+                }
+            }
+            fs::rename(&pointer_src, &pointer_dst)?;
+            promoted.push(pointer_dst);
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err) = promote_result {
+        for path in promoted.into_iter().rev() {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        return Err(err);
+    }
+
     Ok(())
 }
 
@@ -1030,6 +1290,22 @@ mod tests {
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("state.vault"), b"vault").unwrap();
         fs::write(legacy.join("state.pointer.json"), br#"{"gen":1}"#).unwrap();
+        fs::create_dir_all(legacy.join("vault")).unwrap();
+        fs::write(legacy.join("vault").join("secret.bin"), b"enc").unwrap();
+        fs::create_dir_all(legacy.join("snapshots")).unwrap();
+        fs::write(
+            legacy
+                .join("snapshots")
+                .join("00000000000000000001.snapshot"),
+            b"snap",
+        )
+        .unwrap();
+        fs::create_dir_all(legacy.join("import-tickets")).unwrap();
+        fs::write(legacy.join("import-tickets").join("ticket.bin"), b"tkt").unwrap();
+        fs::write(legacy.join("config.db"), b"db").unwrap();
+        // Non-allowlisted logs and caches must not be copied
+        fs::create_dir_all(legacy.join("logs")).unwrap();
+        fs::write(legacy.join("logs").join("runtime.log"), b"log").unwrap();
 
         let resolved = acquire_data_root(&exe_dir, Some(&legacy)).unwrap();
         let DataRootResolution::Standalone { data_dir, lock } = resolved else {
@@ -1038,10 +1314,169 @@ mod tests {
         assert_eq!(data_dir, exe_dir.join("data"));
         assert_eq!(fs::read(data_dir.join("state.vault")).unwrap(), b"vault");
         assert_eq!(
+            fs::read(data_dir.join("state.pointer.json")).unwrap(),
+            br#"{"gen":1}"#
+        );
+        assert_eq!(
+            fs::read(data_dir.join("vault").join("secret.bin")).unwrap(),
+            b"enc"
+        );
+        assert_eq!(
+            fs::read(
+                data_dir
+                    .join("snapshots")
+                    .join("00000000000000000001.snapshot")
+            )
+            .unwrap(),
+            b"snap"
+        );
+        assert_eq!(
+            fs::read(data_dir.join("import-tickets").join("ticket.bin")).unwrap(),
+            b"tkt"
+        );
+        assert_eq!(fs::read(data_dir.join("config.db")).unwrap(), b"db");
+        assert!(!data_dir.join("logs").exists(), "logs must not be migrated");
+        assert_eq!(
             fs::read(legacy.join("state.vault")).unwrap(),
             b"vault",
             "legacy files must stay intact"
         );
+        drop(lock);
+    }
+
+    #[test]
+    fn migration_excludes_exclusively_locked_ebwebview_and_browser_caches() {
+        let root = TempDir::new("ebwebview-exclude");
+        let exe_dir = root.0.join("app");
+        let legacy = root.0.join("legacy");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(STATE_VAULT_FILE), b"vault").unwrap();
+        fs::write(legacy.join(STATE_POINTER_FILE), br#"{"gen":2}"#).unwrap();
+
+        let eb_dir = legacy.join("EBWebView");
+        fs::create_dir_all(&eb_dir).unwrap();
+        let lockfile_path = eb_dir.join("lockfile");
+
+        #[cfg(windows)]
+        let _exclusive_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lockfile_path)
+                .unwrap()
+        };
+
+        #[cfg(not(windows))]
+        let _exclusive_lock = {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lockfile_path)
+                .unwrap();
+            f.try_lock().unwrap();
+            f
+        };
+
+        let resolved = acquire_data_root(&exe_dir, Some(&legacy)).unwrap();
+        let DataRootResolution::Standalone { data_dir, lock } = resolved else {
+            panic!("expected standalone resolution");
+        };
+        assert!(
+            !data_dir.join("EBWebView").exists(),
+            "EBWebView must never be copied"
+        );
+        assert_eq!(fs::read(data_dir.join(STATE_VAULT_FILE)).unwrap(), b"vault");
+        assert_eq!(
+            fs::read(data_dir.join(STATE_POINTER_FILE)).unwrap(),
+            br#"{"gen":2}"#
+        );
+        drop(_exclusive_lock);
+        drop(lock);
+    }
+
+    #[test]
+    fn failed_migration_in_precreated_empty_data_leaves_no_staging_or_partial_state() {
+        let root = TempDir::new("fail-precreated");
+        let exe_dir = root.0.join("app");
+        let portable = exe_dir.join("data");
+        let legacy = root.0.join("legacy");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(STATE_VAULT_FILE), b"vault").unwrap();
+        fs::write(legacy.join(STATE_POINTER_FILE), br#"{"gen":1}"#).unwrap();
+
+        fail_next_migration_in_staging();
+        let err = acquire_data_root(&exe_dir, Some(&legacy)).unwrap_err();
+        assert!(matches!(err, PortableError::Io(_)));
+
+        // Precreated data/ remains, but has zero .migrating-* or partial state files
+        assert!(portable.is_dir());
+        for entry in fs::read_dir(&portable).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(MIGRATING_DIR_PREFIX),
+                "stale staging dir left behind: {name}"
+            );
+            assert_ne!(name, STATE_POINTER_FILE);
+            assert_ne!(name, STATE_VAULT_FILE);
+            assert_ne!(name, CONFIG_DB_FILE);
+            assert_ne!(name, VAULT_DIR_NAME);
+            assert_ne!(name, SNAPSHOTS_DIR_NAME);
+            assert_ne!(name, IMPORT_TICKETS_DIR_NAME);
+        }
+    }
+
+    #[test]
+    fn migration_succeeds_even_when_target_data_has_residual_ebwebview() {
+        let root = TempDir::new("residual-ebwebview");
+        let exe_dir = root.0.join("app");
+        let portable = exe_dir.join("data");
+        let legacy = root.0.join("legacy");
+        fs::create_dir_all(portable.join("EBWebView").join("Default")).unwrap();
+        fs::write(
+            portable.join("EBWebView").join("Default").join("Cache"),
+            b"half-copied-cache",
+        )
+        .unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(STATE_VAULT_FILE), b"vault-ok").unwrap();
+        fs::write(legacy.join(STATE_POINTER_FILE), br#"{"gen":3}"#).unwrap();
+
+        let resolved = acquire_data_root(&exe_dir, Some(&legacy)).unwrap();
+        let DataRootResolution::Standalone { data_dir, lock } = resolved else {
+            panic!("expected standalone resolution");
+        };
+        assert_eq!(
+            fs::read(data_dir.join(STATE_VAULT_FILE)).unwrap(),
+            b"vault-ok"
+        );
+        assert_eq!(
+            fs::read(data_dir.join(STATE_POINTER_FILE)).unwrap(),
+            br#"{"gen":3}"#
+        );
+        drop(lock);
+    }
+
+    #[test]
+    fn prepare_webview_data_dir_creates_isolated_webview_subdir_under_data() {
+        let root = TempDir::new("webview-dir");
+        let exe_dir = root.0.join("app");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let resolved = acquire_data_root(&exe_dir, None).unwrap();
+        let DataRootResolution::Standalone { data_dir, lock } = resolved else {
+            panic!("expected standalone resolution");
+        };
+        let webview_dir = prepare_webview_data_dir(&data_dir).unwrap();
+        assert_eq!(webview_dir, data_dir.join("webview"));
+        assert!(webview_dir.is_dir());
         drop(lock);
     }
 

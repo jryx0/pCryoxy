@@ -10,14 +10,7 @@
     "frontendDist": "../../ui/dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "pCryoxy",
-        "width": 1280,
-        "height": 800
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:"
     }

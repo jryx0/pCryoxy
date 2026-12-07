@@ -5,6 +5,7 @@ mod portable;
 
 #[cfg(windows)]
 mod desktop {
+    use std::path::Path;
     use std::sync::Arc;
 
     use plugin_sdk::public_dto::{
@@ -15,7 +16,7 @@ mod desktop {
         WindowsRegistryProxy, open_windows,
     };
     use serde_json::Value;
-    use tauri::{AppHandle, Emitter, Manager, State};
+    use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
     use tokio::sync::Mutex;
     use zeroize::Zeroizing;
 
@@ -179,6 +180,18 @@ mod desktop {
                 _ => {}
             })
             .build(app)?;
+        Ok(())
+    }
+
+    fn build_main_window(
+        app: &tauri::App,
+        webview_data_dir: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+            .title("pCryoxy")
+            .inner_size(1280.0, 800.0)
+            .data_directory(webview_data_dir.to_path_buf())
+            .build()?;
         Ok(())
     }
 
@@ -639,61 +652,72 @@ mod desktop {
         }
     }
 
+    fn fail_startup_and_exit(message: &str) -> ! {
+        show_startup_error(message);
+        std::process::exit(1);
+    }
+
+    fn setup_desktop(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+        let executable =
+            std::env::current_exe().map_err(|_| "pCryoxy executable path unavailable")?;
+        let exe_dir = executable
+            .parent()
+            .ok_or("pCryoxy executable has no parent")?;
+        let legacy = app.path().app_local_data_dir().ok();
+        match crate::portable::acquire_data_root(exe_dir, legacy.as_deref()) {
+            Ok(crate::portable::DataRootResolution::Standalone { data_dir, lock }) => {
+                // C18 discipline: data root lock is acquired before creating data/webview or building WebView2.
+                let webview_dir = crate::portable::prepare_webview_data_dir(&data_dir)?;
+                let core = crate::portable::core_path(exe_dir);
+                let config = HostConfig::windows(
+                    HostPaths::new(data_dir),
+                    core,
+                    "https://www.gstatic.com/generate_204",
+                );
+                let host = open_windows(
+                    config,
+                    Arc::new(WindowsRegistryProxy),
+                    Arc::new(WindowsMessageBoxConfirmation),
+                )
+                .map_err(|error| format!("runtime initialization: {error}"))?;
+                app.manage(DesktopState::Standalone {
+                    host: host.into_shared(),
+                    _lock: lock,
+                });
+                install_tray(app)?;
+                build_main_window(app, &webview_dir)?;
+                start_scheduler_loop(app.handle().clone());
+                start_subscription_loop(app.handle().clone());
+                Ok(())
+            }
+            Ok(crate::portable::DataRootResolution::LockedByPeer { data_dir }) => {
+                let client =
+                    crate::client_mode::ClientState::connect(data_dir.clone()).map_err(|code| {
+                        let code_str = serde_json::to_value(code)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        format!("数据目录已被其他实例锁定，但无法连接后台服务（{code_str}）。")
+                    })?;
+                // Client mode does not hold PortableLock; isolate WebView2 cache under a client-scoped
+                // subdirectory or data/webview after confirming peer ownership.
+                let webview_dir = crate::portable::prepare_webview_data_dir(&data_dir)?;
+                app.manage(DesktopState::Client(Arc::new(client)));
+                install_tray(app)?;
+                build_main_window(app, &webview_dir)?;
+                Ok(())
+            }
+            Err(error) => Err(format!("pCryoxy 无法安全访问数据目录：{error}").into()),
+        }
+    }
+
     pub fn run() {
-        tauri::Builder::default()
+        let app = tauri::Builder::default()
             .setup(|app| {
-                let executable =
-                    std::env::current_exe().map_err(|_| "pCryoxy executable path unavailable")?;
-                let exe_dir = executable
-                    .parent()
-                    .ok_or("pCryoxy executable has no parent")?;
-                let legacy = app.path().app_local_data_dir().ok();
-                match crate::portable::acquire_data_root(exe_dir, legacy.as_deref()) {
-                    Ok(crate::portable::DataRootResolution::Standalone { data_dir, lock }) => {
-                        let core = crate::portable::core_path(exe_dir);
-                        let config = HostConfig::windows(
-                            HostPaths::new(data_dir),
-                            core,
-                            "https://www.gstatic.com/generate_204",
-                        );
-                        let host = open_windows(
-                            config,
-                            Arc::new(WindowsRegistryProxy),
-                            Arc::new(WindowsMessageBoxConfirmation),
-                        )
-                        .map_err(|error| format!("runtime initialization: {error}"))?;
-                        app.manage(DesktopState::Standalone {
-                            host: host.into_shared(),
-                            _lock: lock,
-                        });
-                        install_tray(app)?;
-                        start_scheduler_loop(app.handle().clone());
-                        start_subscription_loop(app.handle().clone());
-                        Ok(())
-                    }
-                    Ok(crate::portable::DataRootResolution::LockedByPeer { data_dir }) => {
-                        let client =
-                            crate::client_mode::ClientState::connect(data_dir).map_err(|code| {
-                                let code_str = serde_json::to_value(code)
-                                    .ok()
-                                    .and_then(|v| v.as_str().map(str::to_owned))
-                                    .unwrap_or_else(|| "unknown".to_owned());
-                                let msg = format!(
-                                    "数据目录已被其他实例锁定，但无法连接后台服务（{code_str}）。"
-                                );
-                                show_startup_error(&msg);
-                                msg
-                            })?;
-                        app.manage(DesktopState::Client(Arc::new(client)));
-                        install_tray(app)?;
-                        Ok(())
-                    }
-                    Err(error) => {
-                        let msg = format!("pCryoxy 无法安全访问数据目录：{error}");
-                        show_startup_error(&msg);
-                        Err(msg.into())
-                    }
+                if let Err(error) = setup_desktop(app) {
+                    fail_startup_and_exit(&error.to_string());
                 }
+                Ok(())
             })
             .on_window_event(|window, event| {
                 if window.label() == "main"
@@ -760,13 +784,18 @@ mod desktop {
                 events_close,
                 __pcryoxy_import_stage_file,
             ])
-            .build(tauri::generate_context!())
-            .expect("failed to build pCryoxy")
-            .run(|app, event| {
-                if matches!(event, tauri::RunEvent::Exit) {
-                    emit_and_stop(app);
-                }
-            });
+            .build(tauri::generate_context!());
+
+        let app = match app {
+            Ok(app) => app,
+            Err(error) => fail_startup_and_exit(&format!("pCryoxy 初始化失败：{error}")),
+        };
+
+        app.run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                emit_and_stop(app);
+            }
+        });
     }
 
     #[cfg(test)]
