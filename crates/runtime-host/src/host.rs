@@ -1945,6 +1945,16 @@ where
             Command::ConfirmationOpen => self.confirmation_open(request).await,
             Command::EventsOpen => self.events_open(request).await,
             Command::EventsClose => self.events_close(request).await,
+            Command::LogsQuery => self.unsupported(Command::LogsQuery, request).await,
+            Command::LogsStats => self.unsupported(Command::LogsStats, request).await,
+            Command::LoggingSettingsGet => {
+                self.unsupported(Command::LoggingSettingsGet, request).await
+            }
+            Command::LoggingSettingsSet => {
+                self.unsupported(Command::LoggingSettingsSet, request).await
+            }
+            Command::LogsCleanup => self.unsupported(Command::LogsCleanup, request).await,
+            Command::LogsExport => self.unsupported(Command::LogsExport, request).await,
         };
         let reply = match result {
             Ok(value) => value,
@@ -5198,6 +5208,9 @@ where
         request: &ConfirmationRequest,
     ) -> Result<(String, String, Vec<String>, [u8; 32]), ErrorCode> {
         let (title, summary, targets) = match request {
+            ConfirmationRequest::CleanupLogs { .. } | ConfirmationRequest::ExportLogs { .. } => {
+                return Err(ErrorCode::UnsupportedCapability);
+            }
             ConfirmationRequest::RemoveNodes { node_ids } => {
                 let targets = node_ids
                     .iter()
