@@ -2939,6 +2939,7 @@ dependencies = [
  "core-ir",
  "engine-scheduler",
  "getrandom 0.4.3",
+ "libc",
  "plugin-sdk",
  "plugin-xray",
  "protocol-parser",

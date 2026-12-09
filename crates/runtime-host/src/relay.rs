@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,12 +34,9 @@ use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::host::iso_utc;
-use crate::persistence::open_log_file;
+use crate::log_store::LogStore;
 
 pub const CONNECTION_LOG_CAPACITY: usize = 500;
-const ACCESS_LOG_NAME: &str = "access.jsonl";
-const ACCESS_LOG_ROTATED: &str = "access.jsonl.1";
-const ACCESS_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Private sink for the core's own access log; drained and truncated by the
 /// relay so it never grows and never outlives a session.
 const CORE_ACCESS_LOG: &str = "core-access.log";
@@ -158,7 +155,8 @@ struct LogState {
 /// failing disk can only drop log lines and never stalls forwarding.
 pub struct ConnectionLog {
     state: Mutex<LogState>,
-    writer: Mutex<Option<SyncSender<Vec<u8>>>>,
+    writer: Mutex<Option<SyncSender<ConnectionLogEntry>>>,
+    store: Option<Arc<LogStore>>,
     writer_thread: Mutex<Option<std::thread::JoinHandle<io::Result<()>>>>,
     writer_deadline: Arc<Mutex<Option<Instant>>>,
     writer_failed: AtomicBool,
@@ -166,26 +164,31 @@ pub struct ConnectionLog {
 
 impl ConnectionLog {
     pub fn new(log_dir: Option<PathBuf>) -> Self {
-        let failed = log_dir.is_some();
+        let store = log_dir.map(LogStore::for_directory);
         let writer_deadline = Arc::new(Mutex::new(None));
-        let (writer, writer_thread) = log_dir
-            .and_then(|dir| {
+        let (writer, writer_thread) = store
+            .clone()
+            .and_then(|store| {
                 let (sender, receiver) = sync_channel(WRITER_QUEUE);
                 let deadline = writer_deadline.clone();
                 std::thread::Builder::new()
                     .name("pcryoxy-access-log".to_owned())
-                    .spawn(move || write_access_log(&dir, receiver, &deadline))
+                    .spawn(move || write_access_log(&store, receiver, &deadline))
                     .ok()
                     .map(|thread| (Some(sender), Some(thread)))
             })
             .unwrap_or((None, None));
-        let writer_failed = failed && writer.is_none();
+        let writer_failed = store.is_some() && writer.is_none();
+        if writer_failed && let Some(store) = &store {
+            store.record_error();
+        }
         Self {
             state: Mutex::new(LogState {
                 next_id: 1,
                 records: VecDeque::with_capacity(CONNECTION_LOG_CAPACITY),
             }),
             writer: Mutex::new(writer),
+            store,
             writer_thread: Mutex::new(writer_thread),
             writer_deadline,
             writer_failed: AtomicBool::new(writer_failed),
@@ -269,15 +272,15 @@ impl ConnectionLog {
     }
 
     fn persist(&self, record: &ConnectionRecord) {
-        if let Some(writer) = lock(&self.writer).as_ref()
-            && let Ok(mut line) = serde_json::to_vec(&record.view())
-        {
-            line.push(b'\n');
-            // A full queue or a dead writer only drops this line.
-            if matches!(
-                writer.try_send(line),
-                Err(std::sync::mpsc::TrySendError::Disconnected(_))
-            ) {
+        let Some(store) = &self.store else { return };
+        let writer = lock(&self.writer);
+        let Some(writer) = writer.as_ref() else {
+            store.drop_record();
+            return;
+        };
+        if let Err(error) = writer.try_send(record.view()) {
+            store.drop_record();
+            if matches!(error, TrySendError::Disconnected(_)) {
                 self.writer_failed.store(true, Ordering::Relaxed);
             }
         }
@@ -330,62 +333,37 @@ impl ConnectionLog {
 }
 
 fn write_access_log(
-    dir: &Path,
-    receiver: Receiver<Vec<u8>>,
+    store: &LogStore,
+    receiver: Receiver<ConnectionLogEntry>,
     deadline: &Mutex<Option<Instant>>,
 ) -> io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut file: Option<std::fs::File> = None;
-    let mut error = None;
-    while let Ok(line) = receiver.recv() {
-        if lock(deadline).is_some_and(|deadline| Instant::now() >= deadline) {
-            error.get_or_insert_with(|| io::Error::from(io::ErrorKind::TimedOut));
-            break;
-        }
-        let size = match file.as_ref() {
-            Some(current) => current.metadata().map(|meta| meta.len()).unwrap_or(0),
-            None => std::fs::symlink_metadata(dir.join(ACCESS_LOG_NAME))
-                .map(|meta| meta.len())
-                .unwrap_or(0),
-        };
-        if size.saturating_add(line.len() as u64) > ACCESS_LOG_MAX_BYTES {
-            if let Some(current) = file.take()
-                && let Err(failure) = current.sync_all()
-            {
-                error = Some(failure);
+    let _ = store.maintain();
+    let mut result = Ok(());
+    loop {
+        match receiver.recv_timeout(Duration::from_secs(30)) {
+            Ok(entry) => {
+                if lock(deadline).is_some_and(|deadline| Instant::now() >= deadline) {
+                    store.drop_record();
+                    while receiver.try_recv().is_ok() {
+                        store.drop_record();
+                    }
+                    result = Err(io::Error::from(io::ErrorKind::TimedOut));
+                    break;
+                }
+                if let Err(error) = store.append_access(entry)
+                    && error.kind() != io::ErrorKind::StorageFull
+                {
+                    result = Err(error);
+                }
             }
-            let rotated = dir.join(ACCESS_LOG_ROTATED);
-            if let Err(failure) = std::fs::remove_file(&rotated)
-                && failure.kind() != io::ErrorKind::NotFound
-            {
-                error = Some(failure);
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = store.maintain();
             }
-            if let Err(failure) = std::fs::rename(dir.join(ACCESS_LOG_NAME), &rotated) {
-                error = Some(failure);
-            }
-        }
-        if file.is_none() {
-            match open_log_file(dir, ACCESS_LOG_NAME) {
-                Ok(current) => file = Some(current),
-                Err(failure) => error = Some(failure),
-            }
-        }
-        let Some(current) = file.as_mut() else {
-            continue;
-        };
-        if let Err(failure) = current
-            .seek(SeekFrom::End(0))
-            .and_then(|_| current.write_all(&line))
-        {
-            error = Some(failure);
-            file = None;
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    if let Some(mut file) = file {
-        file.flush()?;
-        file.sync_all()?;
-    }
-    error.map_or(Ok(()), Err)
+    let synced = store.sync_access().inspect_err(|_| store.record_error());
+    result.and(synced)
 }
 
 async fn join_thread<T>(thread: std::thread::JoinHandle<T>) -> std::thread::Result<T> {
@@ -935,7 +913,7 @@ pub struct ConnectionRelay {
 }
 
 impl ConnectionRelay {
-    /// With a log directory the relay also persists `access.jsonl` and tails
+    /// With a log directory the relay also persists daily access logs and tails
     /// the core's access log there to attribute outbounds.
     pub fn new(log_dir: Option<PathBuf>) -> Arc<Self> {
         let context = Arc::new(RelayContext::new(log_dir.clone(), false));
@@ -2137,7 +2115,7 @@ mod tests {
                 );
             }
 
-            let path = dir.join(ACCESS_LOG_NAME);
+            let path = crate::log_store::current_file(&dir, crate::log_store::Stream::Access);
             let mut written = String::new();
             for _ in 0..200 {
                 written = std::fs::read_to_string(&path).unwrap_or_default();
@@ -2146,10 +2124,10 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let line: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+            let envelope: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+            assert_eq!(envelope["schemaVersion"], 1);
+            let line = &envelope["entry"];
             assert!(line.get("clientIp").is_none());
-            let legacy: ConnectionLogEntry = serde_json::from_str(written.trim()).unwrap();
-            assert_eq!(legacy.client_ip, None);
             assert_eq!(line["target"], "example.com:443");
             assert_eq!(line["status"], "closed");
             assert_eq!(line["outbound"], "Auto → Oracle-PHX");
@@ -2347,7 +2325,11 @@ mod tests {
             assert!(lock(&relay_owner.connections).is_empty());
             assert!(lock(&relay_owner.tail_thread).is_none());
             assert!(lock(&context.log.writer_thread).is_none());
-            let logged = std::fs::read_to_string(dir.join(ACCESS_LOG_NAME)).unwrap();
+            let logged = std::fs::read_to_string(crate::log_store::current_file(
+                &dir,
+                crate::log_store::Stream::Access,
+            ))
+            .unwrap();
             assert_eq!(logged.lines().count(), 3);
             assert!(logged.contains("dns.example:5353") && logged.contains("198.51.100.7:53"));
             assert!(TcpListener::bind(address).await.is_ok());
@@ -2371,6 +2353,16 @@ mod tests {
                 #[cfg(windows)]
                 assert_eq!(entry.pid, Some(std::process::id()));
             }
+            context.log.clear();
+            assert!(context.log.snapshot().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(crate::log_store::current_file(
+                    &dir,
+                    crate::log_store::Stream::Access
+                ))
+                .unwrap(),
+                logged
+            );
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2641,10 +2633,17 @@ mod tests {
                     .await
                     .is_ok()
             );
-            let written = std::fs::read_to_string(dir.join(ACCESS_LOG_NAME)).unwrap();
+            let written = std::fs::read_to_string(crate::log_store::current_file(
+                &dir,
+                crate::log_store::Stream::Access,
+            ))
+            .unwrap();
             let entries = written
                 .lines()
-                .map(|s| serde_json::from_str::<ConnectionLogEntry>(s).unwrap())
+                .map(|s| {
+                    let mut envelope: serde_json::Value = serde_json::from_str(s).unwrap();
+                    serde_json::from_value::<ConnectionLogEntry>(envelope["entry"].take()).unwrap()
+                })
                 .collect::<Vec<_>>();
             assert_eq!(entries.len(), 2);
             assert_eq!(entries[0].network, ConnectionNetwork::Tcp);
