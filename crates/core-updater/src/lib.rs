@@ -1,7 +1,7 @@
-//! Platform-independent Geo preparation and durable reconciliation.
+//! Platform-independent Geo and core version preparation and durable reconciliation.
 //! Runtime adapters own isolated core validation, publication and restoration.
-//! The `core_version` namespace is reserved for PC-13a.
 
+pub mod core_version;
 pub mod geo;
 pub mod integrity;
 mod storage;
