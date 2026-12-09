@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,7 +34,7 @@ use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::host::iso_utc;
-use crate::log_store::LogStore;
+use crate::log_store::{LogStore, Stream};
 
 pub const CONNECTION_LOG_CAPACITY: usize = 500;
 /// Private sink for the core's own access log; drained and truncated by the
@@ -180,7 +180,7 @@ impl ConnectionLog {
             .unwrap_or((None, None));
         let writer_failed = store.is_some() && writer.is_none();
         if writer_failed && let Some(store) = &store {
-            store.record_error();
+            store.record_error(&io::Error::other("could not start access writer"));
         }
         Self {
             state: Mutex::new(LogState {
@@ -337,32 +337,29 @@ fn write_access_log(
     receiver: Receiver<ConnectionLogEntry>,
     deadline: &Mutex<Option<Instant>>,
 ) -> io::Result<()> {
-    let _ = store.maintain();
+    let _ = store.prepare(Stream::Access);
     let mut result = Ok(());
-    loop {
-        match receiver.recv_timeout(Duration::from_secs(30)) {
-            Ok(entry) => {
-                if lock(deadline).is_some_and(|deadline| Instant::now() >= deadline) {
-                    store.drop_record();
-                    while receiver.try_recv().is_ok() {
-                        store.drop_record();
-                    }
-                    result = Err(io::Error::from(io::ErrorKind::TimedOut));
-                    break;
-                }
-                if let Err(error) = store.append_access(entry)
-                    && error.kind() != io::ErrorKind::StorageFull
-                {
-                    result = Err(error);
-                }
+    while let Ok(entry) = receiver.recv() {
+        if lock(deadline).is_some_and(|deadline| Instant::now() >= deadline) {
+            store.drop_record();
+            while receiver.try_recv().is_ok() {
+                store.drop_record();
             }
-            Err(RecvTimeoutError::Timeout) => {
-                let _ = store.maintain();
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
+            result = Err(io::Error::from(io::ErrorKind::TimedOut));
+            break;
+        }
+        if let Err(error) = store.append_access(entry)
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            )
+        {
+            result = Err(error);
         }
     }
-    let synced = store.sync_access().inspect_err(|_| store.record_error());
+    let synced = store
+        .sync_access()
+        .inspect_err(|error| store.record_error(error));
     result.and(synced)
 }
 
@@ -1967,6 +1964,29 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn saturated_access_queue_drops_disk_line_without_waiting_for_consumer() {
+        let store = LogStore::for_directory(temp_dir("full-queue"));
+        let mut log = ConnectionLog::new(None);
+        log.store = Some(store.clone());
+        let (writer, receiver) = sync_channel(WRITER_QUEUE);
+        let sample = log.open(None, None);
+        for _ in 0..WRITER_QUEUE {
+            assert!(writer.try_send(sample.view()).is_ok());
+        }
+        *lock(&log.writer) = Some(writer);
+        let (done, completion) = sync_channel(1);
+        let producer = std::thread::spawn(move || {
+            log.finish(&sample, ConnectionStatus::Closed);
+            done.send(log.snapshot().len()).unwrap();
+        });
+        assert_eq!(completion.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(receiver.try_iter().count(), WRITER_QUEUE);
+        assert_eq!(store.dropped_records(), 1);
+        assert_eq!(store.write_errors(), 0);
+        producer.join().unwrap();
+    }
+
     fn fixture_labels() -> OutboundLabels {
         OutboundLabels {
             nodes: HashMap::from([(7, "Oracle-PHX".to_owned())]),
@@ -2115,16 +2135,17 @@ mod tests {
                 );
             }
 
-            let path = crate::log_store::current_file(&dir, crate::log_store::Stream::Access);
+            let path = crate::log_store::first_slot(&dir, crate::log_store::Stream::Access);
             let mut written = String::new();
             for _ in 0..200 {
                 written = std::fs::read_to_string(&path).unwrap_or_default();
-                if written.ends_with('\n') {
+                if written.ends_with('\n') && written.lines().count() > 1 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let envelope: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+            let envelope: serde_json::Value =
+                serde_json::from_str(written.lines().nth(1).unwrap()).unwrap();
             assert_eq!(envelope["schemaVersion"], 1);
             let line = &envelope["entry"];
             assert!(line.get("clientIp").is_none());
@@ -2325,12 +2346,12 @@ mod tests {
             assert!(lock(&relay_owner.connections).is_empty());
             assert!(lock(&relay_owner.tail_thread).is_none());
             assert!(lock(&context.log.writer_thread).is_none());
-            let logged = std::fs::read_to_string(crate::log_store::current_file(
+            let logged = std::fs::read_to_string(crate::log_store::first_slot(
                 &dir,
                 crate::log_store::Stream::Access,
             ))
             .unwrap();
-            assert_eq!(logged.lines().count(), 3);
+            assert_eq!(logged.lines().skip(1).count(), 3);
             assert!(logged.contains("dns.example:5353") && logged.contains("198.51.100.7:53"));
             assert!(TcpListener::bind(address).await.is_ok());
             drop(control);
@@ -2356,7 +2377,7 @@ mod tests {
             context.log.clear();
             assert!(context.log.snapshot().is_empty());
             assert_eq!(
-                std::fs::read_to_string(crate::log_store::current_file(
+                std::fs::read_to_string(crate::log_store::first_slot(
                     &dir,
                     crate::log_store::Stream::Access
                 ))
@@ -2633,13 +2654,14 @@ mod tests {
                     .await
                     .is_ok()
             );
-            let written = std::fs::read_to_string(crate::log_store::current_file(
+            let written = std::fs::read_to_string(crate::log_store::first_slot(
                 &dir,
                 crate::log_store::Stream::Access,
             ))
             .unwrap();
             let entries = written
                 .lines()
+                .skip(1)
                 .map(|s| {
                     let mut envelope: serde_json::Value = serde_json::from_str(s).unwrap();
                     serde_json::from_value::<ConnectionLogEntry>(envelope["entry"].take()).unwrap()

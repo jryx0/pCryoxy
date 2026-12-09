@@ -1,168 +1,49 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use plugin_sdk::public_dto::{ConnectionLogEntry, RuntimeLogEntry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-const MAX_TOTAL_BYTES: u64 = 10 * 1024 * 1024;
+const SLOT_COUNT: u8 = 3;
+const SLOT_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_INPUT_LINE: usize = 64 * 1024;
 const MAX_RUNTIME_LINE: usize = 512;
+const MAX_HEADER: usize = 256;
+const MAX_MANIFEST: usize = 8192;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Date {
-    year: u32,
-    month: u32,
-    day: u32,
-}
-
-impl Date {
-    fn new(year: u32, month: u32, day: u32) -> Option<Self> {
-        (year > 0 && year < 10_000 && day > 0 && day <= days_in_month(year, month))
-            .then_some(Self { year, month, day })
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        let bytes = value.as_bytes();
-        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-            return None;
-        }
-        let number = |bytes: &[u8]| {
-            bytes.iter().try_fold(0_u32, |value, &byte| {
-                byte.is_ascii_digit()
-                    .then(|| value * 10 + u32::from(byte - b'0'))
-            })
-        };
-        Self::new(
-            number(&bytes[..4])?,
-            number(&bytes[5..7])?,
-            number(&bytes[8..])?,
-        )
-    }
-
-    fn oldest_retained(mut self) -> Self {
-        for _ in 0..2 {
-            match (self.month, self.day) {
-                (_, 2..) => self.day -= 1,
-                (1, _) if self.year == 1 => break,
-                (1, _) => {
-                    self.year -= 1;
-                    self.month = 12;
-                    self.day = 31;
-                }
-                (month, _) => {
-                    self.month = month - 1;
-                    self.day = days_in_month(self.year, self.month);
-                }
-            }
-        }
-        self
-    }
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
-            29
-        }
-        2 => 28,
-        _ => 0,
-    }
-}
-
-fn timestamp_seconds(at: SystemTime) -> io::Result<i64> {
-    let seconds = match at.duration_since(UNIX_EPOCH) {
-        Ok(value) => i64::try_from(value.as_secs()).ok(),
-        Err(error) => {
-            let value = error.duration();
-            i64::try_from(value.as_secs())
-                .ok()
-                .and_then(|seconds| (-seconds).checked_sub(i64::from(value.subsec_nanos() != 0)))
-        }
-    };
-    seconds.ok_or_else(invalid_date)
-}
-
-fn invalid_date() -> io::Error {
-    io::Error::other("invalid local log date")
-}
-
-#[cfg(unix)]
-fn local_date(at: SystemTime) -> io::Result<Date> {
-    #[allow(clippy::useless_conversion)]
-    let seconds = libc::time_t::try_from(timestamp_seconds(at)?).map_err(|_| invalid_date())?;
-    let mut result = std::mem::MaybeUninit::uninit();
-    // localtime_r initializes the caller-owned tm only on success.
-    let tm = unsafe {
-        if libc::localtime_r(&seconds, result.as_mut_ptr()).is_null() {
-            return Err(invalid_date());
-        }
-        result.assume_init()
-    };
-    let year = tm.tm_year.checked_add(1900).ok_or_else(invalid_date)?;
-    Date::new(year as u32, (tm.tm_mon + 1) as u32, tm.tm_mday as u32).ok_or_else(invalid_date)
-}
-
-#[cfg(windows)]
-fn local_date(at: SystemTime) -> io::Result<Date> {
-    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{
-        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx,
-    };
-
-    let ticks = timestamp_seconds(at)?
-        .checked_add(11_644_473_600)
-        .and_then(|seconds| seconds.checked_mul(10_000_000))
-        .and_then(|ticks| u64::try_from(ticks).ok())
-        .ok_or_else(invalid_date)?;
-    let file_time = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut local = SYSTEMTIME::default();
-    // A null time-zone argument selects the current Windows dynamic time zone.
-    let success = unsafe {
-        FileTimeToSystemTime(&file_time, &mut utc) != 0
-            && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) != 0
-    };
-    if !success {
-        return Err(io::Error::last_os_error());
-    }
-    Date::new(local.wYear.into(), local.wMonth.into(), local.wDay.into()).ok_or_else(invalid_date)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Stream {
     Runtime,
     Access,
 }
 
 impl Stream {
-    fn file_name(self, date: Date) -> String {
-        let (prefix, extension) = match self {
-            Self::Runtime => ("runtime", "log"),
-            Self::Access => ("access", "jsonl"),
-        };
-        let Date { year, month, day } = date;
-        format!("{prefix}-{year:04}-{month:02}-{day:02}.{extension}")
+    fn name(self) -> &'static str {
+        match self {
+            Self::Runtime => "runtime",
+            Self::Access => "access",
+        }
     }
 
-    fn parse(name: &str) -> Option<(Date, Self)> {
-        if let Some(value) = name
-            .strip_prefix("runtime-")
-            .and_then(|s| s.strip_suffix(".log"))
-        {
-            return Some((Date::parse(value)?, Self::Runtime));
+    fn file_name(self, slot: u8) -> String {
+        match self {
+            Self::Runtime => format!("runtime-{slot}.log"),
+            Self::Access => format!("access-{slot}.jsonl"),
         }
-        let value = name.strip_prefix("access-")?.strip_suffix(".jsonl")?;
-        Some((Date::parse(value)?, Self::Access))
+    }
+
+    fn legacy_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Runtime => &["runtime.log"],
+            Self::Access => &["access.jsonl.1", "access.jsonl"],
+        }
     }
 }
 
@@ -239,389 +120,6 @@ impl DiskRecord {
     }
 }
 
-type DailyFile = (Date, Stream);
-type DirectoryState = Mutex<BTreeMap<PathBuf, Weak<LogStore>>>;
-static STORES: DirectoryState = Mutex::new(BTreeMap::new());
-
-#[derive(Default)]
-struct State {
-    today: Option<Date>,
-    files: BTreeMap<DailyFile, u64>,
-    total: u64,
-    blocked: BTreeSet<DailyFile>,
-}
-
-#[derive(Default)]
-struct Counters {
-    dropped_records: AtomicU64,
-    write_errors: AtomicU64,
-    corrupt_lines: AtomicU64,
-    storage_full: AtomicU64,
-}
-
-pub(crate) struct LogStore {
-    dir: PathBuf,
-    capacity: u64,
-    clock: fn(SystemTime) -> io::Result<Date>,
-    state: Mutex<State>,
-    counters: Counters,
-}
-
-impl LogStore {
-    pub(crate) fn for_directory(dir: PathBuf) -> Arc<Self> {
-        let mut stores = STORES.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(store) = stores.get(&dir).and_then(Weak::upgrade) {
-            return store;
-        }
-        stores.retain(|_, store| store.strong_count() != 0);
-        let store = Arc::new(Self::new(dir.clone(), MAX_TOTAL_BYTES, local_date));
-        stores.insert(dir, Arc::downgrade(&store));
-        store
-    }
-
-    fn new(dir: PathBuf, capacity: u64, clock: fn(SystemTime) -> io::Result<Date>) -> Self {
-        Self {
-            dir,
-            capacity,
-            clock,
-            state: Mutex::default(),
-            counters: Counters::default(),
-        }
-    }
-
-    // The command layer in PC-21b will project these counters.
-    #[allow(dead_code)]
-    pub(crate) fn dropped_records(&self) -> u64 {
-        self.counters.dropped_records.load(Relaxed)
-    }
-    #[allow(dead_code)]
-    pub(crate) fn write_errors(&self) -> u64 {
-        self.counters.write_errors.load(Relaxed)
-    }
-    #[allow(dead_code)]
-    pub(crate) fn corrupt_lines(&self) -> u64 {
-        self.counters.corrupt_lines.load(Relaxed)
-    }
-    #[allow(dead_code)]
-    pub(crate) fn storage_full(&self) -> u64 {
-        self.counters.storage_full.load(Relaxed)
-    }
-
-    pub(crate) fn drop_record(&self) {
-        self.counters.dropped_records.fetch_add(1, Relaxed);
-    }
-
-    pub(crate) fn record_error(&self) {
-        self.counters.write_errors.fetch_add(1, Relaxed);
-    }
-
-    pub(crate) fn maintain(&self) -> io::Result<()> {
-        self.with_day(SystemTime::now(), |_, _| Ok(()))
-            .inspect_err(|_| self.record_error())
-    }
-
-    pub(crate) fn append_runtime(&self, entry: RuntimeLogEntry) -> io::Result<()> {
-        self.append(DiskRecord::runtime(entry), SystemTime::now())
-    }
-
-    pub(crate) fn append_access(&self, entry: ConnectionLogEntry) -> io::Result<()> {
-        self.append(DiskRecord::access(entry), SystemTime::now())
-    }
-
-    fn append(&self, record: DiskRecord, at: SystemTime) -> io::Result<()> {
-        let result = fs::create_dir_all(&self.dir).and_then(|()| {
-            self.with_day(at, |state, date| {
-                let key = (date, record.stream());
-                if state.blocked.contains(&key) {
-                    return Err(io::Error::other("log migration is pending"));
-                }
-                let mut line = record.encode()?;
-                let mut file = open_file(&self.path(key), OpenMode::Append)?;
-                file.try_lock().map_err(io::Error::other)?;
-                let previous = file.metadata()?.len();
-                state.set_size(key, previous);
-                if has_incomplete_tail(&mut file, previous)? {
-                    // Preserve the damaged line separately so it cannot consume a new record.
-                    line.insert(0, b'\n');
-                }
-                if !self.make_room(state, date, line.len() as u64)? {
-                    return Err(io::Error::from(io::ErrorKind::StorageFull));
-                }
-                if let Err(error) = file.write_all(&line) {
-                    let _ = file.set_len(previous);
-                    if let Ok(metadata) = file.metadata() {
-                        state.set_size(key, metadata.len());
-                    }
-                    return Err(error);
-                }
-                state.set_size(key, previous + line.len() as u64);
-                Ok(())
-            })
-        });
-        if let Err(error) = &result {
-            self.drop_record();
-            if error.kind() == io::ErrorKind::StorageFull {
-                self.counters.storage_full.fetch_add(1, Relaxed);
-            } else {
-                self.record_error();
-            }
-        }
-        result
-    }
-
-    pub(crate) fn sync_access(&self) -> io::Result<()> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        for &(date, stream) in state.files.keys() {
-            if stream == Stream::Access {
-                match open_file(&self.path((date, stream)), OpenMode::Sync) {
-                    Ok(file) => file.sync_all()?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn with_day<T>(
-        &self,
-        at: SystemTime,
-        action: impl FnOnce(&mut State, Date) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let today = (self.clock)(at)?;
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        match fs::symlink_metadata(&self.dir) {
-            Ok(metadata) if safe_directory(&metadata) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return action(&mut state, today);
-            }
-            Err(error) => return Err(error),
-            Ok(_) => return Err(io::Error::other("invalid log directory")),
-        }
-        if state.today.is_none_or(|last_cleaned| today > last_cleaned) {
-            if state.today.is_none() {
-                self.scan(&mut state)?;
-            }
-            state.today = Some(today);
-            self.cleanup(&mut state, today);
-        }
-        action(&mut state, today)
-    }
-
-    fn path(&self, (date, stream): DailyFile) -> PathBuf {
-        self.dir.join(stream.file_name(date))
-    }
-
-    fn scan(&self, state: &mut State) -> io::Result<()> {
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(key) = name.to_str().and_then(Stream::parse)
-                && let Ok(metadata) = fs::symlink_metadata(entry.path())
-                && metadata.is_file()
-                && !reparse_point(&metadata)
-            {
-                state.set_size(key, metadata.len());
-            }
-        }
-        Ok(())
-    }
-
-    fn cleanup(&self, state: &mut State, today: Date) {
-        for (name, stream) in [
-            ("runtime.log", Stream::Runtime),
-            ("access.jsonl.1", Stream::Access),
-            ("access.jsonl", Stream::Access),
-        ] {
-            if self.migrate(state, today, name, stream).is_err() {
-                self.record_error();
-                // Preserve access chronology when the rotated source cannot be migrated.
-                if name == "access.jsonl.1" {
-                    break;
-                }
-            }
-        }
-        let oldest = today.oldest_retained();
-        let expired: Vec<_> = state
-            .files
-            .keys()
-            .copied()
-            .filter(|key| key.0 < oldest && !state.blocked.contains(key))
-            .collect();
-        for key in expired {
-            if self.remove(state, key).is_err() {
-                self.record_error();
-            }
-        }
-        if self.make_room(state, today, 0).is_err() {
-            self.record_error();
-        }
-    }
-
-    fn make_room(&self, state: &mut State, today: Date, additional: u64) -> io::Result<bool> {
-        if additional > self.capacity {
-            return Ok(false);
-        }
-        if state.total.saturating_add(additional) <= self.capacity {
-            return Ok(true);
-        }
-        let candidates: Vec<_> = state
-            .files
-            .keys()
-            .copied()
-            .filter(|key| key.0 != today && !state.blocked.contains(key))
-            .collect();
-        for key in candidates {
-            self.remove(state, key)?;
-            if state.total.saturating_add(additional) <= self.capacity {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn remove(&self, state: &mut State, key: DailyFile) -> io::Result<()> {
-        remove_regular(&self.path(key))?;
-        state.set_size(key, 0);
-        state.files.remove(&key);
-        Ok(())
-    }
-
-    fn migrate(
-        &self,
-        state: &mut State,
-        today: Date,
-        name: &str,
-        stream: Stream,
-    ) -> io::Result<()> {
-        let source = self.dir.join(name);
-        let staged = self.dir.join(format!(".{name}.migration.data"));
-        let marker = self.dir.join(format!(".{name}.migration.ready"));
-        if regular_metadata(&marker)?.is_some() {
-            let mut target_name = String::new();
-            open_file(&marker, OpenMode::Read)?
-                .take(64)
-                .read_to_string(&mut target_name)?;
-            let key = Stream::parse(&target_name)
-                .filter(|key| key.1 == stream)
-                .ok_or_else(|| io::Error::other("invalid log migration marker"))?;
-            return self.finish_migration(state, key, &source, &staged, &marker);
-        }
-        let pending = self.dir.join(format!(".{name}.migration.pending"));
-        remove_regular(&staged)?;
-        remove_regular(&pending)?;
-        let Some(metadata) = regular_metadata(&source)? else {
-            return Ok(());
-        };
-        let date = (self.clock)(metadata.modified()?)?.min(today);
-        if date < today.oldest_retained() {
-            return remove_regular(&source);
-        }
-        let key = (date, stream);
-        let prepared = self
-            .stage_migration(stream, &source, &self.path(key), &staged)
-            .and_then(|()| {
-                let mut marker_file = open_file(&pending, OpenMode::New)?;
-                marker_file.write_all(stream.file_name(date).as_bytes())?;
-                marker_file.sync_all()?;
-                drop(marker_file);
-                // Once the marker exists, a missing staged file means replacement committed.
-                fs::rename(&pending, &marker)
-            });
-        if let Err(error) = prepared {
-            let _ = remove_regular(&staged);
-            let _ = remove_regular(&pending);
-            return Err(error);
-        }
-        self.finish_migration(state, key, &source, &staged, &marker)
-    }
-
-    fn stage_migration(
-        &self,
-        stream: Stream,
-        source: &Path,
-        destination: &Path,
-        staged: &Path,
-    ) -> io::Result<()> {
-        let mut merged = open_file(staged, OpenMode::New)?;
-        if regular_metadata(destination)?.is_some() {
-            let mut previous = open_file(destination, OpenMode::Read)?;
-            let length = previous.metadata()?.len();
-            if length > self.capacity {
-                return Err(io::Error::from(io::ErrorKind::StorageFull));
-            }
-            io::copy(&mut previous, &mut merged)?;
-            if has_incomplete_tail(&mut previous, length)? {
-                merged.write_all(b"\n")?;
-            }
-        }
-        let mut reader = BufReader::new(open_file(source, OpenMode::Read)?);
-        let mut line = Vec::new();
-        let mut length = merged.metadata()?.len();
-        while read_line(&mut reader, &mut line)? {
-            let Some(record) = DiskRecord::decode(stream, &line) else {
-                self.counters.corrupt_lines.fetch_add(1, Relaxed);
-                continue;
-            };
-            let Ok(bytes) = record.encode() else {
-                self.counters.corrupt_lines.fetch_add(1, Relaxed);
-                continue;
-            };
-            length += bytes.len() as u64;
-            if length > self.capacity {
-                self.counters.storage_full.fetch_add(1, Relaxed);
-                return Err(io::Error::from(io::ErrorKind::StorageFull));
-            }
-            merged.write_all(&bytes)?;
-        }
-        merged.sync_all()?;
-        Ok(())
-    }
-
-    fn finish_migration(
-        &self,
-        state: &mut State,
-        key: DailyFile,
-        source: &Path,
-        staged: &Path,
-        marker: &Path,
-    ) -> io::Result<()> {
-        state.blocked.insert(key);
-        let destination = self.path(key);
-        sync_directory(&self.dir)?;
-        if regular_metadata(staged)?.is_some() {
-            regular_metadata(&destination)?;
-            fs::rename(staged, &destination)?;
-            sync_directory(&self.dir)?;
-        }
-        let metadata = regular_metadata(&destination)?
-            .ok_or_else(|| io::Error::other("missing migrated log file"))?;
-        state.set_size(key, metadata.len());
-        remove_regular(source)?;
-        sync_directory(&self.dir)?;
-        remove_regular(marker)?;
-        state.blocked.remove(&key);
-        Ok(())
-    }
-}
-
-impl State {
-    fn set_size(&mut self, key: DailyFile, size: u64) {
-        let previous = self.files.insert(key, size).unwrap_or_default();
-        self.total = self.total.saturating_sub(previous).saturating_add(size);
-    }
-}
-
-fn has_incomplete_tail(file: &mut File, length: u64) -> io::Result<bool> {
-    if length == 0 {
-        return Ok(false);
-    }
-    file.seek(SeekFrom::End(-1))?;
-    let mut last = [0];
-    file.read_exact(&mut last)?;
-    Ok(last[0] != b'\n')
-}
-
 fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
     line.clear();
     if reader
@@ -688,7 +186,7 @@ fn remove_regular(path: &Path) -> io::Result<()> {
 #[derive(Clone, Copy)]
 enum OpenMode {
     Read,
-    Append,
+    Update,
     New,
     Sync,
 }
@@ -699,22 +197,17 @@ fn open_file(path: &Path, mode: OpenMode) -> io::Result<File> {
     options.read(true);
     match mode {
         OpenMode::Read => {}
-        OpenMode::Append => {
-            options.write(true).append(true).create(true);
-        }
         OpenMode::New => {
             options.write(true).create_new(true);
         }
-        OpenMode::Sync => {
+        OpenMode::Update | OpenMode::Sync => {
             options.write(true);
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.mode(0o600).custom_flags(unix_open_flags()?);
     }
     #[cfg(windows)]
     {
@@ -727,7 +220,7 @@ fn open_file(path: &Path, mode: OpenMode) -> io::Result<File> {
         return Err(io::Error::other("invalid log file"));
     }
     #[cfg(unix)]
-    if matches!(mode, OpenMode::Append | OpenMode::New) {
+    if matches!(mode, OpenMode::Update | OpenMode::New) {
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o777 != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -736,9 +229,735 @@ fn open_file(path: &Path, mode: OpenMode) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
+fn unix_open_flags() -> io::Result<i32> {
+    // O_NOFOLLOW | O_NONBLOCK from the Darwin, Linux and Android ABIs.
+    // These flags reject raced-in symlinks and avoid blocking on a FIFO.
+    if cfg!(target_os = "macos") {
+        Ok(0x100 | 0x4)
+    } else if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    )) {
+        Ok(0x8000 | 0x800)
+    } else if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64"
+        )
+    )) {
+        Ok(0x20000 | 0x800)
+    } else {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn directory_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if safe_directory(&metadata) => Ok(true),
+        Ok(_) => Err(invalid("invalid log directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SlotHeader {
+    ring_version: u8,
+    stream: Stream,
+    slot: u8,
+    generation: String,
+}
+
+fn slot_number(generation: NonZeroU64) -> u8 {
+    ((generation.get() - 1) % u64::from(SLOT_COUNT)) as u8 + 1
+}
+
+impl SlotHeader {
+    fn read(file: &mut File, stream: Stream, slot: u8) -> io::Result<NonZeroU64> {
+        let mut line = Vec::new();
+        BufReader::with_capacity(MAX_HEADER, file)
+            .take(MAX_HEADER as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if line.len() > MAX_HEADER || !line.ends_with(b"\n") {
+            return Err(invalid("incomplete or oversized slot header"));
+        }
+        let header: Self = serde_json::from_slice(&line)?;
+        let generation: NonZeroU64 = header
+            .generation
+            .parse()
+            .map_err(|_| invalid("invalid slot generation"))?;
+        if header.ring_version != 1
+            || header.stream != stream
+            || header.slot != slot
+            || slot_number(generation) != slot
+            || header.generation != generation.to_string()
+        {
+            return Err(invalid("slot header does not match file"));
+        }
+        Ok(generation)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    generation: NonZeroU64,
+    length: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Ring<'a> {
+    dir: &'a Path,
+    stream: Stream,
+    threshold: u64,
+    staging: bool,
+}
+
+impl Ring<'_> {
+    fn path(self, slot: u8) -> PathBuf {
+        let file_name = self.stream.file_name(slot);
+        if self.staging {
+            return self.dir.join(format!(".{file_name}.migration"));
+        }
+        self.dir.join(file_name)
+    }
+
+    fn temp(self) -> PathBuf {
+        let purpose = if self.staging {
+            "migration-slot"
+        } else {
+            "next"
+        };
+        self.dir
+            .join(format!(".{}.{}.tmp", self.stream.name(), purpose))
+    }
+
+    fn slots(self) -> io::Result<Vec<Slot>> {
+        let mut slots = Vec::new();
+        for number in 1..=SLOT_COUNT {
+            let path = self.path(number);
+            if regular_metadata(&path)?.is_some() {
+                let mut file = open_file(&path, OpenMode::Read)?;
+                let generation = SlotHeader::read(&mut file, self.stream, number)?;
+                slots.push(Slot {
+                    generation,
+                    length: file.metadata()?.len(),
+                });
+            }
+        }
+        slots.sort_unstable_by_key(|slot| slot.generation);
+        if let (Some(first), Some(last)) = (slots.first(), slots.last())
+            && last.generation.get() - first.generation.get() >= u64::from(SLOT_COUNT)
+        {
+            return Err(invalid("stale ring slot"));
+        }
+        Ok(slots)
+    }
+
+    fn repair_tail(self, active: &mut Slot, counters: &Counters) -> io::Result<()> {
+        let path = self.path(slot_number(active.generation));
+        let mut file = open_file(&path, OpenMode::Read)?;
+        let original_length = file.metadata()?.len();
+        let boundary = last_line_boundary(&mut file, original_length)?;
+        if boundary < original_length {
+            let mut file = open_file(&path, OpenMode::Update)?;
+            file.try_lock().map_err(io::Error::other)?;
+            if SlotHeader::read(&mut file, self.stream, slot_number(active.generation))?
+                != active.generation
+                || file.metadata()?.len() != original_length
+            {
+                return Err(invalid("active slot changed during tail recovery"));
+            }
+            file.set_len(boundary)?;
+            counters.corrupt_lines.fetch_add(1, Relaxed);
+            file.sync_all()?;
+        }
+        active.length = boundary;
+        Ok(())
+    }
+
+    fn append(self, active: &mut Option<Slot>, line: &[u8]) -> io::Result<()> {
+        if let Some(slot) = active.as_mut()
+            && slot.length <= self.threshold
+        {
+            let number = slot_number(slot.generation);
+            let mut file = open_file(&self.path(number), OpenMode::Update)?;
+            file.try_lock().map_err(io::Error::other)?;
+            if SlotHeader::read(&mut file, self.stream, number)? != slot.generation
+                || file.seek(SeekFrom::End(0))? != slot.length
+            {
+                return Err(invalid("active slot changed before append"));
+            }
+            if let Err(error) = file.write_all(line) {
+                let _ = file.set_len(slot.length);
+                return Err(error);
+            }
+            slot.length += line.len() as u64;
+            return Ok(());
+        }
+        let generation = match active {
+            Some(slot) => slot
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("slot generation exhausted"))?,
+            None => NonZeroU64::MIN,
+        };
+        let number = slot_number(generation);
+        let path = self.path(number);
+        if regular_metadata(&path)?.is_some() {
+            let previous =
+                SlotHeader::read(&mut open_file(&path, OpenMode::Read)?, self.stream, number)?;
+            if previous.get().checked_add(u64::from(SLOT_COUNT)) != Some(generation.get()) {
+                return Err(invalid("unexpected generation in replacement slot"));
+            }
+        }
+        let temp = self.temp();
+        remove_regular(&temp)?;
+        let prepared = (|| {
+            let mut file = open_file(&temp, OpenMode::New)?;
+            serde_json::to_writer(
+                &mut file,
+                &SlotHeader {
+                    ring_version: 1,
+                    stream: self.stream,
+                    slot: number,
+                    generation: generation.to_string(),
+                },
+            )?;
+            file.write_all(b"\n")?;
+            file.write_all(line)?;
+            let length = file.metadata()?.len();
+            file.sync_all()?;
+            drop(file);
+            regular_metadata(&path)?;
+            fs::rename(&temp, &path)?;
+            Ok(Slot { generation, length })
+        })();
+        match prepared {
+            Ok(slot) => {
+                *active = Some(slot);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = remove_regular(&temp);
+                Err(error)
+            }
+        }
+    }
+
+    fn sync_slots(self) -> io::Result<()> {
+        for slot in self.slots()? {
+            open_file(&self.path(slot_number(slot.generation)), OpenMode::Sync)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+fn last_line_boundary(file: &mut File, mut end: u64) -> io::Result<u64> {
+    let mut buffer = [0; 4096];
+    while end != 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let chunk = &mut buffer[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(index) = chunk.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(start + index as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+type DirectoryState = Mutex<BTreeMap<PathBuf, Weak<LogStore>>>;
+static STORES: DirectoryState = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct StreamState {
+    initialized: bool,
+    active: Option<Slot>,
+}
+
+#[derive(Default)]
+struct Counters {
+    dropped_records: AtomicU64,
+    write_errors: AtomicU64,
+    corrupt_lines: AtomicU64,
+    storage_full: AtomicU64,
+}
+
+pub(crate) struct LogStore {
+    dir: PathBuf,
+    threshold: u64,
+    runtime: Mutex<StreamState>,
+    access: Mutex<StreamState>,
+    counters: Counters,
+}
+
+impl LogStore {
+    pub(crate) fn for_directory(dir: PathBuf) -> Arc<Self> {
+        let mut stores = STORES.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(store) = stores.get(&dir).and_then(Weak::upgrade) {
+            return store;
+        }
+        stores.retain(|_, store| store.strong_count() != 0);
+        let store = Arc::new(Self::new(dir.clone(), SLOT_BYTES));
+        stores.insert(dir, Arc::downgrade(&store));
+        store
+    }
+
+    fn new(dir: PathBuf, threshold: u64) -> Self {
+        Self {
+            dir,
+            threshold,
+            runtime: Mutex::default(),
+            access: Mutex::default(),
+            counters: Counters::default(),
+        }
+    }
+
+    fn state(&self, stream: Stream) -> MutexGuard<'_, StreamState> {
+        let mutex = match stream {
+            Stream::Runtime => &self.runtime,
+            Stream::Access => &self.access,
+        };
+        mutex.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn ring(&self, stream: Stream) -> Ring<'_> {
+        Ring {
+            dir: &self.dir,
+            stream,
+            threshold: self.threshold,
+            staging: false,
+        }
+    }
+
+    // PC-21b will project these counters through the command layer.
+    #[allow(dead_code)]
+    pub(crate) fn dropped_records(&self) -> u64 {
+        self.counters.dropped_records.load(Relaxed)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn write_errors(&self) -> u64 {
+        self.counters.write_errors.load(Relaxed)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn corrupt_lines(&self) -> u64 {
+        self.counters.corrupt_lines.load(Relaxed)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn storage_full(&self) -> u64 {
+        self.counters.storage_full.load(Relaxed)
+    }
+
+    pub(crate) fn drop_record(&self) {
+        self.counters.dropped_records.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn record_error(&self, error: &io::Error) {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ) {
+            self.counters.storage_full.fetch_add(1, Relaxed);
+        } else {
+            self.counters.write_errors.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn prepare(&self, stream: Stream) -> io::Result<()> {
+        self.prepare_stream(stream)
+            .inspect_err(|error| self.record_error(error))
+    }
+
+    fn prepare_stream(&self, stream: Stream) -> io::Result<()> {
+        let mut state = self.state(stream);
+        if directory_exists(&self.dir)? && !state.initialized {
+            self.initialize(stream, &mut state)?;
+        }
+        Ok(())
+    }
+
+    fn initialize(&self, stream: Stream, state: &mut StreamState) -> io::Result<()> {
+        let ring = self.ring(stream);
+        let migration = Migration::new(ring);
+        if regular_metadata(&migration.ready())?.is_some() {
+            migration.resume()?;
+        } else {
+            let has_slots = !ring.slots()?.is_empty();
+            if let Err(error) = migration.prepare(has_slots, &self.counters) {
+                if regular_metadata(&migration.ready())?.is_some() {
+                    return Err(error);
+                }
+                self.record_error(&error);
+                if let Err(cleanup_error) = migration.clean_staging() {
+                    self.record_error(&cleanup_error);
+                }
+            } else if regular_metadata(&migration.ready())?.is_some() {
+                migration.resume()?;
+            }
+        }
+        let mut active = ring.slots()?.pop();
+        if let Some(slot) = active.as_mut() {
+            ring.repair_tail(slot, &self.counters)?;
+        }
+        *state = StreamState {
+            initialized: true,
+            active,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn append_runtime(&self, entry: &RuntimeLogEntry) -> io::Result<()> {
+        self.append(DiskRecord::runtime(entry.clone()))
+    }
+
+    pub(crate) fn append_access(&self, entry: ConnectionLogEntry) -> io::Result<()> {
+        self.append(DiskRecord::access(entry))
+    }
+
+    fn append(&self, record: DiskRecord) -> io::Result<()> {
+        self.append_record(record).inspect_err(|error| {
+            self.drop_record();
+            self.record_error(error);
+        })
+    }
+
+    fn append_record(&self, record: DiskRecord) -> io::Result<()> {
+        let stream = record.stream();
+        let line = record.encode()?;
+        let mut state = self.state(stream);
+        if !directory_exists(&self.dir)? {
+            fs::create_dir_all(&self.dir)?;
+            directory_exists(&self.dir)?
+                .then_some(())
+                .ok_or_else(|| invalid("missing log directory"))?;
+            state.initialized = false;
+        }
+        if !state.initialized {
+            self.initialize(stream, &mut state)?;
+        }
+        self.ring(stream)
+            .append(&mut state.active, &line)
+            .inspect_err(|_| {
+                // Recover on retry if a failed append could not remove its partial tail.
+                state.initialized = false;
+            })
+    }
+
+    pub(crate) fn sync_access(&self) -> io::Result<()> {
+        let state = self.state(Stream::Access);
+        if (state.initialized || state.active.is_some()) && directory_exists(&self.dir)? {
+            self.ring(Stream::Access).sync_slots()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fingerprint {
+    bytes: u64,
+    sha256: [u8; 32],
+}
+
+struct HashReader<R> {
+    inner: R,
+    bytes: u64,
+    hash: Sha256,
+}
+
+impl<R> HashReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes: 0,
+            hash: Sha256::new(),
+        }
+    }
+
+    fn finish(self) -> Fingerprint {
+        Fingerprint {
+            bytes: self.bytes,
+            sha256: self.hash.finalize().into(),
+        }
+    }
+}
+
+impl<R: Read> Read for HashReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.hash.update(&buffer[..count]);
+        self.bytes += count as u64;
+        Ok(count)
+    }
+}
+
+fn fingerprint(path: &Path) -> io::Result<Option<Fingerprint>> {
+    if regular_metadata(path)?.is_none() {
+        return Ok(None);
+    }
+    let mut reader = HashReader::new(open_file(path, OpenMode::Read)?);
+    io::copy(&mut reader, &mut io::sink())?;
+    Ok(Some(reader.finish()))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationPlan {
+    version: u8,
+    stream: Stream,
+    sources: Vec<SourceFile>,
+    slots: Vec<StagedSlot>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceFile {
+    index: usize,
+    fingerprint: Fingerprint,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagedSlot {
+    generation: NonZeroU64,
+    fingerprint: Fingerprint,
+}
+
+struct Migration<'a> {
+    live: Ring<'a>,
+    staged: Ring<'a>,
+}
+
+impl<'a> Migration<'a> {
+    fn new(live: Ring<'a>) -> Self {
+        Self {
+            live,
+            staged: Ring {
+                staging: true,
+                ..live
+            },
+        }
+    }
+
+    fn ready(&self) -> PathBuf {
+        self.live
+            .dir
+            .join(format!(".{}.migration.ready", self.live.stream.name()))
+    }
+
+    fn pending(&self) -> PathBuf {
+        self.live
+            .dir
+            .join(format!(".{}.migration.pending", self.live.stream.name()))
+    }
+
+    fn clean_staging(&self) -> io::Result<()> {
+        remove_regular(&self.pending())?;
+        remove_regular(&self.staged.temp())?;
+        for number in 1..=SLOT_COUNT {
+            remove_regular(&self.staged.path(number))?;
+        }
+        Ok(())
+    }
+
+    fn source(&self, index: usize) -> PathBuf {
+        self.live.dir.join(self.live.stream.legacy_names()[index])
+    }
+
+    fn prepare(&self, has_slots: bool, counters: &Counters) -> io::Result<()> {
+        self.clean_staging()?;
+        let mut sources = Vec::new();
+        // Validate the entire source set before staging any entries. In particular,
+        // an unsafe access backup cannot be skipped in favor of its successor.
+        for index in 0..self.live.stream.legacy_names().len() {
+            if regular_metadata(&self.source(index))?.is_some() {
+                sources.push(index);
+            }
+        }
+        if sources.is_empty() {
+            return Ok(());
+        }
+        if has_slots {
+            return Err(invalid("legacy sources present alongside an existing ring"));
+        }
+
+        let mut active = None;
+        let mut plan = MigrationPlan {
+            version: 1,
+            stream: self.live.stream,
+            sources: Vec::new(),
+            slots: Vec::new(),
+        };
+        let mut line = Vec::new();
+        for index in sources {
+            let source = open_file(&self.source(index), OpenMode::Read)?;
+            let mut reader = BufReader::new(HashReader::new(source));
+            while read_line(&mut reader, &mut line)? {
+                match DiskRecord::decode(self.live.stream, &line)
+                    .and_then(|record| record.encode().ok())
+                {
+                    Some(encoded) => self.staged.append(&mut active, &encoded)?,
+                    None => {
+                        counters.corrupt_lines.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            plan.sources.push(SourceFile {
+                index,
+                fingerprint: reader.into_inner().finish(),
+            });
+        }
+        self.staged.sync_slots()?;
+        for slot in self.staged.slots()? {
+            let path = self.staged.path(slot_number(slot.generation));
+            let fingerprint = fingerprint(&path)?.ok_or_else(|| invalid("missing staged slot"))?;
+            plan.slots.push(StagedSlot {
+                generation: slot.generation,
+                fingerprint,
+            });
+        }
+
+        self.verify_sources(&plan, false)?;
+        if !self.live.slots()?.is_empty() {
+            return Err(invalid("live ring appeared during migration preparation"));
+        }
+        let pending = self.pending();
+        let mut file = open_file(&pending, OpenMode::New)?;
+        serde_json::to_writer(&mut file, &plan)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&pending, self.ready())?;
+        sync_directory(self.live.dir)
+    }
+
+    fn read_plan(&self) -> io::Result<MigrationPlan> {
+        let mut bytes = Vec::new();
+        open_file(&self.ready(), OpenMode::Read)?
+            .take(MAX_MANIFEST as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_MANIFEST {
+            return Err(invalid("oversized log migration manifest"));
+        }
+        let plan: MigrationPlan = serde_json::from_slice(&bytes)?;
+        if plan.version != 1
+            || plan.stream != self.live.stream
+            || plan.sources.is_empty()
+            || plan
+                .sources
+                .iter()
+                .any(|source| source.index >= self.live.stream.legacy_names().len())
+            || plan
+                .sources
+                .windows(2)
+                .any(|pair| pair[0].index >= pair[1].index)
+            || plan.slots.len() > usize::from(SLOT_COUNT)
+            || plan
+                .slots
+                .windows(2)
+                .any(|pair| pair[0].generation.checked_add(1) != Some(pair[1].generation))
+        {
+            return Err(invalid("invalid log migration manifest"));
+        }
+        if let Some(last) = plan.slots.last()
+            && plan.slots.len() as u64 != last.generation.get().min(u64::from(SLOT_COUNT))
+        {
+            return Err(invalid("incomplete staged ring manifest"));
+        }
+        Ok(plan)
+    }
+
+    fn verify_sources(&self, plan: &MigrationPlan, allow_missing: bool) -> io::Result<()> {
+        for index in 0..self.live.stream.legacy_names().len() {
+            let expected = plan.sources.iter().find(|source| source.index == index);
+            match (expected, fingerprint(&self.source(index))?) {
+                (Some(source), Some(actual)) if source.fingerprint == actual => {}
+                (Some(_), None) if allow_missing => {}
+                (None, None) => {}
+                _ => return Err(invalid("legacy source changed during migration")),
+            }
+        }
+        Ok(())
+    }
+
+    fn pending_publications(&self, plan: &MigrationPlan) -> io::Result<Vec<u8>> {
+        let mut pending = Vec::new();
+        for number in 1..=SLOT_COUNT {
+            let staged = self.staged.path(number);
+            let live = self.live.path(number);
+            let expected = plan
+                .slots
+                .iter()
+                .find(|slot| slot_number(slot.generation) == number);
+            let candidate = match (regular_metadata(&staged)?, regular_metadata(&live)?) {
+                (Some(_), None) if expected.is_some() => {
+                    pending.push(number);
+                    staged
+                }
+                (None, Some(_)) if expected.is_some() => live,
+                (None, None) if expected.is_none() => continue,
+                _ => return Err(invalid("unexpected staged or published slot")),
+            };
+            let expected = expected.ok_or_else(|| invalid("unlisted migration slot"))?;
+            let actual = SlotHeader::read(
+                &mut open_file(&candidate, OpenMode::Read)?,
+                self.live.stream,
+                number,
+            )?;
+            if actual != expected.generation
+                || fingerprint(&candidate)?.as_ref() != Some(&expected.fingerprint)
+            {
+                return Err(invalid("migration slot does not match manifest"));
+            }
+        }
+        pending.sort_unstable_by_key(|number| {
+            plan.slots
+                .iter()
+                .find(|slot| slot_number(slot.generation) == *number)
+                .map(|slot| slot.generation)
+        });
+        Ok(pending)
+    }
+
+    fn resume(&self) -> io::Result<()> {
+        let plan = self.read_plan()?;
+        let pending = self.pending_publications(&plan)?;
+        self.verify_sources(&plan, pending.is_empty())?;
+        for number in pending {
+            let target = self.live.path(number);
+            if regular_metadata(&target)?.is_some() {
+                return Err(invalid("migration target appeared before publication"));
+            }
+            fs::rename(self.staged.path(number), target)?;
+            sync_directory(self.live.dir)?;
+        }
+        if !self.pending_publications(&plan)?.is_empty() {
+            return Err(invalid("migration publication incomplete"));
+        }
+        self.live.sync_slots()?;
+        sync_directory(self.live.dir)?;
+        self.verify_sources(&plan, true)?;
+        for source in &plan.sources {
+            remove_regular(&self.source(source.index))?;
+        }
+        sync_directory(self.live.dir)?;
+        self.clean_staging()?;
+        remove_regular(&self.ready())?;
+        sync_directory(self.live.dir)
+    }
+}
+
 #[cfg(test)]
-pub(crate) fn current_file(dir: &Path, stream: Stream) -> PathBuf {
-    dir.join(stream.file_name(local_date(SystemTime::now()).unwrap()))
+pub(crate) fn first_slot(dir: &Path, stream: Stream) -> PathBuf {
+    dir.join(stream.file_name(1))
 }
 
 #[cfg(test)]
@@ -750,7 +969,7 @@ mod tests {
     };
     use std::fs::FileTimes;
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     static FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -758,14 +977,21 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "pcryoxy-daily-{}-{}-{}",
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "pcryoxy-ring-{}-{time}-{}",
                 std::process::id(),
-                timestamp_seconds(SystemTime::now()).unwrap(),
                 FIXTURE_ID.fetch_add(1, Relaxed),
             ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn store(&self, threshold: u64) -> LogStore {
+            LogStore::new(self.0.clone(), threshold)
         }
 
         fn put(&self, name: &str, data: &[u8]) -> PathBuf {
@@ -781,41 +1007,21 @@ mod tests {
         }
     }
 
-    fn utc(day: u64, hour: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs((day - 1) * 86_400 + hour * 3600)
-    }
-
-    fn offset(at: SystemTime, hours: i64) -> io::Result<Date> {
-        let days = (timestamp_seconds(at)? + hours * 3600).div_euclid(86_400);
-        match days {
-            -1 => Ok(Date::new(1969, 12, 31).unwrap()),
-            0..31 => Ok(Date::new(1970, 1, days as u32 + 1).unwrap()),
-            _ => Err(invalid_date()),
+    fn runtime(timestamp: &str) -> RuntimeLogEntry {
+        RuntimeLogEntry {
+            timestamp: timestamp.into(),
+            record: RuntimeLogRecord::CoreStopped,
         }
     }
 
-    fn east(at: SystemTime) -> io::Result<Date> {
-        offset(at, 2)
-    }
-    fn west(at: SystemTime) -> io::Result<Date> {
-        offset(at, -5)
-    }
-
-    fn stopped() -> DiskRecord {
-        DiskRecord::runtime(RuntimeLogEntry {
-            timestamp: "1970-01-05T00:00:00.000Z".into(),
-            record: RuntimeLogRecord::CoreStopped,
-        })
-    }
-
-    fn connection(ip: Option<&str>, id: &str) -> ConnectionLogEntry {
+    fn access(id: &str, client_ip: Option<&str>) -> ConnectionLogEntry {
         ConnectionLogEntry {
             id: id.into(),
-            started_at: "1970-01-05T00:00:00.000Z".into(),
+            started_at: "2026-12-09T08:00:00Z".into(),
             ended_at: None,
             duration_ms: "1".into(),
-            client_ip: ip.map(str::to_owned),
-            process_name: "test".into(),
+            client_ip: client_ip.map(str::to_owned),
+            process_name: "fixture".into(),
             pid: None,
             target: "fixture.invalid:443".into(),
             network: ConnectionNetwork::Tcp,
@@ -826,122 +1032,371 @@ mod tests {
         }
     }
 
-    #[test]
-    fn local_midnight_and_calendar_retention() {
-        let fixture = Fixture::new();
-        let store = LogStore::new(fixture.0.clone(), MAX_TOTAL_BYTES, east);
-        let expired = fixture.put("runtime-1970-01-02.log", b"old");
-        let retained = fixture.put("access-1970-01-03.jsonl", b"keep");
-        let future = fixture.put("runtime-2099-01-01.log", b"future");
-        let invalid = fixture.put("runtime-1970-02-29.log", b"invalid");
-        let unrelated = fixture.put("core-access.log", b"unrelated");
-        let directory = fixture.0.join("access-1970-01-01.jsonl");
-        fs::create_dir(&directory).unwrap();
+    fn stream_ids(ring: Ring<'_>) -> Vec<String> {
+        ring.slots()
+            .unwrap()
+            .iter()
+            .flat_map(|slot| {
+                let data = fs::read_to_string(ring.path(slot_number(slot.generation))).unwrap();
+                data.lines()
+                    .skip(1)
+                    .map(|line| {
+                        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                        match ring.stream {
+                            Stream::Runtime => value["timestamp"].as_str().unwrap().to_owned(),
+                            Stream::Access => value["entry"]["id"].as_str().unwrap().to_owned(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
 
-        assert!(Date::parse("2000-02-29").is_some());
-        assert!(Date::parse("1900-02-29").is_none());
-        assert!(Date::parse("1970-1-01").is_none());
-        assert!(west(utc(1, 2)).unwrap() == Date::new(1969, 12, 31).unwrap());
+    fn generations(ring: Ring<'_>) -> Vec<u64> {
+        ring.slots()
+            .unwrap()
+            .iter()
+            .map(|slot| slot.generation.get())
+            .collect()
+    }
 
-        store.append(stopped(), utc(4, 22)).unwrap();
-        assert!(!expired.exists());
-        assert!(retained.exists());
-        assert!(fixture.0.join("runtime-1970-01-05.log").is_file());
-        store.append(stopped(), utc(5, 1)).unwrap();
-        assert!(retained.exists());
-        store.append(stopped(), utc(5, 22)).unwrap();
-        assert!(!retained.exists());
-        assert!(future.exists() && invalid.exists() && directory.is_dir() && unrelated.exists());
-        assert_eq!(store.state.lock().unwrap().files.len(), 3);
+    fn legacy_access(id: &str) -> Vec<u8> {
+        let mut line = serde_json::to_vec(&access(id, None)).unwrap();
+        line.push(b'\n');
+        line
     }
 
     #[test]
-    fn shared_budget_preserves_today_and_stops_before_overflow() {
-        assert_eq!(MAX_TOTAL_BYTES, 10_485_760);
+    fn exact_boundary_keeps_the_slot_and_both_streams_wrap_independently() {
+        assert_eq!(SLOT_BYTES, 10_485_760);
         let fixture = Fixture::new();
-        let access = DiskRecord::access(connection(None, "1"));
-        let access_size = access.encode().unwrap().len() as u64;
-        let runtime_size = stopped().encode().unwrap().len() as u64;
-        let store = LogStore::new(fixture.0.clone(), access_size + runtime_size + 1, east);
-        let oldest = fixture.put("runtime-1970-01-03.log", b"x");
-        let future = fixture.put("access-2099-01-01.jsonl", b"x");
-        store.append(access, utc(5, 1)).unwrap();
-        store.append(stopped(), utc(5, 1)).unwrap();
-        assert!(!oldest.exists());
-        assert!(future.exists()); // The combined size is exactly the limit.
-        let error = store.append(stopped(), utc(5, 1)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-        assert!(!future.exists());
-        assert_eq!(store.storage_full(), 1);
-        assert_eq!(store.dropped_records(), 1);
-        assert_eq!(store.state.lock().unwrap().files.len(), 2);
+        let initial = fixture.store(SLOT_BYTES);
+        initial.append_runtime(&runtime("first")).unwrap();
+        let slot_one = first_slot(&fixture.0, Stream::Runtime);
+        let threshold = fs::metadata(&slot_one).unwrap().len();
+        drop(initial);
+
+        let store = fixture.store(threshold);
+        store.append_runtime(&runtime("second")).unwrap();
+        assert_eq!(stream_ids(store.ring(Stream::Runtime)), ["first", "second"]);
+        assert_eq!(generations(store.ring(Stream::Runtime)), [1]);
+        store.append_access(access("a", None)).unwrap();
+        assert_eq!(generations(store.ring(Stream::Access)), [1]);
+        let access_before = fs::read(first_slot(&fixture.0, Stream::Access)).unwrap();
+        // One deliberately oversized record per new runtime slot after slot one.
+        for value in ["three", "four", "five", "six", "seven"] {
+            store.append_runtime(&runtime(&value.repeat(20))).unwrap();
+        }
+        let ring = store.ring(Stream::Runtime);
+        assert_eq!(generations(ring), [4, 5, 6]);
+        assert_eq!(
+            stream_ids(ring),
+            ["five".repeat(20), "six".repeat(20), "seven".repeat(20)]
+        );
+        assert_eq!(
+            fs::read(first_slot(&fixture.0, Stream::Access)).unwrap(),
+            access_before
+        );
+        assert_eq!(store.storage_full(), 0);
+        assert_eq!(store.dropped_records(), 0);
     }
 
     #[test]
-    fn migration_normalizes_lines_orders_backups_and_recovers_after_rename() {
+    fn restart_uses_generation_despite_mtime_missing_slots_and_utc_changes() {
         let fixture = Fixture::new();
-        for (name, id) in [("access.jsonl.1", "1"), ("access.jsonl", "2")] {
-            let mut line = serde_json::to_vec(&connection(Some("::ffff:192.0.2.1"), id)).unwrap();
-            line.extend_from_slice(b"\n\xff\n{\"schemaVersion\":999}\n{}\n");
-            let path = fixture.put(name, &line);
-            OpenOptions::new()
-                .write(true)
-                .open(path)
+        let store = fixture.store(0);
+        for id in ["1", "2", "3", "4", "5"] {
+            store.append_access(access(id, None)).unwrap();
+        }
+        let ring = store.ring(Stream::Access);
+        fs::remove_file(ring.path(3)).unwrap();
+        for number in [1, 2] {
+            open_file(&ring.path(number), OpenMode::Sync)
                 .unwrap()
-                .set_times(FileTimes::new().set_modified(utc(6, 1)))
+                .set_times(
+                    FileTimes::new()
+                        .set_modified(UNIX_EPOCH + Duration::from_secs(u64::from(3 - number))),
+                )
                 .unwrap();
         }
-        let source = fixture.put(
-            "runtime.log",
-            b"{\"timestamp\":\"old\",\"record\":{\"kind\":\"core_stopped\"}}\n",
-        );
-        OpenOptions::new()
-            .write(true)
-            .open(source)
-            .unwrap()
-            .set_times(FileTimes::new().set_modified(utc(4, 1)))
-            .unwrap();
-        let store = LogStore::new(fixture.0.clone(), MAX_TOTAL_BYTES, east);
-        store.with_day(utc(5, 1), |_, _| Ok(())).unwrap();
-        assert_eq!(store.corrupt_lines(), 6);
-        let name = "access-1970-01-05.jsonl";
-        let written = fs::read_to_string(fixture.0.join(name)).unwrap();
-        let entries: Vec<serde_json::Value> = written
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(entries[0]["entry"]["id"], "1");
-        assert_eq!(entries[1]["entry"]["id"], "2");
-        assert_eq!(entries[1]["entry"]["clientIp"], "192.0.2.1");
-        assert!(entries[1]["entry"].get("attempts").is_none());
-        assert!(entries[1]["entry"].get("errorCode").is_none());
-        assert!(fixture.0.join("runtime-1970-01-04.log").exists());
-
-        // Recreate the surviving source and ready marker after replacement.
-        let original = fixture.put("access.jsonl", b"already migrated");
-        let marker = fixture.put(".access.jsonl.migration.ready", name.as_bytes());
-        let next = LogStore::new(fixture.0.clone(), MAX_TOTAL_BYTES, east);
-        next.with_day(utc(5, 2), |_, _| Ok(())).unwrap();
-        assert!(!original.exists() && !marker.exists());
-        assert_eq!(fs::read_to_string(fixture.0.join(name)).unwrap(), written);
+        let restart = fixture.store(0);
+        let mut next = access("6", None);
+        next.started_at = "1900-01-01T00:00:00Z".into();
+        restart.append_access(next).unwrap();
+        assert_eq!(generations(ring), [4, 5, 6]);
+        let steady = fixture.store(SLOT_BYTES);
+        steady.append_access(access("same slot", None)).unwrap();
+        assert_eq!(generations(ring), [4, 5, 6]);
+        assert_eq!(stream_ids(ring), ["4", "5", "6", "same slot"]);
     }
 
     #[test]
-    fn runtime_limit_counts_complete_envelope_and_client_ip_is_local_only() {
+    fn failed_replacement_preserves_old_slot_and_retry_rotates_once() {
         let fixture = Fixture::new();
-        let store = LogStore::new(fixture.0.clone(), MAX_TOTAL_BYTES, east);
-        let at = utc(5, 1);
-        let long_id = "x".repeat(490);
+        let store = fixture.store(0);
+        let ring = store.ring(Stream::Runtime);
+        for id in ["1", "2", "3"] {
+            store.append_runtime(&runtime(id)).unwrap();
+        }
+        let old = fs::read(ring.path(1)).unwrap();
+        fs::create_dir(ring.temp()).unwrap();
+        assert!(store.append_runtime(&runtime("failed")).is_err());
+        assert_eq!(fs::read(ring.path(1)).unwrap(), old);
+        assert_eq!(
+            (
+                store.dropped_records(),
+                store.write_errors(),
+                store.storage_full()
+            ),
+            (1, 1, 0)
+        );
+        fs::remove_dir(ring.temp()).unwrap();
+        store.append_runtime(&runtime("4")).unwrap();
+        assert_eq!(generations(ring), [2, 3, 4]);
+        let restart = fixture.store(0);
+        restart.append_runtime(&runtime("5")).unwrap();
+        assert_eq!(stream_ids(ring), ["3", "4", "5"]);
+    }
+
+    #[test]
+    fn restart_ignores_unpublished_next_slot() {
+        let fixture = Fixture::new();
+        let store = fixture.store(0);
+        let ring = store.ring(Stream::Runtime);
+        for id in ["1", "2", "3"] {
+            store.append_runtime(&runtime(id)).unwrap();
+        }
+        let mut bytes = serde_json::to_vec(&SlotHeader {
+            ring_version: 1,
+            stream: Stream::Runtime,
+            slot: 1,
+            generation: "4".into(),
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        bytes.extend(
+            DiskRecord::runtime(runtime("unpublished"))
+                .encode()
+                .unwrap(),
+        );
+        fs::write(ring.temp(), &bytes).unwrap();
+        let restarted = fixture.store(0);
+        restarted.prepare(Stream::Runtime).unwrap();
+        assert_eq!(stream_ids(ring), ["1", "2", "3"]);
+        restarted.append_runtime(&runtime("replacement")).unwrap();
+        assert_eq!(stream_ids(ring), ["2", "3", "replacement"]);
+        assert!(!ring.temp().exists());
+    }
+
+    #[test]
+    fn mismatched_or_stale_slots_fail_closed_without_touching_other_names() {
+        let fixture = Fixture::new();
+        let store = fixture.store(0);
+        let slot_one = fixture.put(
+            "runtime-1.log",
+            b"{\"ringVersion\":1,\"stream\":\"runtime\",\"slot\":1,\"generation\":\"1\"}\n",
+        );
+        let slot_two = fixture.put(
+            "runtime-2.log",
+            b"{\"ringVersion\":1,\"stream\":\"runtime\",\"slot\":2,\"generation\":\"5\"}\n",
+        );
+        let unrelated = fixture.put("runtime-01.log", b"unrelated");
+        assert!(store.prepare(Stream::Runtime).is_err());
+        assert!(slot_one.exists() && slot_two.exists());
+        fs::remove_file(slot_one).unwrap();
+        fs::write(
+            &slot_two,
+            b"{\"ringVersion\":1,\"stream\":\"runtime\",\"slot\":2,\"generation\":\"4\"}\n",
+        )
+        .unwrap();
+        assert!(store.prepare(Stream::Runtime).is_err());
+        assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn only_incomplete_active_tail_is_removed_and_corruption_is_counted() {
+        let fixture = Fixture::new();
+        let store = fixture.store(SLOT_BYTES);
+        store.append_runtime(&runtime("committed")).unwrap();
+        let path = first_slot(&fixture.0, Stream::Runtime);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\xff\n{\"broken")
+            .unwrap();
+        let restart = fixture.store(SLOT_BYTES);
+        restart.prepare(Stream::Runtime).unwrap();
+        assert_eq!(restart.corrupt_lines(), 1);
+        restart.append_runtime(&runtime("next")).unwrap();
+        let raw = fs::read(path).unwrap();
+        let lines: Vec<_> = raw.split(|byte| *byte == b'\n').collect();
+        assert_eq!(lines[2], b"\xff");
+        assert!(DiskRecord::decode(Stream::Runtime, lines[1]).is_some());
+        assert!(DiskRecord::decode(Stream::Runtime, lines[3]).is_some());
+    }
+
+    #[test]
+    fn migration_replays_v0_and_v1_in_source_order_and_wraps() {
+        let fixture = Fixture::new();
+        let mut old = legacy_access("1");
+        old.extend(legacy_access("2"));
+        let backup = fixture.put("access.jsonl.1", &old);
+        let mut current = legacy_access("3");
+        current.extend(
+            DiskRecord::access(access("4", Some("::ffff:192.0.2.1")))
+                .encode()
+                .unwrap(),
+        );
+        current.extend_from_slice(b"\xff\n{\"schemaVersion\":999}\n{}\n");
+        current.extend(vec![b'x'; MAX_INPUT_LINE + 1]);
+        current.push(b'\n');
+        current.extend(legacy_access("5"));
+        let newest = fixture.put("access.jsonl", &current);
+        for (path, seconds) in [(&backup, 2_500_000_000), (&newest, 1)] {
+            open_file(path, OpenMode::Sync)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+                .unwrap();
+        }
+        let old_daily = fixture.put("access-2026-12-09.jsonl", b"unrelated");
+        let intermediate = fixture.put("core-access.log", b"unrelated");
+        let store = fixture.store(0);
+        store.prepare(Stream::Access).unwrap();
+        assert_eq!(store.corrupt_lines(), 4);
+        let ring = store.ring(Stream::Access);
+        assert_eq!(generations(ring), [3, 4, 5]);
+        assert_eq!(stream_ids(ring), ["3", "4", "5"]);
+        assert!(
+            fs::read_to_string(ring.path(1))
+                .unwrap()
+                .contains("\"clientIp\":\"192.0.2.1\"")
+        );
+        assert!(
+            !backup.exists() && !newest.exists() && old_daily.exists() && intermediate.exists()
+        );
+    }
+
+    #[test]
+    fn migration_resumes_without_duplicates_at_each_publication_phase() {
+        for phase in 0..5 {
+            let fixture = Fixture::new();
+            let backup = fixture.put("access.jsonl.1", &legacy_access("1"));
+            let current = fixture.put("access.jsonl", &legacy_access("2"));
+            let store = fixture.store(0);
+            let migration = Migration::new(store.ring(Stream::Access));
+            migration.prepare(false, &store.counters).unwrap();
+            match phase {
+                0 => fs::rename(migration.ready(), migration.pending()).unwrap(),
+                1 => {}
+                _ => {
+                    fs::rename(migration.staged.path(1), migration.live.path(1)).unwrap();
+                    if phase >= 3 {
+                        fs::rename(migration.staged.path(2), migration.live.path(2)).unwrap();
+                    }
+                    if phase == 4 {
+                        fs::remove_file(&backup).unwrap();
+                    }
+                }
+            }
+            if phase != 4 {
+                assert!(backup.exists());
+            }
+            assert!(current.exists());
+            let restart = fixture.store(0);
+            restart.prepare(Stream::Access).unwrap();
+            assert_eq!(stream_ids(migration.live), ["1", "2"]);
+            assert!(!backup.exists() && !current.exists() && !migration.ready().exists());
+            fixture.store(0).prepare(Stream::Access).unwrap();
+            assert_eq!(stream_ids(migration.live), ["1", "2"]);
+        }
+    }
+
+    #[test]
+    fn changed_committed_migration_keeps_sources_and_only_blocks_its_stream() {
+        let fixture = Fixture::new();
+        let src = fixture.put("access.jsonl", &legacy_access("1"));
+        let store = fixture.store(SLOT_BYTES);
+        let migration = Migration::new(store.ring(Stream::Access));
+        migration.prepare(false, &store.counters).unwrap();
+        fs::rename(migration.staged.path(1), migration.live.path(1)).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(migration.live.path(1))
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        assert!(store.prepare(Stream::Access).is_err());
+        assert!(store.append_access(access("blocked", None)).is_err());
+        assert!(src.exists() && migration.ready().exists());
+        store.append_runtime(&runtime("still active")).unwrap();
+        assert_eq!(stream_ids(store.ring(Stream::Runtime)), ["still active"]);
+    }
+
+    #[test]
+    fn empty_migration_and_existing_ring_conflict_are_safe() {
+        let fixture = Fixture::new();
+        let source = fixture.put("runtime.log", b"unreadable JSON\n");
+        let store = fixture.store(SLOT_BYTES);
+        store.prepare(Stream::Runtime).unwrap();
+        assert!(!source.exists());
+        assert_eq!(store.corrupt_lines(), 1);
+        assert!(generations(store.ring(Stream::Runtime)).is_empty());
+        store.append_runtime(&runtime("new")).unwrap();
+        let legacy = fixture.put("runtime.log", b"preserve exactly\n");
+        let restart = fixture.store(SLOT_BYTES);
+        restart.append_runtime(&runtime("after conflict")).unwrap();
+        assert_eq!(fs::read(legacy).unwrap(), b"preserve exactly\n");
+        assert_eq!(restart.write_errors(), 1);
+        assert_eq!(
+            stream_ids(store.ring(Stream::Runtime)),
+            ["new", "after conflict"]
+        );
+    }
+
+    #[test]
+    fn bad_slot_header_and_generation_overflow_fail_closed() {
+        let fixture = Fixture::new();
+        let broken = fixture.put(
+            "runtime-1.log",
+            b"{\"ringVersion\":1,\"stream\":\"runtime\",\"slot\":1,\"generation\":\"01\"}\n",
+        );
+        let store = fixture.store(0);
+        assert!(store.append_runtime(&runtime("blocked")).is_err());
+        store.append_access(access("independent", None)).unwrap();
+        assert!(fs::read_to_string(&broken).unwrap().contains("\"01\""));
+        fs::remove_file(broken).unwrap();
+        let max = NonZeroU64::new(u64::MAX).unwrap();
+        let number = slot_number(max);
+        let mut bytes = serde_json::to_vec(&SlotHeader {
+            ring_version: 1,
+            stream: Stream::Runtime,
+            slot: number,
+            generation: max.to_string(),
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        bytes.extend(DiskRecord::runtime(runtime("last")).encode().unwrap());
+        let saturating = fixture.put(&Stream::Runtime.file_name(number), &bytes);
+        assert!(store.append_runtime(&runtime("overflow")).is_err());
+        assert_eq!(fs::read(saturating).unwrap(), bytes);
+    }
+
+    #[test]
+    fn whole_runtime_line_limit_and_access_ip_policy_survive_rotation() {
+        let fixture = Fixture::new();
+        let store = fixture.store(0);
+        let long = "x".repeat(490);
         for record in [
             RuntimeLogRecord::Health {
-                node_id: long_id.clone(),
+                node_id: long.clone(),
                 state: RuntimeLogHealth::Healthy,
                 latency_ms: None,
                 consecutive_failures: 0,
                 recovery_successes: 0,
             },
             RuntimeLogRecord::GroupSwitch {
-                group_id: long_id,
+                group_id: long,
                 previous_node_id: Some("previous".into()),
                 node_id: Some("next".into()),
                 reason: RuntimeLogSwitchReason::HealthProbe,
@@ -949,102 +1404,108 @@ mod tests {
         ] {
             assert!(
                 store
-                    .append(
-                        DiskRecord::runtime(RuntimeLogEntry {
-                            timestamp: "now".into(),
-                            record,
-                        }),
-                        at
-                    )
+                    .append_runtime(&RuntimeLogEntry {
+                        timestamp: "now".into(),
+                        record
+                    })
                     .is_err()
             );
         }
-        assert!(!fixture.0.join("runtime-1970-01-05.log").exists());
-        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
-            let line = DiskRecord::access(connection(Some(ip), "1"))
-                .encode()
+        assert!(!first_slot(&fixture.0, Stream::Runtime).exists());
+        for (index, ip) in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "::ffff:192.0.2.1"]
+            .into_iter()
+            .enumerate()
+        {
+            store
+                .append_access(access(&index.to_string(), Some(ip)))
                 .unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
-            assert!(value["entry"].get("clientIp").is_none());
         }
-        assert_eq!(store.dropped_records(), 2);
-        assert_eq!(store.write_errors(), 2);
+        let ring = store.ring(Stream::Access);
+        for slot in ring.slots().unwrap() {
+            let log = fs::read_to_string(ring.path(slot_number(slot.generation))).unwrap();
+            let header: serde_json::Value =
+                serde_json::from_str(log.lines().next().unwrap()).unwrap();
+            assert!(header.get("entry").is_none());
+            let line: serde_json::Value =
+                serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+            if slot.generation.get() == 4 {
+                assert_eq!(line["entry"]["clientIp"], "192.0.2.1");
+            } else {
+                assert!(line["entry"].get("clientIp").is_none());
+            }
+        }
+        store.record_error(&io::Error::from(io::ErrorKind::StorageFull));
+        assert_eq!(
+            (
+                store.dropped_records(),
+                store.write_errors(),
+                store.storage_full()
+            ),
+            (2, 2, 1)
+        );
     }
 
     #[test]
-    fn concurrent_streams_share_cleanup_and_tolerate_missing_candidates() {
+    fn simultaneous_writers_have_independent_slots() {
         let fixture = Fixture::new();
-        let store = LogStore::new(fixture.0.clone(), MAX_TOTAL_BYTES, east);
-        let gone = fixture.put("runtime-1970-01-03.log", b"stale");
-        store.with_day(utc(5, 1), |_, _| Ok(())).unwrap();
-        fs::remove_file(gone).unwrap();
+        let store = fixture.store(0);
         std::thread::scope(|scope| {
-            scope.spawn(|| store.append(stopped(), utc(6, 1)).unwrap());
             scope.spawn(|| {
-                store
-                    .append(DiskRecord::access(connection(None, "2")), utc(6, 1))
-                    .unwrap()
+                for id in 1..=7 {
+                    store.append_runtime(&runtime(&id.to_string())).unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for id in 1..=4 {
+                    store.append_access(access(&id.to_string(), None)).unwrap();
+                }
             });
         });
-        let state = store.state.lock().unwrap();
-        assert_eq!(state.files.len(), 2);
-        assert!(state.files.keys().all(|(date, _)| date.day == 6));
-        assert_eq!(store.write_errors(), 0);
-    }
-
-    #[test]
-    fn new_line_does_not_merge_with_damaged_tail() {
-        let fixture = Fixture::new();
-        let path = fixture.put("runtime-1970-01-05.log", b"{\xff");
-        let store = LogStore::new(fixture.0.clone(), MAX_TOTAL_BYTES, east);
-        store.append(stopped(), utc(5, 1)).unwrap();
-        let bytes = fs::read(path).unwrap();
-        let lines: Vec<_> = bytes.split(|byte| *byte == b'\n').collect();
-        assert_eq!(lines[0], b"{\xff");
-        assert!(DiskRecord::decode(Stream::Runtime, lines[0]).is_none());
-        assert!(DiskRecord::decode(Stream::Runtime, lines[1]).is_some());
-    }
-
-    #[test]
-    fn inaccessible_destination_does_not_consume_legacy_source() {
-        let fixture = Fixture::new();
-        let legacy = fixture.put(
-            "runtime.log",
-            b"{\"timestamp\":\"old\",\"record\":{\"kind\":\"core_stopped\"}}\n",
-        );
-        OpenOptions::new()
-            .write(true)
-            .open(&legacy)
-            .unwrap()
-            .set_times(FileTimes::new().set_modified(utc(5, 1)))
-            .unwrap();
-        fs::create_dir(fixture.0.join("runtime-1970-01-05.log")).unwrap();
-        let store = LogStore::new(fixture.0.clone(), MAX_TOTAL_BYTES, east);
-        store.with_day(utc(5, 2), |_, _| Ok(())).unwrap();
-        assert!(legacy.exists());
-        assert_eq!(store.write_errors(), 1);
-        assert!(store.append(stopped(), utc(5, 2)).is_err());
-        assert_eq!(store.write_errors(), 2);
-        assert_eq!(store.dropped_records(), 1);
-        store
-            .append(DiskRecord::access(connection(None, "1")), utc(5, 2))
-            .unwrap();
+        assert_eq!(stream_ids(store.ring(Stream::Runtime)), ["5", "6", "7"]);
+        assert_eq!(stream_ids(store.ring(Stream::Access)), ["2", "3", "4"]);
     }
 
     #[cfg(unix)]
     #[test]
-    fn ignores_named_links_and_keeps_linked_legacy_source() {
+    fn symlinks_are_never_opened_as_slots_or_migration_sources() {
         let fixture = Fixture::new();
-        let unrelated = fixture.put("unrelated", b"untouched");
-        let link = fixture.0.join("runtime-1970-01-01.log");
-        let legacy = fixture.0.join("runtime.log");
-        std::os::unix::fs::symlink(&unrelated, &link).unwrap();
-        std::os::unix::fs::symlink(&unrelated, &legacy).unwrap();
-        let store = LogStore::new(fixture.0.clone(), MAX_TOTAL_BYTES, east);
-        store.append(stopped(), utc(5, 1)).unwrap();
-        assert_eq!(store.write_errors(), 1);
-        assert_eq!(store.state.lock().unwrap().files.len(), 1);
-        assert!(link.is_symlink() && legacy.is_symlink());
-        assert_eq!(fs::read(unrelated).unwrap(), b"untouched");
+        let outside = fixture.put("outside", b"untouched");
+        let misplaced = first_slot(&fixture.0, Stream::Runtime);
+        std::os::unix::fs::symlink(&outside, &misplaced).unwrap();
+        let backup = fixture.0.join("access.jsonl.1");
+        std::os::unix::fs::symlink(&outside, &backup).unwrap();
+        let current = fixture.put("access.jsonl", &legacy_access("1"));
+        let store = fixture.store(SLOT_BYTES);
+        assert!(store.append_runtime(&runtime("blocked")).is_err());
+        store.prepare(Stream::Access).unwrap();
+        assert!(current.exists() && backup.is_symlink() && misplaced.is_symlink());
+        assert_eq!(fs::read(outside).unwrap(), b"untouched");
+        assert!(generations(store.ring(Stream::Access)).is_empty());
+        store.append_access(access("new", None)).unwrap();
+        let log = first_slot(&fixture.0, Stream::Access);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires permission to create Windows file symlinks"]
+    fn windows_reparse_points_are_never_followed_or_replaced() {
+        let fixture = Fixture::new();
+        let target = fixture.put("outside", b"untouched");
+        let slot = first_slot(&fixture.0, Stream::Runtime);
+        let old = fixture.0.join("access.jsonl.1");
+        std::os::windows::fs::symlink_file(&target, &slot).unwrap();
+        std::os::windows::fs::symlink_file(&target, &old).unwrap();
+        let current = fixture.put("access.jsonl", &legacy_access("legacy"));
+        let store = fixture.store(SLOT_BYTES);
+        assert!(store.append_runtime(&runtime("blocked")).is_err());
+        store.prepare(Stream::Access).unwrap();
+        assert!(slot.is_symlink() && old.is_symlink() && current.exists());
+        assert_eq!(fs::read(target).unwrap(), b"untouched");
+        store.append_access(access("new", None)).unwrap();
+        assert_eq!(stream_ids(store.ring(Stream::Access)), ["new"]);
     }
 }

@@ -37,7 +37,7 @@ pub(crate) fn append_runtime_log(
     store: &crate::log_store::LogStore,
     entry: &plugin_sdk::public_dto::RuntimeLogEntry,
 ) -> std::io::Result<()> {
-    store.append_runtime(entry.clone())
+    store.append_runtime(entry)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1163,7 +1163,7 @@ where
         confirmation: Arc<K>,
     ) -> Self {
         let log_store = crate::log_store::LogStore::for_directory(config.paths.logs_dir());
-        let _ = log_store.maintain();
+        let _ = log_store.prepare(crate::log_store::Stream::Runtime);
         Self {
             scheduler,
             store,
@@ -1266,7 +1266,6 @@ where
     /// Keeps the relay listeners in step with the core: bound only while the
     /// core is ready, on the committed business ports.
     async fn sync_connection_relay(&mut self) {
-        let _ = self.log_store.maintain();
         let Some(relay) = self.connection_relay.clone() else {
             return;
         };
@@ -9613,10 +9612,13 @@ mod tests {
         let host = host_in(true, root);
         assert!(!host.state.core_settings.log_to_file);
         assert!(!legacy.exists());
-        let today = crate::log_store::current_file(&dir, crate::log_store::Stream::Runtime);
-        let content = std::fs::read_to_string(today).unwrap();
-        assert_eq!(content.lines().count(), 1);
-        assert!(content.contains("core_stopped"));
+        let slot = crate::log_store::first_slot(&dir, crate::log_store::Stream::Runtime);
+        let content = std::fs::read_to_string(slot).unwrap();
+        let mut lines = content.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(header["generation"], "1");
+        assert!(lines.next().unwrap().contains("core_stopped"));
+        assert!(lines.next().is_none());
         std::fs::remove_dir_all(&host.config.paths.root).unwrap();
     }
 
@@ -9624,7 +9626,7 @@ mod tests {
     fn runtime_log_file_is_bounded_and_reports_write_failure() {
         let mut host = host(true);
         std::fs::create_dir_all(&host.config.paths.root).unwrap();
-        let path = crate::log_store::current_file(
+        let path = crate::log_store::first_slot(
             &host.config.paths.logs_dir(),
             crate::log_store::Stream::Runtime,
         );
