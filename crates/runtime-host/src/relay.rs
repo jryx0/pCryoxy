@@ -910,7 +910,7 @@ pub struct ConnectionRelay {
 }
 
 impl ConnectionRelay {
-    /// With a log directory the relay also persists daily access logs and tails
+    /// With a log directory the relay also persists access logs in a three-slot ring and tails
     /// the core's access log there to attribute outbounds.
     pub fn new(log_dir: Option<PathBuf>) -> Arc<Self> {
         let context = Arc::new(RelayContext::new(log_dir.clone(), false));
