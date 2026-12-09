@@ -1186,9 +1186,8 @@ dto! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     #[serde(rename_all = "snake_case")]
     pub enum StartupCleanupMode {
-        None,
         #[default]
-        Expired,
+        None,
         AllPrevious,
     }
 }
@@ -1208,19 +1207,19 @@ dto! {
     #[serde(rename_all = "snake_case")]
     pub enum LogRotatePolicy {
         #[default]
-        Daily,
+        Size,
     }
 }
 
 dto! {
     #[derive(Clone, PartialEq, Eq)]
-    #[serde(rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct LoggingSettingsDto {
         pub enabled: bool,
-        /// `null` or omission on set restores the three-day default.
-        pub retention_days: Option<u32>,
-        /// `null` or omission on set restores the 10 MiB default.
-        pub max_total_bytes: Option<U64>,
+        /// Per-file soft threshold. `null` or omission on set restores 10 MiB.
+        pub max_file_bytes: Option<U64>,
+        /// Slots per stream. `null` or omission on set restores three slots.
+        pub slot_count: Option<u32>,
         pub rotate_policy: LogRotatePolicy,
         pub startup_cleanup_mode: StartupCleanupMode,
         pub detail_level: LogDetailLevel,
@@ -1233,10 +1232,10 @@ impl Default for LoggingSettingsDto {
     fn default() -> Self {
         Self {
             enabled: true,
-            retention_days: Some(3),
-            max_total_bytes: Some("10485760".into()),
-            rotate_policy: LogRotatePolicy::Daily,
-            startup_cleanup_mode: StartupCleanupMode::Expired,
+            max_file_bytes: Some("10485760".into()),
+            slot_count: Some(3),
+            rotate_policy: LogRotatePolicy::Size,
+            startup_cleanup_mode: StartupCleanupMode::None,
             detail_level: LogDetailLevel::Metadata,
             redact_query: True,
         }
@@ -2053,18 +2052,30 @@ mod tests {
             assert!(command.requires_revision());
         }
         let defaults = to_value(LoggingSettingsDto::default()).unwrap();
-        assert_eq!(defaults["maxTotalBytes"], "10485760");
-        assert_eq!(defaults["retentionDays"], 3);
+        assert_eq!(defaults["maxFileBytes"], "10485760");
+        assert_eq!(defaults["slotCount"], 3);
+        assert_eq!(defaults["rotatePolicy"], "size");
+        assert_eq!(defaults["startupCleanupMode"], "none");
+        for old_key in ["retentionDays", "maxTotalBytes"] {
+            let mut outdated = defaults.clone();
+            outdated[old_key] = json!(3);
+            assert!(from_value::<LoggingSettingsDto>(outdated).is_err());
+        }
+        let mut null = defaults.clone();
+        null["maxFileBytes"] = json!(null);
+        null["slotCount"] = json!(null);
+        let null: LoggingSettingsDto = from_value(null).unwrap();
+        assert!(null.max_file_bytes.is_none() && null.slot_count.is_none());
         assert_eq!(
             to_value(from_value::<LoggingSettingsDto>(defaults.clone()).unwrap()).unwrap(),
             defaults
         );
         let mut omitted = defaults.clone();
         let fields = omitted.as_object_mut().unwrap();
-        fields.remove("maxTotalBytes");
-        fields.remove("retentionDays");
+        fields.remove("maxFileBytes");
+        fields.remove("slotCount");
         let omitted: LoggingSettingsDto = from_value(omitted).unwrap();
-        assert!(omitted.max_total_bytes.is_none() && omitted.retention_days.is_none());
+        assert!(omitted.max_file_bytes.is_none() && omitted.slot_count.is_none());
         let confirmation: ConfirmationRequest =
             from_value(json!({"action": "export_logs"})).unwrap();
         assert!(matches!(
@@ -2074,16 +2085,17 @@ mod tests {
             }
         ));
         let cleanup: ConfirmationRequest =
-            from_value(json!({"action": "cleanup_logs", "mode": "expired"})).unwrap();
+            from_value(json!({"action": "cleanup_logs", "mode": "all_previous"})).unwrap();
         assert_eq!(
             to_value(cleanup).unwrap(),
-            json!({"action": "cleanup_logs", "mode": "expired"})
+            json!({"action": "cleanup_logs", "mode": "all_previous"})
         );
         let export: LogsExportRequest =
             from_value(json!({"query": {"limit": 1}, "confirmationId": "1"})).unwrap();
         assert!(!export.include_client_ip);
         assert!(from_value::<LogsQueryRequest>(json!({})).is_err());
-        assert!(from_value::<LogRotatePolicy>(json!("size")).is_err());
+        assert!(from_value::<LogRotatePolicy>(json!("daily")).is_err());
+        assert!(from_value::<StartupCleanupMode>(json!("expired")).is_err());
 
         fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(
             fixture: serde_json::Value,
@@ -2099,7 +2111,7 @@ mod tests {
             json!({"limit": 10, "kind": "access", "status": "failed"}),
         );
         round_trip::<LogsExportRequest>(json!({"query": query, "confirmationId": "1"}));
-        round_trip::<LogsCleanupRequest>(json!({"mode": "expired", "confirmationId": "2"}));
+        round_trip::<LogsCleanupRequest>(json!({"mode": "all_previous", "confirmationId": "2"}));
         round_trip::<LogsStatsRequest>(json!({"groupBy": "app"}));
         round_trip::<LogsStatsResult>(json!({
             "totalRecords": "1", "totalUploadBytes": "2", "totalDownloadBytes": "3",

@@ -112,18 +112,18 @@ export type SourceAppKind = "windows_process" | "linux_process" | "linux_uid" | 
 export type SourceAppDto = { kind: SourceAppKind, value: string, label: string | null, pid: number | null, };
 export type RouteAttemptDto = { nodeId: string | null, result: LogStatus, errorCode: ErrorCode | null, };
 export type AccessLogDto = { id: string, kind: LogKind, time: string, instanceId: string, platform: Platform, clientIp?: string, sourceApp: SourceAppDto | null, domain: string | null, sni: string | null, destinationIp: string | null, port: number | null, protocol: string | null, policyGroupId: string | null, policyGroupLabel: string | null, selectedNodeId: string | null, selectedNodeLabel: string | null, routeReason: string | null, attempts: Array<RouteAttemptDto>, dnsMs: number | null, connectMs: number | null, handshakeMs: number | null, ttfbMs: number | null, durationMs: number | null, uploadBytes: string | null, downloadBytes: string | null, averageUpKbps: number | null, averageDownKbps: number | null, status: LogStatus, errorCode: ErrorCode | null, };
-export type StartupCleanupMode = "none" | "expired" | "all_previous";
+export type StartupCleanupMode = "none" | "all_previous";
 export type LogDetailLevel = "metadata" | "diagnostic";
-export type LogRotatePolicy = "daily";
+export type LogRotatePolicy = "size";
 export type LoggingSettingsDto = { enabled: boolean,
 /**
- * `null` or omission on set restores the three-day default.
+ * Per-file soft threshold. `null` or omission on set restores 10 MiB.
  */
-retentionDays: number | null,
+maxFileBytes: string | null,
 /**
- * `null` or omission on set restores the 10 MiB default.
+ * Slots per stream. `null` or omission on set restores three slots.
  */
-maxTotalBytes: string | null, rotatePolicy: LogRotatePolicy, startupCleanupMode: StartupCleanupMode, detailLevel: LogDetailLevel, redactQuery: true, };
+slotCount: number | null, rotatePolicy: LogRotatePolicy, startupCleanupMode: StartupCleanupMode, detailLevel: LogDetailLevel, redactQuery: true, };
 export type LogsQueryRequest = { from: string | null, to: string | null, cursor: string | null, limit: number, kind: LogKind | null, sourceApp: string | null, domain: string | null, policyGroupId: string | null, nodeId: string | null, status: LogStatus | null, };
 export type LogsQueryResult = { items: Array<AccessLogDto>, nextCursor: string | null, scannedRecords: string, droppedRecords: string, };
 export type LogsGroupBy = "app" | "domain" | "policy_group" | "node" | "status";

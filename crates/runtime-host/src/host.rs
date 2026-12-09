@@ -9586,7 +9586,7 @@ mod tests {
             assert_eq!(reply["error"]["code"], "unsupported_capability");
         }
         for payload in [
-            serde_json::json!({"action": "cleanup_logs", "mode": "expired"}),
+            serde_json::json!({"action": "cleanup_logs", "mode": "all_previous"}),
             serde_json::json!({"action": "export_logs"}),
         ] {
             let prepared =

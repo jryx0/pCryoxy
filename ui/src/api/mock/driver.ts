@@ -1819,6 +1819,9 @@ export class MockDriver implements Driver {
 
       case "confirmation_open": {
         const p = request.payload as ConfirmationRequest;
+        if (p.action === "cleanup_logs" || p.action === "export_logs") {
+          return this.err("unsupported_capability");
+        }
         const id = `cfm-${uuidV4().slice(0, 12)}`;
         this.confirmations.set(id, {
           id,
