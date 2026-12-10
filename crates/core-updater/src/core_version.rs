@@ -11,6 +11,9 @@ use crate::storage::{self, Store, valid_id};
 use crate::{Error, ErrorCode, io_error};
 
 const OFFICIAL_CORE_REPO: &str = "https://github.com/XTLS/Xray-core";
+/// P1-1: intent record written before `versions/` gains a directory, so a crash inside the
+/// publish window (directory published, `transaction.json` not yet written) stays recoverable.
+const PUBLISH_RECORD: &str = "publish.json";
 const CORE_LOCK_JSON: &str = include_str!("../../../contracts/core-lock.json");
 
 /// Crate-internal rejection reason enum (not exported in `public_dto.rs`).
@@ -1328,6 +1331,10 @@ impl PersistedPairing {
 struct PersistedCurrent {
     current: PersistedPairing,
     previous: Option<PersistedPairing>,
+    /// G-03 ⑤A: newest qualified stable pairing, kept across consecutive RC upgrades so
+    /// disabling prerelease can still offer a return target when `previous` is itself an RC.
+    #[serde(default)]
+    stable_baseline: Option<PersistedPairing>,
     operation_id: String,
 }
 
@@ -1343,7 +1350,37 @@ impl PersistedCurrent {
         if let Some(prev) = &self.previous {
             prev.validate()?;
         }
+        if let Some(base) = &self.stable_baseline {
+            base.validate()?;
+            if base.channel != ReleaseChannel::Stable {
+                return Err(CoreError::new(
+                    ErrorCode::RepairRequired,
+                    RejectionReason::CorruptOrBlockedState,
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Nearest still-qualified stable pairing: `previous` when it is stable, else the retained baseline.
+    fn nearest_stable(&self) -> Option<&PersistedPairing> {
+        self.previous
+            .as_ref()
+            .filter(|p| p.channel == ReleaseChannel::Stable)
+            .or_else(|| {
+                self.stable_baseline
+                    .as_ref()
+                    .filter(|b| b.channel == ReleaseChannel::Stable)
+            })
+    }
+
+    /// Baseline to retain after a transition away from this state.
+    fn retained_baseline(&self) -> Option<PersistedPairing> {
+        if self.current.channel == ReleaseChannel::Stable {
+            Some(self.current.clone())
+        } else {
+            self.nearest_stable().cloned()
+        }
     }
 
     fn to_public(&self) -> CurrentState {
@@ -1404,6 +1441,28 @@ impl PersistedTransaction {
     }
 }
 
+/// P1-1: durable intent record for the publish window.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedPublish {
+    operation_id: String,
+    candidate: PersistedPairing,
+    created_version_dir: bool,
+}
+
+impl PersistedPublish {
+    fn validate(&self) -> CoreResult<()> {
+        if !valid_id(&self.operation_id) {
+            return Err(CoreError::new(
+                ErrorCode::RepairRequired,
+                RejectionReason::CorruptOrBlockedState,
+            ));
+        }
+        self.candidate.validate()?;
+        Ok(())
+    }
+}
+
 pub struct CoreVersionManager {
     store: Store,
     blocked: bool,
@@ -1427,8 +1486,13 @@ impl CoreVersionManager {
                 .read::<PersistedTransaction>("transaction.json")
                 .map_err(CoreError::from)?
                 .is_some()
+            || store
+                .read::<PersistedPublish>(PUBLISH_RECORD)
+                .map_err(CoreError::from)?
+                .is_some()
             || store.control("transaction.json.pending").exists()
-            || store.control("current.json.pending").exists();
+            || store.control("current.json.pending").exists()
+            || store.control(&format!("{PUBLISH_RECORD}.pending")).exists();
         Ok(Self { store, blocked })
     }
 
@@ -1446,6 +1510,85 @@ impl CoreVersionManager {
             self.store.remove(name).map_err(CoreError::from)?;
         }
         Ok(())
+    }
+
+    /// P1 (round 5): refuse a new mutation while an un-reconciled publish intent is on disk.
+    ///
+    /// `apply()` and `rollback()` used to gate only on `self.blocked` and a live journal. That is
+    /// enough after a restart (`open()` sets `blocked` from the record) but not within the same
+    /// instance: a publish whose directory move landed but whose `versions/` sync failed returns an
+    /// error while keeping `publish.json`, and the next call on that same manager could then treat
+    /// the leftover directory as an already-published version, commit `current.json` against it and
+    /// retire the record - without ever redoing the sync that failed. The pointer would then point
+    /// at a directory whose durability was never confirmed.
+    ///
+    /// Persisted state, not the in-memory flag, decides here, so the guard also holds if the flag
+    /// was never set (or was cleared by something other than a successful reconcile). Recovery
+    /// clears the record, so the block is lifted only by `recover()`.
+    fn ensure_reconciled(&self) -> CoreResult<()> {
+        if self.blocked
+            || self
+                .store
+                .read::<PersistedTransaction>("transaction.json")
+                .map_err(CoreError::from)?
+                .is_some()
+            || self
+                .store
+                .read::<PersistedPublish>(PUBLISH_RECORD)
+                .map_err(CoreError::from)?
+                .is_some()
+            || self
+                .store
+                .control(&format!("{PUBLISH_RECORD}.pending"))
+                .exists()
+        {
+            return Err(CoreError::new(
+                ErrorCode::RepairRequired,
+                RejectionReason::CorruptOrBlockedState,
+            ));
+        }
+        Ok(())
+    }
+
+    /// P1 (round 4): a publish-intent write interrupted before its atomic rename leaves only
+    /// `publish.json.pending`. `open()` blocks on it, but the publish-clearing branch below is
+    /// keyed on `publish.json` and therefore never runs, so nothing used to remove it. The next
+    /// `Store::write(PUBLISH_RECORD, ...)` then calls `create_new` on that very path and fails with
+    /// "already exists", wedging the first install permanently.
+    ///
+    /// A `.pending` file is by definition an unfinished write that never became a valid record, so
+    /// once ordinary reconcile has decided the store is safe it must be dropped - after the
+    /// decision, before the block is lifted.
+    fn clear_publish_pending(&self) -> CoreResult<()> {
+        self.store
+            .remove(&format!("{PUBLISH_RECORD}.pending"))
+            .map_err(CoreError::from)
+    }
+
+    /// P1-1: drop the publish intent record (and its half-written pending file).
+    ///
+    /// D1-1 (round 3): `publish_directory` moves the directory first and syncs `versions/`
+    /// afterwards, and it reports both failures through one Result. A returned error therefore
+    /// does not prove the directory is still unpublished - the move may already have landed, and
+    /// dropping the publish record then recreates the first-install wedge this record exists to
+    /// prevent (published directory, no journal).
+    ///
+    /// D1 (round 4): the directory's presence is the only reliable evidence, and only an explicit
+    /// NotFound may be read as "the move never happened". A permission or I/O error means the
+    /// state is unknown: treating that as absence would retire the record while a published
+    /// directory may still exist, so the error is surfaced and the caller keeps the record and
+    /// stays blocked.
+    fn publish_directory_landed(final_dir: &Path) -> CoreResult<bool> {
+        match fs::symlink_metadata(final_dir) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(CoreError::from(io_error(e))),
+        }
+    }
+
+    fn retire_publish_record(&self) -> CoreResult<()> {
+        self.store.remove(PUBLISH_RECORD).map_err(CoreError::from)?;
+        self.clear_publish_pending()
     }
 
     fn read_persisted_current(&self) -> CoreResult<Option<PersistedCurrent>> {
@@ -1525,12 +1668,17 @@ impl CoreVersionManager {
         Ok(exe_path)
     }
 
+    /// A version directory is referenced when any durable pointer still names it,
+    /// including the retained stable baseline used by the G-03 ⑤A return prompt.
     fn is_version_referenced(version_id: &str, state: Option<&PersistedCurrent>) -> bool {
         state.is_some_and(|s| {
             s.current.version_id == version_id
                 || s.previous
                     .as_ref()
                     .is_some_and(|p| p.version_id == version_id)
+                || s.stable_baseline
+                    .as_ref()
+                    .is_some_and(|b| b.version_id == version_id)
         })
     }
 
@@ -1593,9 +1741,9 @@ impl CoreVersionManager {
             return Ok(PostDisableDisposition::NoActionNeeded);
         }
         let running_id = state.current.version_id.clone();
-        if let Some(prev) = &state.previous
-            && prev.channel == ReleaseChannel::Stable
-        {
+        // P2-3: `previous` alone is not enough across consecutive RC upgrades
+        // (stable -> RC1 -> RC2 leaves previous = RC1); fall back to the retained stable baseline.
+        if let Some(prev) = state.nearest_stable() {
             let matching_cand = catalog.iter().find(|cand| {
                 cand.channel == ReleaseChannel::Stable
                     && cand
@@ -1635,18 +1783,7 @@ impl CoreVersionManager {
     where
         F: FnMut() -> PrereleaseSetting,
     {
-        if self.blocked
-            || self
-                .store
-                .read::<PersistedTransaction>("transaction.json")
-                .map_err(CoreError::from)?
-                .is_some()
-        {
-            return Err(CoreError::new(
-                ErrorCode::RepairRequired,
-                RejectionReason::CorruptOrBlockedState,
-            ));
-        }
+        self.ensure_reconciled()?;
         if !valid_id(request.operation_id) {
             return Err(CoreError::new(
                 ErrorCode::InvalidInput,
@@ -1789,6 +1926,18 @@ impl CoreVersionManager {
         };
 
         let final_dir = self.version_dir(&version_id)?;
+        let next = PersistedCurrent {
+            current: candidate_pairing.clone(),
+            previous: before.as_ref().map(|b| b.current.clone()),
+            stable_baseline: if candidate_pairing.channel == ReleaseChannel::Stable {
+                Some(candidate_pairing.clone())
+            } else {
+                before
+                    .as_ref()
+                    .and_then(PersistedCurrent::retained_baseline)
+            },
+            operation_id: request.operation_id.to_owned(),
+        };
         let created_version_dir = match fs::symlink_metadata(&final_dir) {
             Ok(_) => {
                 if let Err(err) = self.verify_version_dir(&candidate_pairing, request.cancelled) {
@@ -1805,9 +1954,44 @@ impl CoreVersionManager {
                 false
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // P1-1: record the publish intent durably before versions/ gains a directory,
+                // so a crash in the publish window is recoverable instead of wedging RepairRequired.
+                if let Err(err) = self.store.write(
+                    PUBLISH_RECORD,
+                    &PersistedPublish {
+                        operation_id: request.operation_id.to_owned(),
+                        candidate: candidate_pairing.clone(),
+                        created_version_dir: true,
+                    },
+                ) {
+                    let _ = self.cleanup_stage(&stage, &request.candidate.executable_name);
+                    return Err(CoreError::from(err));
+                }
                 if let Err(err) =
                     storage::publish_directory(&payload_dir, &final_dir).map_err(CoreError::from)
                 {
+                    // D1-1/D1-4: keep the record unless the move provably did not happen. Only an
+                    // explicit NotFound proves absence; on a metadata error the state is unknown,
+                    // so the record is kept and the manager stays blocked, preventing the next
+                    // operation on this instance from overwriting a still-recoverable intent.
+                    //
+                    // P1 (round 5): the rejection itself is enforced by `ensure_reconciled()`,
+                    // which reads the persisted record rather than this flag - that is what stops
+                    // the very same manager from retrying, reusing the leftover directory as if it
+                    // were already published, and committing `current.json` against it. The flag is
+                    // raised here as well so `is_blocked()` reports the failure to callers without
+                    // waiting for a restart.
+                    match Self::publish_directory_landed(&final_dir) {
+                        Ok(false) => {
+                            let _ = self.store.remove(PUBLISH_RECORD);
+                        }
+                        Ok(true) => self.blocked = true,
+                        Err(state_error) => {
+                            self.blocked = true;
+                            let _ = self.cleanup_stage(&stage, &request.candidate.executable_name);
+                            return Err(state_error);
+                        }
+                    }
                     let _ = self.cleanup_stage(&stage, &request.candidate.executable_name);
                     return Err(err);
                 }
@@ -1821,11 +2005,6 @@ impl CoreVersionManager {
         self.cleanup_stage(&stage, &request.candidate.executable_name)?;
 
         let final_exe = final_dir.join(&request.candidate.executable_name);
-        let next = PersistedCurrent {
-            current: candidate_pairing.clone(),
-            previous: before.as_ref().map(|b| b.current.clone()),
-            operation_id: request.operation_id.to_owned(),
-        };
         let tx = PersistedTransaction {
             operation_id: request.operation_id.to_owned(),
             before: before.clone(),
@@ -1861,18 +2040,7 @@ impl CoreVersionManager {
     where
         F: FnMut() -> PrereleaseSetting,
     {
-        if self.blocked
-            || self
-                .store
-                .read::<PersistedTransaction>("transaction.json")
-                .map_err(CoreError::from)?
-                .is_some()
-        {
-            return Err(CoreError::new(
-                ErrorCode::RepairRequired,
-                RejectionReason::CorruptOrBlockedState,
-            ));
-        }
+        self.ensure_reconciled()?;
         if !valid_id(request.operation_id) {
             return Err(CoreError::new(
                 ErrorCode::InvalidInput,
@@ -1967,9 +2135,22 @@ impl CoreVersionManager {
             ));
         }
 
+        // D3: the persisted baseline must describe the tree as it stands after this write. When the
+        // rollback target is itself a stable pairing, that target supersedes whatever the pre-write
+        // state retained - computing the baseline from `before` alone would leave an older stable
+        // version as the "newest qualified stable", so a later prerelease-disable prompt could offer
+        // a return target that is not actually the newest stable the user last ran.
+        let stable_baseline = if target_pairing.channel == ReleaseChannel::Stable {
+            Some(target_pairing.clone())
+        } else if before.current.channel == ReleaseChannel::Stable {
+            Some(before.current.clone())
+        } else {
+            before.nearest_stable().cloned()
+        };
         let next = PersistedCurrent {
             current: target_pairing,
             previous: Some(before.current.clone()),
+            stable_baseline,
             operation_id: request.operation_id.to_owned(),
         };
         let tx = PersistedTransaction {
@@ -2038,6 +2219,25 @@ impl CoreVersionManager {
                 RejectionReason::DigestMismatch,
             ));
         }
+        // P1-2: integrity::create_new() opens staged files with 0o600 on Unix, which has no
+        // execute bit; runtime.preflight() runs the staged path directly. Grant read+execute
+        // only (never write) once the digest is verified.
+        //
+        // D2 ruling: the mode change is applied through the already-open handle, not through the
+        // path, so the permission change and the durability sync provably address the same file
+        // object that was just written. A path-based call could resolve to a different inode if the
+        // entry were swapped concurrently.
+        //
+        // Ordering matters: the mode change is file metadata, so it must happen before the
+        // file's final sync_all() for it to be durable. The later sync_dir() only makes the
+        // directory entry durable and cannot cover inode metadata.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file
+                .set_permissions(fs::Permissions::from_mode(0o500))
+                .map_err(|e| CoreError::from(io_error(e)))?;
+        }
         dst_file
             .sync_all()
             .map_err(|e| CoreError::from(io_error(e)))?;
@@ -2060,7 +2260,13 @@ impl CoreVersionManager {
         runtime: &mut R,
     ) -> CoreResult<Outcome> {
         // Enter non-cancellable commit zone: write & sync transaction.json first.
+        // transaction.json now supersedes the publish intent record; retire it so a later
+        // restart does not see a stale publish record on top of a live journal.
         self.blocked = true;
+        let retire_publish = |store: &Store| {
+            let _ = store.remove(PUBLISH_RECORD);
+            let _ = store.remove(&format!("{PUBLISH_RECORD}.pending"));
+        };
         if let Err(err) = self
             .store
             .write("transaction.json", tx)
@@ -2077,10 +2283,12 @@ impl CoreVersionManager {
                     tx.created_version_dir,
                     tx.before.as_ref(),
                 );
+                retire_publish(&self.store);
                 self.blocked = false;
             }
             return Err(err);
         }
+        retire_publish(&self.store);
 
         let applied = match runtime.activate(
             executable,
@@ -2203,6 +2411,10 @@ impl CoreVersionManager {
                 tx.created_version_dir,
                 tx.before.as_ref(),
             )?;
+            self.clear_core_pending()?;
+            // P1 (round 4): an interrupted publish-intent write must never survive a successful
+            // reconcile, or the next publish would collide on `create_new`.
+            self.clear_publish_pending()?;
             self.store
                 .remove("transaction.json")
                 .map_err(CoreError::from)?;
@@ -2222,6 +2434,9 @@ impl CoreVersionManager {
         }
         runtime.release(applied.retained)?;
         self.clear_core_pending()?;
+        // P1 (round 4): same rule after a committed transition - no interrupted publish-intent
+        // write may outlive a successful reconcile.
+        self.clear_publish_pending()?;
         self.store
             .remove("transaction.json")
             .map_err(CoreError::from)?;
@@ -2248,6 +2463,29 @@ impl CoreVersionManager {
 
         if let Some(tx) = &journal {
             tx.validate()?;
+            // A publish record may still be on disk when the journal is live (crash between
+            // journal write and record retirement). It is only safe to retire when both point
+            // at the same operation and candidate; anything ambiguous keeps the scene intact.
+            let publish: Option<PersistedPublish> =
+                self.store.read(PUBLISH_RECORD).map_err(CoreError::from)?;
+            if let Some(published) = &publish {
+                published.validate()?;
+                // D1-3: `created_version_dir` decides whether the journal is allowed to remove the
+                // directory during reconcile. If the two records disagree on that flag, retiring the
+                // publish record first would let the journal re-decide ownership from a record that
+                // contradicts what actually happened, so the disagreement is treated as corruption.
+                if published.operation_id != tx.operation_id
+                    || published.candidate.version_id != tx.candidate.current.version_id
+                    || published.candidate != tx.candidate.current
+                    || published.created_version_dir != tx.created_version_dir
+                {
+                    return Err(CoreError::new(
+                        ErrorCode::RepairRequired,
+                        RejectionReason::CorruptOrBlockedState,
+                    ));
+                }
+                self.retire_publish_record()?;
+            }
             if current.as_ref() == tx.before.as_ref() {
                 // C5-1: current.json was NOT committed; never treat candidate as committed.
                 let restored_state = match &tx.before {
@@ -2296,6 +2534,7 @@ impl CoreVersionManager {
                     tx.before.as_ref(),
                 )?;
                 self.clear_core_pending()?;
+                self.clear_publish_pending()?;
                 self.store
                     .remove("transaction.json")
                     .map_err(CoreError::from)?;
@@ -2333,6 +2572,7 @@ impl CoreVersionManager {
                     };
                     if ensure_res.is_ok() {
                         self.clear_core_pending()?;
+                        self.clear_publish_pending()?;
                         self.store
                             .remove("transaction.json")
                             .map_err(CoreError::from)?;
@@ -2365,6 +2605,7 @@ impl CoreVersionManager {
                         tx.created_version_dir,
                         Some(old),
                     )?;
+                    self.clear_publish_pending()?;
                     self.store
                         .remove("transaction.json")
                         .map_err(CoreError::from)?;
@@ -2383,6 +2624,75 @@ impl CoreVersionManager {
             }
         }
 
+        // P1-1: crash inside the publish window (publish.json present, no transaction.json).
+        // Only a directory that is provably attributable to this operation and unreferenced by
+        // current / previous / stable_baseline may be removed. Order matters: drop the directory,
+        // sync versions/, retire the record, and only unblock after the ordinary reconcile below
+        // succeeds. Anything ambiguous keeps the scene intact and stays RepairRequired.
+        //
+        // Note the ordering constraint: the publish record must not be retired before the
+        // reconcile result is known, otherwise a failed reconcile would leave a clean-looking
+        // store with orphaned state, so the record is retired at the end of this branch chain.
+        let mut publish_recovered = false;
+        if journal.is_none()
+            && let Some(published) = self
+                .store
+                .read::<PersistedPublish>(PUBLISH_RECORD)
+                .map_err(CoreError::from)?
+        {
+            published.validate()?;
+            let target_id = &published.candidate.version_id;
+            if published.created_version_dir
+                && !Self::is_version_referenced(target_id, current.as_ref())
+            {
+                let stale = self.version_dir(target_id)?;
+                // D1 (round 4): "does not exist" is NOT the same as "already cleaned up". An earlier
+                // recovery may have removed the directory but died before syncing `versions/`, in
+                // which case the unlink is on disk but not durable and skipping the sync would let
+                // the entry reappear after a power loss. So absence is only trusted once the parent
+                // directory is re-synced; the sync itself is idempotent.
+                if stale.exists() {
+                    storage::check_path(&stale).map_err(CoreError::from)?;
+                    let expected_name: std::ffi::OsString =
+                        published.candidate.executable_name.as_str().into();
+                    let entries = fs::read_dir(&stale)
+                        .map_err(|e| CoreError::from(io_error(e)))?
+                        .map(|e| e.map(|entry| entry.file_name()))
+                        .collect::<std::io::Result<BTreeSet<_>>>()
+                        .map_err(|e| CoreError::from(io_error(e)))?;
+                    // D1-2: this cleanup must be resumable. An earlier interrupted recovery may
+                    // already have removed the executable and left the now-empty directory behind,
+                    // so the empty layout is a valid continuation state - not corruption. Any other
+                    // deviation (extra entries, or the lone entry under a different name) is still
+                    // refused, because such content is not provably attributable to this record.
+                    if entries.is_empty() {
+                        // Nothing to unlink; only the directory removal below remains.
+                    } else if entries.len() == 1 && entries.contains(&expected_name) {
+                        fs::remove_file(stale.join(&expected_name))
+                            .map_err(|e| CoreError::from(io_error(e)))?;
+                    } else {
+                        return Err(CoreError::new(
+                            ErrorCode::RepairRequired,
+                            RejectionReason::CorruptOrBlockedState,
+                        ));
+                    }
+                    fs::remove_dir(&stale).map_err(|e| CoreError::from(io_error(e)))?;
+                }
+                // versions/ must be durable before the record is retired - whether this recovery
+                // performed the removal or merely resumed a previous one that died at this point.
+                storage::sync_dir(&self.store.root.join("versions")).map_err(CoreError::from)?;
+            } else if !published.created_version_dir {
+                // Record written but the directory was never ours to remove; nothing to drop.
+            } else if Self::is_version_referenced(target_id, current.as_ref()) {
+                // Still referenced by a durable pointer: leave both the directory and the record.
+                return Err(CoreError::new(
+                    ErrorCode::RepairRequired,
+                    RejectionReason::CorruptOrBlockedState,
+                ));
+            }
+            publish_recovered = true;
+        }
+
         // No transaction.json: reconcile current.json vs versions/ and runtime
         let Some(chosen) = current else {
             let has_versions = fs::read_dir(self.store.root.join("versions"))
@@ -2396,6 +2706,13 @@ impl CoreVersionManager {
                 ));
             }
             self.clear_core_pending()?;
+            // P1 (round 4): drop the interrupted publish-intent write even when no complete
+            // `publish.json` exists. The block is lifted right below, and the very next publish
+            // would open this path with `create_new`, so it must be gone before unblocking.
+            self.clear_publish_pending()?;
+            if publish_recovered {
+                self.retire_publish_record()?;
+            }
             self.blocked = false;
             return Ok(None);
         };
@@ -2429,6 +2746,12 @@ impl CoreVersionManager {
             runtime.verify_connectivity(&restored, &cur_pub)?;
         }
         self.clear_core_pending()?;
+        // P1 (round 4): same rule on the "existing core" success path - the interrupted
+        // publish-intent write must be gone before the block is lifted.
+        self.clear_publish_pending()?;
+        if publish_recovered {
+            self.retire_publish_record()?;
+        }
         self.blocked = false;
         Ok(Some(chosen.to_public()))
     }
