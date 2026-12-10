@@ -12,7 +12,7 @@ export type RuntimePhase = "stopped" | "starting" | "ready" | "replaying" | "fai
 export type ConnectionMode = "system_proxy" | "local_proxy" | "vpn";
 export type SyncState = "in_sync" | "pending" | "failed" | "disk_memory_diverged";
 export type OperationKind = "import" | "subscription_refresh" | "config_apply" | "runtime" | "probe" | "geo_update" | "core_update" | "secret_replace";
-export type Command = "app_snapshot" | "app_open_data_dir" | "runtime_logs_snapshot" | "nodes_list" | "node_traffic_snapshot" | "node_traffic_reset" | "connection_logs_snapshot" | "connection_logs_clear" | "import_submit" | "import_from_file" | "conflicts_list" | "conflict_resolve" | "node_credentials_replace" | "node_credentials_reveal" | "node_detail_get" | "node_update" | "nodes_remove" | "subscriptions_list" | "subscription_upsert" | "subscription_nodes_set" | "subscription_settings_set" | "subscription_refresh" | "groups_list" | "group_upsert" | "group_remove" | "rules_get" | "rules_replace" | "routing_rulesets_get" | "routing_rulesets_set" | "active_proxy_target_get" | "active_proxy_target_set" | "health_settings_set" | "core_settings_get" | "core_settings_set" | "tun_settings_get" | "tun_settings_set" | "probe_start" | "runtime_set" | "runtime_restart_core" | "config_export_backup" | "config_import_backup" | "updates_check" | "update_apply" | "core_rollback" | "operation_get" | "operation_cancel" | "confirmation_open" | "events_open" | "events_close";
+export type Command = "app_snapshot" | "app_open_data_dir" | "runtime_logs_snapshot" | "nodes_list" | "node_traffic_snapshot" | "node_traffic_reset" | "connection_logs_snapshot" | "connection_logs_clear" | "import_submit" | "import_from_file" | "conflicts_list" | "conflict_resolve" | "node_credentials_replace" | "node_credentials_reveal" | "node_detail_get" | "node_update" | "nodes_remove" | "subscriptions_list" | "subscription_upsert" | "subscription_nodes_set" | "subscription_settings_set" | "subscription_refresh" | "groups_list" | "group_upsert" | "group_remove" | "rules_get" | "rules_replace" | "routing_rulesets_get" | "routing_rulesets_set" | "active_proxy_target_get" | "active_proxy_target_set" | "health_settings_set" | "core_settings_get" | "core_settings_set" | "tun_settings_get" | "tun_settings_set" | "probe_start" | "runtime_set" | "runtime_restart_core" | "config_export_backup" | "config_import_backup" | "updates_check" | "update_apply" | "core_rollback" | "operation_get" | "operation_cancel" | "confirmation_open" | "events_open" | "events_close" | "logs_query" | "logs_stats" | "logging_settings_get" | "logging_settings_set" | "logs_cleanup" | "logs_export";
 export type ErrorCode = "invalid_input" | "unsupported_capability" | "nested_group_not_supported" | "fingerprint_conflict" | "referenced" | "revision_conflict" | "request_id_conflict" | "permission_denied" | "confirmation_required" | "cancelled" | "cannot_cancel" | "secret_unavailable" | "core_unavailable" | "deadline_unknown" | "preflight_failed" | "geo_tag_missing" | "integrity_failed" | "incompatible_version" | "protect_failed" | "repair_required" | "disk_memory_diverged" | "operation_not_found" | "internal_error";
 export type Stamp = { configRevision: string, instanceId: string | null, epoch: string | null, };
 export type Request<T> = { apiVersion: 1, requestId: string, expectedRevision: string | null, payload: T, };
@@ -88,7 +88,7 @@ export type SecretReplaceRequest = { nodeId: string, value: string, };
 export type ConflictDto = { id: string, existingNodeId: string, differingFields: Array<string>, };
 export type Resolution = "keep_existing" | "replace_confirmed" | "cancel";
 export type ResolveConflict = { conflictId: string, resolution: Resolution, confirmationId: string | null, };
-export type ConfirmationRequest = { "action": "remove_nodes", nodeIds: Array<string>, } | { "action": "remove_group", groupId: string, } | { "action": "replace_conflict", conflictId: string, } | { "action": "apply_update", offerId: string, } | { "action": "rollback_core", versionId: string, } | { "action": "export_backup_with_credentials" } | { "action": "import_backup" };
+export type ConfirmationRequest = { "action": "remove_nodes", nodeIds: Array<string>, } | { "action": "remove_group", groupId: string, } | { "action": "replace_conflict", conflictId: string, } | { "action": "apply_update", offerId: string, } | { "action": "rollback_core", versionId: string, } | { "action": "export_backup_with_credentials" } | { "action": "import_backup" } | { "action": "cleanup_logs", mode: StartupCleanupMode, } | { "action": "export_logs", includeClientIp: boolean, };
 export type ConfigExportBackupRequest = { includeCredentials: boolean, password: string | null, confirmationId: string | null, };
 export type ConfigExportBackupResponse = { exportTicket: string, };
 export type ConfigImportBackupRequest = { importTicket: string, password: string | null, confirmationId: string, };
@@ -106,6 +106,32 @@ export type ConnectionNetwork = "tcp" | "udp";
 export type ConnectionStatus = "active" | "closed" | "error";
 export type ConnectionLogEntry = { id: string, startedAt: string, endedAt: string | null, durationMs: string, clientIp?: string, processName: string, pid: number | null, target: string, network: ConnectionNetwork, outbound: string, uplinkBytes: string, downlinkBytes: string, status: ConnectionStatus, };
 export type ConnectionLogsSnapshotDto = { enabled: boolean, capacity: number, items: Array<ConnectionLogEntry>, };
+export type LogKind = "access" | "node_health" | "route_switch" | "runtime" | "storage";
+export type LogStatus = "success" | "failed" | "cancelled" | "unknown";
+export type SourceAppKind = "windows_process" | "linux_process" | "linux_uid" | "unknown";
+export type SourceAppDto = { kind: SourceAppKind, value: string, label: string | null, pid: number | null, };
+export type RouteAttemptDto = { nodeId: string | null, result: LogStatus, errorCode: ErrorCode | null, };
+export type AccessLogDto = { id: string, kind: LogKind, time: string, instanceId: string, platform: Platform, clientIp?: string, sourceApp: SourceAppDto | null, domain: string | null, sni: string | null, destinationIp: string | null, port: number | null, protocol: string | null, policyGroupId: string | null, policyGroupLabel: string | null, selectedNodeId: string | null, selectedNodeLabel: string | null, routeReason: string | null, attempts: Array<RouteAttemptDto>, dnsMs: number | null, connectMs: number | null, handshakeMs: number | null, ttfbMs: number | null, durationMs: number | null, uploadBytes: string | null, downloadBytes: string | null, averageUpKbps: number | null, averageDownKbps: number | null, status: LogStatus, errorCode: ErrorCode | null, };
+export type StartupCleanupMode = "none" | "all_previous";
+export type LogDetailLevel = "metadata" | "diagnostic";
+export type LogRotatePolicy = "size";
+export type LoggingSettingsDto = { enabled: boolean,
+/**
+ * Per-file soft threshold. `null` or omission on set restores 10 MiB.
+ */
+maxFileBytes: string | null,
+/**
+ * Slots per stream. `null` or omission on set restores three slots.
+ */
+slotCount: number | null, rotatePolicy: LogRotatePolicy, startupCleanupMode: StartupCleanupMode, detailLevel: LogDetailLevel, redactQuery: true, };
+export type LogsQueryRequest = { from: string | null, to: string | null, cursor: string | null, limit: number, kind: LogKind | null, sourceApp: string | null, domain: string | null, policyGroupId: string | null, nodeId: string | null, status: LogStatus | null, };
+export type LogsQueryResult = { items: Array<AccessLogDto>, nextCursor: string | null, scannedRecords: string, droppedRecords: string, };
+export type LogsGroupBy = "app" | "domain" | "policy_group" | "node" | "status";
+export type LogsStatsRequest = { from: string | null, to: string | null, groupBy: LogsGroupBy, };
+export type LogsStatsGroupDto = { key: string, records: string, bytes: string, latencyMs: number | null, averageKbps: number | null, };
+export type LogsStatsResult = { totalRecords: string, totalUploadBytes: string, totalDownloadBytes: string, averageLatencyMs: number | null, averageDownKbps: number | null, groups: Array<LogsStatsGroupDto>, };
+export type LogsCleanupRequest = { mode: StartupCleanupMode, confirmationId: string, };
+export type LogsExportRequest = { query: LogsQueryRequest, includeClientIp: boolean, confirmationId: string, };
 export type EventPayload = { "type": "runtime_changed", runtime: RuntimeDto, } | { "type": "node_health_batch", items: Array<NodeHealthDto>, } | { "type": "node_traffic_batch", items: Array<NodeTrafficDto>, } | { "type": "runtime_log", entry: RuntimeLogEntry, } | { "type": "traffic", uplinkBytes: string, downlinkBytes: string, sampleAt: string, } | { "type": "operation_changed", operation: OperationDto, } | { "type": "configuration_changed", stamp: Stamp, } | { "type": "resync_required" };
 export type AppEvent = { apiVersion: 1, streamId: string, sequence: string, stamp: Stamp, payload: EventPayload, };
 export type EventSubscriptionDto = { streamId: string, sequence: string, snapshot: AppSnapshotDto, };
@@ -178,4 +204,10 @@ export interface CommandContracts {
   confirmation_open: { payload: ConfirmationRequest; value: ConfirmationResponse };
   events_open: { payload: Empty; value: EventSubscriptionDto };
   events_close: { payload: EventsCloseRequest; value: EventsCloseResponse };
+  logs_query: { payload: LogsQueryRequest; value: LogsQueryResult };
+  logs_stats: { payload: LogsStatsRequest; value: LogsStatsResult };
+  logging_settings_get: { payload: Empty; value: LoggingSettingsDto };
+  logging_settings_set: { payload: LoggingSettingsDto; value: Accepted };
+  logs_cleanup: { payload: LogsCleanupRequest; value: Accepted };
+  logs_export: { payload: LogsExportRequest; value: Accepted };
 }

@@ -20,8 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ($($ty:ty),+ $(,)?) => {
             $(
                 output.push_str("export ");
-                output.push_str(&<$ty as TS>::decl(&cfg));
-                output.push('\n');
+                for line in <$ty as TS>::decl(&cfg).lines() {
+                    output.push_str(line.trim_end());
+                    output.push('\n');
+                }
             )+
         };
     }
@@ -131,6 +133,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ConnectionStatus,
         ConnectionLogEntry,
         ConnectionLogsSnapshotDto,
+        LogKind,
+        LogStatus,
+        SourceAppKind,
+        SourceAppDto,
+        RouteAttemptDto,
+        AccessLogDto,
+        StartupCleanupMode,
+        LogDetailLevel,
+        LogRotatePolicy,
+        LoggingSettingsDto,
+        LogsQueryRequest,
+        LogsQueryResult,
+        LogsGroupBy,
+        LogsStatsRequest,
+        LogsStatsGroupDto,
+        LogsStatsResult,
+        LogsCleanupRequest,
+        LogsExportRequest,
         EventPayload,
         AppEvent,
         EventSubscriptionDto,

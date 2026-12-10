@@ -4,6 +4,7 @@ mod backup;
 mod confirmation;
 mod events;
 mod host;
+pub(crate) mod log_store;
 mod persistence;
 #[cfg(any(windows, target_os = "linux"))]
 mod recovery;

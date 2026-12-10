@@ -109,12 +109,12 @@ dist/windows-x64/
 └── data/ # 首次运行创建
     ├── state.pointer.json, snapshots/ …
     ├── webview/ # WebView2 用户数据目录（在获取 data/ 写锁后初始化）
-    └── logs/{runtime.log, access.jsonl, core-access.log}
+    └── logs/{runtime-1..3.log, access-1..3.jsonl, core-access.log}
 ```
 
 宿主优先使用 `cores/xray/v26.11.9/xray.exe`，不存在时回退到 `pcryoxy.exe` 同级的 `xray.exe`（旧布局与测试夹具）；geo 资产从核心所在目录加载。数据目录优先为 exe 同级 `data/`；该位置不可写时回退到系统应用数据目录。首次运行时若 `data/` 不存在或为空（无业务状态文件）、而系统应用数据目录已有应用状态，迁移采用严格白名单，仅复制 `state.pointer.json`、`state.vault`、`config.db`（及 `-wal`/`-shm`）、`vault/`、`snapshots/` 与 `import-tickets/`，显式排除 `EBWebView/` 等浏览器缓存及历史日志；迁移过程先写入 `data/.migrating-<随机>` 暂存目录，校验通过后原子落位并最后提交 `state.pointer.json`，任一步骤失败均清理暂存目录、不留半截状态，旧目录保留不删除。主窗口在获取 `data/` 写锁后于 `setup` 中创建，并将 WebView2 用户数据目录固定到 `data/webview/`（不再写入 `%LOCALAPPDATA%`）。若数据目录获取或迁移失败，程序弹窗提示后以非零退出码退出，不保留无状态的空窗口。
 
-运行时由宿主监听对外代理端口（主端口、启用的副端口和局域网端口），Xray 对应入站改绑到本机动态回环端口，宿主逐连接转发并记录全生命周期日志（发起进程、目标、命中出口、精确上下行字节、时长与状态）。内存保留最近 500 条供「连接明细」查询；`data/logs/access.jsonl` 经有界队列异步写入，超过 8 MiB 轮转为 `access.jsonl.1`，写盘失败只丢日志行而不阻塞转发。日志不记录代理认证凭据。SOCKS5 UDP ASSOCIATE 成功后，宿主改用自有 UDP 套接字中转数据报，按（关联，目标）各记一条 `udp` 明细，字节数为去掉 SOCKS5 UDP 头后的载荷，空闲 60 秒或控制连接关闭即结束；控制连接本身不单独成条。命中出口取自 Xray 实际路由结果：Xray 把访问日志追加写入 `data/logs/core-access.log`，宿主按自身回环源端口关联到对应连接，再把出站标签翻译为节点/策略组名称（`直连`、`拒绝`）；连接结束后 1 秒内未收到对应行则如实记为 `unknown`，不做推断。`core-access.log` 仅作中转：读完且超过 64 KiB 即原位清空，启动和停止时也会清空；其中可能短暂出现 SOCKS 认证用户名，但不含密码。
+运行时由宿主监听对外代理端口（主端口、启用的副端口和局域网端口），Xray 对应入站改绑到本机动态回环端口，宿主逐连接转发并记录全生命周期日志（发起进程、目标、命中出口、精确上下行字节、时长与状态）。内存保留最近 500 条供「连接明细」查询；`data/logs/access-1..3.jsonl` 经 1024 项有界队列异步写入，写盘失败只丢日志行而不阻塞转发。系统运行与访问日志各自使用 3 槽。单槽 10 MiB（10,485,760 字节）为软阈值，写完完整行严格超过后，下一条记录触发原子换槽。重启按槽头代次恢复，记录时间仍为 UTC，默认无启动过期清理。旧 `runtime.log` 独立迁移，访问日志先导入 `access.jsonl.1` 再导入 `access.jsonl`，全部目标核验后才清理源。日志不记录代理认证凭据。SOCKS5 UDP ASSOCIATE 成功后，宿主改用自有 UDP 套接字中转数据报，按（关联，目标）各记一条 `udp` 明细，字节数为去掉 SOCKS5 UDP 头后的载荷，空闲 60 秒或控制连接关闭即结束；控制连接本身不单独成条。命中出口取自 Xray 实际路由结果：Xray 把访问日志追加写入 `data/logs/core-access.log`，宿主按自身回环源端口关联到对应连接，再把出站标签翻译为节点/策略组名称（`直连`、`拒绝`）；连接结束后 1 秒内未收到对应行则如实记为 `unknown`，不做推断。`core-access.log` 仅作中转：读完且超过 64 KiB 即原位清空，启动和停止时也会清空；其中可能短暂出现 SOCKS 认证用户名，但不含密码。
 
 ## Android
 

@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,8 +22,6 @@ const POINTER_TEMP: &str = "state.pointer.pending";
 const SNAPSHOT_DIR: &str = "snapshots";
 const TICKET_DIR: &str = "import-tickets";
 const LOGS_DIR: &str = "logs";
-const RUNTIME_LOG_MAX_BYTES: u64 = 1024 * 1024;
-const RUNTIME_LOG_ENTRY_MAX_BYTES: usize = 512;
 
 #[cfg(test)]
 thread_local! {
@@ -35,62 +33,11 @@ pub(crate) fn fail_next_pointer_after_rename() {
     FAIL_POINTER_AFTER_RENAME.set(true);
 }
 
-pub fn append_runtime_log(
-    paths: &HostPaths,
+pub(crate) fn append_runtime_log(
+    store: &crate::log_store::LogStore,
     entry: &plugin_sdk::public_dto::RuntimeLogEntry,
 ) -> std::io::Result<()> {
-    let mut bytes = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
-    if bytes.len() + 1 > RUNTIME_LOG_ENTRY_MAX_BYTES {
-        return Err(std::io::Error::other("runtime log entry too large"));
-    }
-    bytes.push(b'\n');
-    let mut file = open_log_file(&paths.logs_dir(), "runtime.log")?;
-    file.try_lock().map_err(std::io::Error::other)?;
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_file() {
-        return Err(std::io::Error::other("invalid runtime log file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    if metadata.len().saturating_add(bytes.len() as u64) > RUNTIME_LOG_MAX_BYTES {
-        file.set_len(0)?;
-    }
-    file.seek(SeekFrom::End(0))?;
-    file.write_all(&bytes)
-}
-
-/// Opens (creating when missing) an append-only log file below `dir`,
-/// refusing symlinks and reparse points so a planted link cannot redirect
-/// writes outside the data directory.
-pub(crate) fn open_log_file(dir: &Path, name: &str) -> std::io::Result<File> {
-    fs::create_dir_all(dir)?;
-    let path = dir.join(name);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err(std::io::Error::other("invalid log file"));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut options = OpenOptions::new();
-    options.create(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0x0002_0000;
-        options.mode(0o600).custom_flags(O_NOFOLLOW);
-    }
-    options.open(path)
+    store.append_runtime(entry)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

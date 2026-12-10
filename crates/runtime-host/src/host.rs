@@ -600,6 +600,7 @@ pub struct RuntimeHost<C, S, B, K> {
     backup_imports: HashMap<String, StagedImport>,
     node_traffic: TrafficTracker,
     runtime_logs: VecDeque<RuntimeLogEntry>,
+    log_store: Arc<crate::log_store::LogStore>,
     log_file_failed: bool,
     subscription_schedule: HashMap<String, (u32, Instant)>,
     connection_relay: Option<Arc<ConnectionRelay>>,
@@ -1161,6 +1162,8 @@ where
         proxy: Arc<B>,
         confirmation: Arc<K>,
     ) -> Self {
+        let log_store = crate::log_store::LogStore::for_directory(config.paths.logs_dir());
+        let _ = log_store.prepare(crate::log_store::Stream::Runtime);
         Self {
             scheduler,
             store,
@@ -1188,6 +1191,7 @@ where
             backup_imports: HashMap::new(),
             node_traffic: TrafficTracker::default(),
             runtime_logs: VecDeque::new(),
+            log_store,
             log_file_failed: false,
             subscription_schedule: HashMap::new(),
             connection_relay: None,
@@ -1381,7 +1385,7 @@ where
             record,
         };
         if self.state.core_settings.log_to_file {
-            match append_runtime_log(&self.config.paths, &entry) {
+            match append_runtime_log(&self.log_store, &entry) {
                 Ok(()) => self.log_file_failed = false,
                 Err(_) if !self.log_file_failed => {
                     self.log_file_failed = true;
@@ -1945,6 +1949,16 @@ where
             Command::ConfirmationOpen => self.confirmation_open(request).await,
             Command::EventsOpen => self.events_open(request).await,
             Command::EventsClose => self.events_close(request).await,
+            Command::LogsQuery => self.unsupported(Command::LogsQuery, request).await,
+            Command::LogsStats => self.unsupported(Command::LogsStats, request).await,
+            Command::LoggingSettingsGet => {
+                self.unsupported(Command::LoggingSettingsGet, request).await
+            }
+            Command::LoggingSettingsSet => {
+                self.unsupported(Command::LoggingSettingsSet, request).await
+            }
+            Command::LogsCleanup => self.unsupported(Command::LogsCleanup, request).await,
+            Command::LogsExport => self.unsupported(Command::LogsExport, request).await,
         };
         let reply = match result {
             Ok(value) => value,
@@ -5198,6 +5212,9 @@ where
         request: &ConfirmationRequest,
     ) -> Result<(String, String, Vec<String>, [u8; 32]), ErrorCode> {
         let (title, summary, targets) = match request {
+            ConfirmationRequest::CleanupLogs { .. } | ConfirmationRequest::ExportLogs { .. } => {
+                return Err(ErrorCode::UnsupportedCapability);
+            }
             ConfirmationRequest::RemoveNodes { node_ids } => {
                 let targets = node_ids
                     .iter()
@@ -8798,6 +8815,10 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        host_in(confirm, root)
+    }
+
+    fn host_in(confirm: bool, root: PathBuf) -> TestHost {
         let config = HostConfig {
             paths: HostPaths::new(root),
             core_path: PathBuf::new(),
@@ -9533,10 +9554,82 @@ mod tests {
     }
 
     #[test]
+    fn log_commands_validate_envelopes_and_reject_unimplemented_actions() {
+        let mut host = host(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for command in [
+            Command::LogsQuery,
+            Command::LogsStats,
+            Command::LoggingSettingsGet,
+            Command::LoggingSettingsSet,
+            Command::LogsCleanup,
+            Command::LogsExport,
+        ] {
+            let valid = request(
+                command,
+                serde_json::json!({}),
+                command.requires_revision().then_some("1"),
+            );
+            let mut invalid = valid.clone();
+            invalid["apiVersion"] = 2.into();
+            invalid["requestId"] = valid["requestId"]
+                .as_str()
+                .unwrap()
+                .replacen("00000000", "10000000", 1)
+                .into();
+            let reply = runtime.block_on(host.dispatch(command, invalid));
+            assert_ne!(reply["error"]["code"], "unsupported_capability");
+            let reply = runtime.block_on(host.dispatch(command, valid));
+            assert_eq!(reply["error"]["code"], "unsupported_capability");
+        }
+        for payload in [
+            serde_json::json!({"action": "cleanup_logs", "mode": "all_previous"}),
+            serde_json::json!({"action": "export_logs"}),
+        ] {
+            let prepared =
+                host.prepare_confirmation(request(Command::ConfirmationOpen, payload, None));
+            let Err(reply) = prepared else {
+                panic!("unexpected confirmation")
+            };
+            assert_eq!(reply["error"]["code"], "unsupported_capability");
+        }
+        assert!(host.confirmations.is_empty());
+    }
+
+    #[test]
+    fn runtime_log_migrates_on_startup_when_file_logging_is_disabled() {
+        let root = host(true).config.paths.root;
+        let dir = HostPaths::new(&root).logs_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("runtime.log");
+        std::fs::write(
+            &legacy,
+            b"{\"timestamp\":\"old\",\"record\":{\"kind\":\"core_stopped\"}}\n",
+        )
+        .unwrap();
+        let host = host_in(true, root);
+        assert!(!host.state.core_settings.log_to_file);
+        assert!(!legacy.exists());
+        let slot = crate::log_store::first_slot(&dir, crate::log_store::Stream::Runtime);
+        let content = std::fs::read_to_string(slot).unwrap();
+        let mut lines = content.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(header["generation"], "1");
+        assert!(lines.next().unwrap().contains("core_stopped"));
+        assert!(lines.next().is_none());
+        std::fs::remove_dir_all(&host.config.paths.root).unwrap();
+    }
+
+    #[test]
     fn runtime_log_file_is_bounded_and_reports_write_failure() {
         let mut host = host(true);
         std::fs::create_dir_all(&host.config.paths.root).unwrap();
-        let path = host.config.paths.logs_dir().join("runtime.log");
+        let path = crate::log_store::first_slot(
+            &host.config.paths.logs_dir(),
+            crate::log_store::Stream::Runtime,
+        );
         host.state.core_settings.log_to_file = true;
         host.log(RuntimeLogRecord::SubscriptionSummary {
             imported_count: 2,
@@ -9545,12 +9638,6 @@ mod tests {
         let logged = std::fs::read_to_string(&path).unwrap();
         assert!(logged.contains("subscription_summary"));
         assert!(!logged.contains("fixture-secret"));
-
-        std::fs::write(&path, vec![b'x'; 1024 * 1024]).unwrap();
-        host.log(RuntimeLogRecord::CoreStopped);
-        let logged = std::fs::read_to_string(&path).unwrap();
-        assert!(logged.len() < 512);
-        assert!(logged.contains("core_stopped"));
 
         let locked = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         locked.lock().unwrap();

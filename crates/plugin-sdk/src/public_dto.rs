@@ -24,6 +24,7 @@ impl<'de> Deserialize<'de> for ApiVersion {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct True;
 pub struct False;
 
@@ -82,6 +83,7 @@ dto! {
 }
 dto! {
     #[serde(rename_all = "snake_case")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Platform { Windows, Android, Linux }
 }
 dto! {
@@ -117,6 +119,7 @@ dto! {
         SubscriptionRefresh, GroupsList, GroupUpsert, GroupRemove, RulesGet, RulesReplace, RoutingRulesetsGet, RoutingRulesetsSet, ActiveProxyTargetGet, ActiveProxyTargetSet,
         HealthSettingsSet, CoreSettingsGet, CoreSettingsSet, TunSettingsGet, TunSettingsSet, ProbeStart, RuntimeSet, RuntimeRestartCore, ConfigExportBackup, ConfigImportBackup, UpdatesCheck, UpdateApply, CoreRollback,
         OperationGet, OperationCancel, ConfirmationOpen, EventsOpen, EventsClose,
+        LogsQuery, LogsStats, LoggingSettingsGet, LoggingSettingsSet, LogsCleanup, LogsExport,
     }
 }
 dto! {
@@ -944,6 +947,8 @@ dto! {
         RollbackCore { version_id: Id },
         ExportBackupWithCredentials,
         ImportBackup,
+        CleanupLogs { mode: StartupCleanupMode },
+        ExportLogs { #[serde(default)] include_client_ip: bool },
     }
 }
 input! {
@@ -1083,6 +1088,255 @@ dto! {
     #[serde(rename_all = "camelCase")]
     pub struct ConnectionLogsSnapshotDto { pub enabled: bool, pub capacity: u32, pub items: Vec<ConnectionLogEntry> }
 }
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LogKind {
+        #[default]
+        Access,
+        NodeHealth,
+        RouteSwitch,
+        Runtime,
+        Storage,
+    }
+}
+
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LogStatus {
+        Success,
+        Failed,
+        Cancelled,
+        Unknown,
+    }
+}
+
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SourceAppKind {
+        WindowsProcess,
+        LinuxProcess,
+        LinuxUid,
+        Unknown,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SourceAppDto {
+        pub kind: SourceAppKind,
+        pub value: String,
+        pub label: Option<String>,
+        pub pid: Option<u32>,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RouteAttemptDto {
+        pub node_id: Option<Id>,
+        pub result: LogStatus,
+        pub error_code: Option<ErrorCode>,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AccessLogDto {
+        pub id: Id,
+        pub kind: LogKind,
+        pub time: String,
+        pub instance_id: Id,
+        pub platform: Platform,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pub client_ip: Option<String>,
+        pub source_app: Option<SourceAppDto>,
+        pub domain: Option<String>,
+        pub sni: Option<String>,
+        pub destination_ip: Option<String>,
+        pub port: Option<u16>,
+        pub protocol: Option<String>,
+        pub policy_group_id: Option<Id>,
+        pub policy_group_label: Option<String>,
+        pub selected_node_id: Option<Id>,
+        pub selected_node_label: Option<String>,
+        pub route_reason: Option<String>,
+        pub attempts: Vec<RouteAttemptDto>,
+        pub dns_ms: Option<f64>,
+        pub connect_ms: Option<f64>,
+        pub handshake_ms: Option<f64>,
+        pub ttfb_ms: Option<f64>,
+        pub duration_ms: Option<f64>,
+        pub upload_bytes: Option<U64>,
+        pub download_bytes: Option<U64>,
+        pub average_up_kbps: Option<f64>,
+        pub average_down_kbps: Option<f64>,
+        pub status: LogStatus,
+        pub error_code: Option<ErrorCode>,
+    }
+}
+
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum StartupCleanupMode {
+        #[default]
+        None,
+        AllPrevious,
+    }
+}
+
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LogDetailLevel {
+        #[default]
+        Metadata,
+        Diagnostic,
+    }
+}
+
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LogRotatePolicy {
+        #[default]
+        Size,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct LoggingSettingsDto {
+        pub enabled: bool,
+        /// Per-file soft threshold. `null` or omission on set restores 10 MiB.
+        pub max_file_bytes: Option<U64>,
+        /// Slots per stream. `null` or omission on set restores three slots.
+        pub slot_count: Option<u32>,
+        pub rotate_policy: LogRotatePolicy,
+        pub startup_cleanup_mode: StartupCleanupMode,
+        pub detail_level: LogDetailLevel,
+        #[cfg_attr(feature = "typescript", ts(type = "true"))]
+        pub redact_query: True,
+    }
+}
+
+impl Default for LoggingSettingsDto {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_file_bytes: Some("10485760".into()),
+            slot_count: Some(3),
+            rotate_policy: LogRotatePolicy::Size,
+            startup_cleanup_mode: StartupCleanupMode::None,
+            detail_level: LogDetailLevel::Metadata,
+            redact_query: True,
+        }
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LogsQueryRequest {
+        pub from: Option<String>,
+        pub to: Option<String>,
+        pub cursor: Option<String>,
+        pub limit: u32,
+        pub kind: Option<LogKind>,
+        pub source_app: Option<String>,
+        pub domain: Option<String>,
+        pub policy_group_id: Option<Id>,
+        pub node_id: Option<Id>,
+        pub status: Option<LogStatus>,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LogsQueryResult {
+        pub items: Vec<AccessLogDto>,
+        pub next_cursor: Option<String>,
+        pub scanned_records: U64,
+        pub dropped_records: U64,
+    }
+}
+
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LogsGroupBy {
+        App,
+        Domain,
+        PolicyGroup,
+        Node,
+        Status,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LogsStatsRequest {
+        pub from: Option<String>,
+        pub to: Option<String>,
+        pub group_by: LogsGroupBy,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LogsStatsGroupDto {
+        pub key: String,
+        pub records: U64,
+        pub bytes: U64,
+        pub latency_ms: Option<f64>,
+        pub average_kbps: Option<f64>,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LogsStatsResult {
+        pub total_records: U64,
+        pub total_upload_bytes: U64,
+        pub total_download_bytes: U64,
+        pub average_latency_ms: Option<f64>,
+        pub average_down_kbps: Option<f64>,
+        pub groups: Vec<LogsStatsGroupDto>,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LogsCleanupRequest {
+        pub mode: StartupCleanupMode,
+        pub confirmation_id: Id,
+    }
+}
+
+dto! {
+    #[derive(Clone, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LogsExportRequest {
+        pub query: LogsQueryRequest,
+        #[serde(default)]
+        pub include_client_ip: bool,
+        pub confirmation_id: Id,
+    }
+}
+
 dto! {
     #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
     pub enum EventPayload {
@@ -1286,6 +1540,12 @@ command_contracts! {
     ConfirmationOpenCommand: ConfirmationOpen => ConfirmationRequest, ConfirmationResponse;
     EventsOpenCommand: EventsOpen => Empty, EventSubscriptionDto;
     EventsCloseCommand: EventsClose => EventsCloseRequest, EventsCloseResponse;
+    LogsQueryCommand: LogsQuery => LogsQueryRequest, LogsQueryResult;
+    LogsStatsCommand: LogsStats => LogsStatsRequest, LogsStatsResult;
+    LoggingSettingsGetCommand: LoggingSettingsGet => Empty, LoggingSettingsDto;
+    LoggingSettingsSetCommand: LoggingSettingsSet => LoggingSettingsDto, Accepted;
+    LogsCleanupCommand: LogsCleanup => LogsCleanupRequest, Accepted;
+    LogsExportCommand: LogsExport => LogsExportRequest, Accepted;
 }
 
 pub enum ErrorField {
@@ -1348,7 +1608,7 @@ impl EventCursor {
 }
 
 impl Command {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 55] = [
         Self::AppSnapshot,
         Self::AppOpenDataDir,
         Self::RuntimeLogsSnapshot,
@@ -1398,6 +1658,12 @@ impl Command {
         Self::ConfirmationOpen,
         Self::EventsOpen,
         Self::EventsClose,
+        Self::LogsQuery,
+        Self::LogsStats,
+        Self::LoggingSettingsGet,
+        Self::LoggingSettingsSet,
+        Self::LogsCleanup,
+        Self::LogsExport,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1451,6 +1717,12 @@ impl Command {
             Self::ConfirmationOpen => "confirmation_open",
             Self::EventsOpen => "events_open",
             Self::EventsClose => "events_close",
+            Self::LogsQuery => "logs_query",
+            Self::LogsStats => "logs_stats",
+            Self::LoggingSettingsGet => "logging_settings_get",
+            Self::LoggingSettingsSet => "logging_settings_set",
+            Self::LogsCleanup => "logs_cleanup",
+            Self::LogsExport => "logs_export",
         }
     }
 
@@ -1482,6 +1754,9 @@ impl Command {
                 | Self::RuntimeRestartCore
                 | Self::ConfigExportBackup
                 | Self::ConfigImportBackup
+                | Self::LoggingSettingsSet
+                | Self::LogsCleanup
+                | Self::LogsExport
         )
     }
 
@@ -1505,6 +1780,9 @@ impl Command {
                 | Self::TunSettingsGet
                 | Self::UpdatesCheck
                 | Self::OperationGet
+                | Self::LogsQuery
+                | Self::LogsStats
+                | Self::LoggingSettingsGet
         )
     }
 }
@@ -1751,6 +2029,105 @@ mod tests {
                 assert!(generated.contains(&format!("  {name}: {{")));
             }
         }
+    }
+
+    #[test]
+    fn log_contract_defaults_and_revision_rules() {
+        use serde_json::{from_value, json, to_value};
+        assert_eq!(Command::ALL.len(), 55);
+        for command in [
+            Command::LogsQuery,
+            Command::LogsStats,
+            Command::LoggingSettingsGet,
+        ] {
+            assert!(command.is_query());
+            assert!(!command.requires_revision());
+        }
+        for command in [
+            Command::LoggingSettingsSet,
+            Command::LogsCleanup,
+            Command::LogsExport,
+        ] {
+            assert!(!command.is_query());
+            assert!(command.requires_revision());
+        }
+        let defaults = to_value(LoggingSettingsDto::default()).unwrap();
+        assert_eq!(defaults["maxFileBytes"], "10485760");
+        assert_eq!(defaults["slotCount"], 3);
+        assert_eq!(defaults["rotatePolicy"], "size");
+        assert_eq!(defaults["startupCleanupMode"], "none");
+        for old_key in ["retentionDays", "maxTotalBytes"] {
+            let mut outdated = defaults.clone();
+            outdated[old_key] = json!(3);
+            assert!(from_value::<LoggingSettingsDto>(outdated).is_err());
+        }
+        let mut null = defaults.clone();
+        null["maxFileBytes"] = json!(null);
+        null["slotCount"] = json!(null);
+        let null: LoggingSettingsDto = from_value(null).unwrap();
+        assert!(null.max_file_bytes.is_none() && null.slot_count.is_none());
+        assert_eq!(
+            to_value(from_value::<LoggingSettingsDto>(defaults.clone()).unwrap()).unwrap(),
+            defaults
+        );
+        let mut omitted = defaults.clone();
+        let fields = omitted.as_object_mut().unwrap();
+        fields.remove("maxFileBytes");
+        fields.remove("slotCount");
+        let omitted: LoggingSettingsDto = from_value(omitted).unwrap();
+        assert!(omitted.max_file_bytes.is_none() && omitted.slot_count.is_none());
+        let confirmation: ConfirmationRequest =
+            from_value(json!({"action": "export_logs"})).unwrap();
+        assert!(matches!(
+            confirmation,
+            ConfirmationRequest::ExportLogs {
+                include_client_ip: false
+            }
+        ));
+        let cleanup: ConfirmationRequest =
+            from_value(json!({"action": "cleanup_logs", "mode": "all_previous"})).unwrap();
+        assert_eq!(
+            to_value(cleanup).unwrap(),
+            json!({"action": "cleanup_logs", "mode": "all_previous"})
+        );
+        let export: LogsExportRequest =
+            from_value(json!({"query": {"limit": 1}, "confirmationId": "1"})).unwrap();
+        assert!(!export.include_client_ip);
+        assert!(from_value::<LogsQueryRequest>(json!({})).is_err());
+        assert!(from_value::<LogRotatePolicy>(json!("daily")).is_err());
+        assert!(from_value::<StartupCleanupMode>(json!("expired")).is_err());
+
+        fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(
+            fixture: serde_json::Value,
+        ) -> serde_json::Value {
+            let first =
+                serde_json::to_value(serde_json::from_value::<T>(fixture).unwrap()).unwrap();
+            let second =
+                serde_json::to_value(serde_json::from_value::<T>(first.clone()).unwrap()).unwrap();
+            assert_eq!(first, second);
+            first
+        }
+        let query = round_trip::<LogsQueryRequest>(
+            json!({"limit": 10, "kind": "access", "status": "failed"}),
+        );
+        round_trip::<LogsExportRequest>(json!({"query": query, "confirmationId": "1"}));
+        round_trip::<LogsCleanupRequest>(json!({"mode": "all_previous", "confirmationId": "2"}));
+        round_trip::<LogsStatsRequest>(json!({"groupBy": "app"}));
+        round_trip::<LogsStatsResult>(json!({
+            "totalRecords": "1", "totalUploadBytes": "2", "totalDownloadBytes": "3",
+            "groups": [{"key": "app", "records": "1", "bytes": "5"}]
+        }));
+        let logs = round_trip::<LogsQueryResult>(json!({
+            "items": [{
+                "id": "1", "kind": "access", "time": "2026-12-09T08:00:00Z",
+                "instanceId": "1", "platform": "windows", "status": "failed",
+                "sourceApp": {"kind": "windows_process", "value": "fixture", "pid": 42},
+                "attempts": [{"nodeId": "2", "result": "failed", "errorCode": "invalid_input"}]
+            }],
+            "scannedRecords": "1", "droppedRecords": "0"
+        }));
+        assert_eq!(logs["items"][0]["sourceApp"]["pid"], 42);
+        assert!(logs["items"][0].get("clientIp").is_none());
     }
 
     #[test]

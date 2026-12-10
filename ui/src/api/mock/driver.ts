@@ -166,6 +166,10 @@ function confirmationKey(req: ConfirmationRequest): string {
       return "export_backup_with_credentials";
     case "import_backup":
       return "import_backup";
+    case "cleanup_logs":
+      return `cleanup_logs:${req.mode}`;
+    case "export_logs":
+      return `export_logs:${req.includeClientIp}`;
   }
 }
 
@@ -1159,6 +1163,12 @@ export class MockDriver implements Driver {
       case "config_import_backup":
         return this.importBackup(request as Envelope<"config_import_backup">);
       case "app_open_data_dir":
+      case "logs_query":
+      case "logs_stats":
+      case "logging_settings_get":
+      case "logging_settings_set":
+      case "logs_cleanup":
+      case "logs_export":
         return this.err("unsupported_capability");
 
       case "import_submit": {
@@ -1809,6 +1819,9 @@ export class MockDriver implements Driver {
 
       case "confirmation_open": {
         const p = request.payload as ConfirmationRequest;
+        if (p.action === "cleanup_logs" || p.action === "export_logs") {
+          return this.err("unsupported_capability");
+        }
         const id = `cfm-${uuidV4().slice(0, 12)}`;
         this.confirmations.set(id, {
           id,
