@@ -1,6 +1,7 @@
 // Centralized SolidJS reactive store backed by ApiClient.
 // High-frequency events (traffic, node_health_batch) are batched via Solid `batch()`.
 // SecretInput strings NEVER enter this store.
+import { applyHealthBatch } from "./health-index";
 import { batch, createSignal } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { ApiClient, type ConfirmationPromptContext } from "../api/client";
@@ -285,13 +286,10 @@ function handleEvent(event: AppEvent): void {
 
     case "node_health_batch":
       batch(() => {
-        for (const item of payload.items) {
-          const idx = nodes.findIndex((n) => n.id === item.nodeId);
-          if (idx >= 0) {
-            setNodes(idx, "health", item.health);
-            setNodes(idx, "latencyMs", item.latencyMs);
-          }
-        }
+        applyHealthBatch(nodes, payload.items, (idx, item) => {
+          setNodes(idx, "health", item.health);
+          setNodes(idx, "latencyMs", item.latencyMs);
+        });
       });
       void refreshGroupsAfterHealth();
       break;
