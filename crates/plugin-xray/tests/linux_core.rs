@@ -1,16 +1,16 @@
-//! Linux gate tests for the pinned Xray core: the private stdout conversion
-//! channel, its deadline mechanism, and descriptor-bound execution with
-//! per-spawn re-verification.
+//! Linux gate tests for the pinned Xray core: the private fd-2 conversion
+//! channel, its deadline mechanism, and the sealed anonymous snapshot
+//! execution with per-spawn re-verification.
 //!
 //! Every real-core test is gated on `PC07_XRAY_BIN` naming the pinned core,
-//! exactly like `core_control.rs`; the bound tests live inside the crate so
-//! they compile under the Linux target check and stay unit-testable without
-//! a core that produces a 256 MiB conversion.
+//! exactly like `core_control.rs`; the mechanism tests (deadline, kill,
+//! write-failure) run against a controlled silent process so they prove
+//! the mechanism without a core.
 //!
-//! This whole file targets the Linux channel only; the Windows channel has
-//! its own coverage in `core_control.rs`.
+//! This whole file targets the Linux x86_64 channel only; the Windows
+//! channel has its own coverage in `core_control.rs`.
 
-#![cfg(not(windows))]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -23,6 +23,55 @@ use plugin_xray::supervisor::{VerifiedCore, convert_to_protobuf};
 
 fn core_binary() -> PathBuf {
     PathBuf::from(std::env::var("PC07_XRAY_BIN").expect("PC07_XRAY_BIN must name the pinned core"))
+}
+
+/// The first field rule of a router `TypedMessage`: inbound tags and the
+/// outbound tag the rule routes to. Local mirror of the official
+/// `xray.app.router.Config`/`RoutingRule` wire shape (field 2 = rules as
+/// repeated messages), kept test-side so the assertions check the
+/// requested rule content, not just router presence.
+#[derive(Clone, PartialEq, prost::Message)]
+struct FieldRule {
+    #[prost(string, repeated, tag = "8")]
+    inbound_tag: Vec<String>,
+    #[prost(string, tag = "9")]
+    outbound_tag: String,
+}
+
+fn first_router_rule(router: &plugin_xray::protocols::TypedMessage) -> Option<FieldRule> {
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    struct RouterConfig {
+        #[prost(message, repeated, tag = "2")]
+        rules: Vec<FieldRule>,
+    }
+    RouterConfig::decode(router.value.as_slice())
+        .ok()?
+        .rules
+        .into_iter()
+        .next()
+}
+
+/// Builds the structured 4000-node payload: `outbounds` is a real JSON
+/// array of objects (G: the old `format!` string lacked the enclosing
+/// array, producing invalid JSON that failed to parse at 1:54). The
+/// array length is checked before serialization, and the serialized
+/// document is parsed back to prove it is valid JSON.
+fn huge_outbounds_payload() -> String {
+    let outbounds: Vec<_> = (0..4000)
+        .map(|i| serde_json::json!({"tag": format!("pool/t/{i}"), "protocol": "freedom"}))
+        .collect();
+    assert_eq!(outbounds.len(), 4000, "the payload must have 4000 nodes");
+    let document = serde_json::json!({ "outbounds": outbounds });
+    let text = document.to_string();
+    let reparsed: serde_json::Value =
+        serde_json::from_str(&text).expect("the huge payload is valid JSON");
+    assert_eq!(
+        reparsed["outbounds"].as_array().expect("an array").len(),
+        4000,
+        "the payload round-trips with 4000 nodes"
+    );
+    text
 }
 
 /// `CoreError` carries no `Debug`; name the variants for assertion messages.
@@ -40,26 +89,24 @@ fn error_name(error: CoreError) -> &'static str {
     }
 }
 
-/// The deadline mechanism must fire while the child is silent: the
-/// coordinator's `recv_timeout` is not blocked by the silent reader, and the
-/// whole call returns `Unavailable` near the deadline (G's 434 ms failure
-/// mode on a 40 ms budget must be impossible here).
+/// The deadline mechanism must fire while the core is converting a huge
+/// payload: the coordinator's `recv_timeout` is not blocked by the busy
+/// reader, and the whole call returns `Unavailable` near the deadline.
+/// The mechanism itself (silent child, controlled process, G's 603 ms
+/// failure mode) is covered by the unit tests inside `supervisor.rs`
+/// against `/bin/sh` sleepers; this test proves it against the real
+/// core's own conversion load.
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn a_silent_core_is_deadlined_without_blocking_on_read() {
     let core = VerifiedCore::verify(&core_binary(), None)
         .unwrap_or_else(|_| panic!("core verification failed"));
-    // A 4000-node payload keeps the core converting far past the deadline;
-    // its output never completes, so the deadline must still fire.
-    let huge = format!(
-        "{{\"outbounds\":{}}}",
-        (0..4000)
-            .map(|i| format!("{{\"tag\":\"pool/t/{i}\",\"protocol\":\"freedom\"}}"))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    // A 4000-node payload keeps the core converting far past the
+    // deadline; its output never completes, so the deadline must fire.
+    let huge = huge_outbounds_payload();
+    let budget = Duration::from_millis(500);
     let started = Instant::now();
-    let result = convert_to_protobuf(&core, huge.as_bytes(), Duration::from_millis(500));
+    let result = convert_to_protobuf(&core, huge.as_bytes(), budget);
     let elapsed = started.elapsed();
     match result {
         Err(CoreError::Unavailable) => {}
@@ -68,9 +115,12 @@ fn a_silent_core_is_deadlined_without_blocking_on_read() {
             other.map(|_| "Ok").unwrap_or_else(error_name)
         ),
     }
+    // The call must return near the deadline, not near the natural exit
+    // of the conversion: 2x the budget is the generous outer bound
+    // (G: 500 ms budget must not take ~10 s).
     assert!(
-        elapsed < Duration::from_secs(10),
-        "deadline took {elapsed:?} to fire; the coordinator blocked on I/O"
+        elapsed < budget * 2,
+        "deadline took {elapsed:?} to fire on a {budget:?} budget; the coordinator blocked on I/O"
     );
 }
 
@@ -157,8 +207,9 @@ fn conversion_semantics_for_the_four_request_classes() {
     }
     assert!(parsed.router.is_none(), "no routing was requested");
 
-    // Class 3: routing only. No outbounds are added; the router message is
-    // present and typed.
+    // Class 3: routing only. No outbounds are added; the router message
+    // is present, typed, and carries the REQUESTED rule — not just any
+    // router (G: rule content must be checked, not router presence).
     let routing_only = serde_json::json!({
         "routing": {"rules": [
             {"type": "field", "inboundTag": ["user-socks"], "outboundTag": "sys/reject"}
@@ -179,8 +230,12 @@ fn conversion_semantics_for_the_four_request_classes() {
     );
     let router = parsed.router.as_ref().unwrap();
     assert_eq!(router.r#type, "xray.app.router.Config");
+    let rule = first_router_rule(router).expect("the requested rule is present");
+    assert_eq!(rule.inbound_tag, &["user-socks".to_string()]);
+    assert_eq!(rule.outbound_tag, "sys/reject");
 
-    // Class 4: both. Tags round-trip AND the router is present.
+    // Class 4: both. Tags round-trip AND the router carries the
+    // requested rule.
     let both = serde_json::json!({
         "outbounds": [
             {"tag": "pool/2/7/1", "protocol": "freedom"}
@@ -202,7 +257,10 @@ fn conversion_semantics_for_the_four_request_classes() {
             .map(|o| o.tag().to_owned())
             .collect::<Vec<_>>()
     );
-    assert!(parsed.router.is_some(), "the requested routing is missing");
+    let router = parsed.router.as_ref().expect("the router is present");
+    let rule = first_router_rule(router).expect("the requested rule is present");
+    assert_eq!(rule.inbound_tag, &["user-socks".to_string()]);
+    assert_eq!(rule.outbound_tag, "sys/reject");
 
     // Truncation: a valid product cut in half must be refused by the parser,
     // not silently accepted (parse success alone proves nothing).
@@ -307,13 +365,17 @@ fn concurrent_conversions_stay_intact() {
     }
 }
 
-/// B5: the descriptor-bound execution path and its refusal matrix. The held
-/// descriptor is executed through /proc/self/fd; a path swap cannot redirect
-/// it, and an in-place rewrite of the verified inode is caught by the
-/// pre-spawn full re-hash and refused (Unavailable), never executed.
+/// B5: the sealed anonymous snapshot and its refusal matrix. `verify`
+/// copies the pinned bytes into a private anonymous inode; the children
+/// execute that inode through /proc/self/fd. Swapping or damaging the
+/// *original* path afterwards cannot touch the executed bytes at all
+/// (they live in the snapshot); an in-place rewrite of the snapshot is
+/// impossible to name (no path) and refused by the pre-spawn re-hash
+/// even if some fd trick attempted it; a damaged original is refused at
+/// the next `verify`.
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
-fn descriptor_execution_survives_replacement_and_refuses_rewrites() {
+fn sealed_snapshot_execution_survives_replacement_and_refuses_rewrites() {
     let directory = std::env::temp_dir().join(format!("pc08a-fd-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let working = directory.join("xray-working");
@@ -323,16 +385,18 @@ fn descriptor_execution_survives_replacement_and_refuses_rewrites() {
     })
     .to_string();
 
-    // 1. A verifying copy in a writable location: verify, convert.
+    // 1. A verifying copy in a writable location: verify (snapshot taken,
+    //    sealed, anonymous), convert.
     let core =
         VerifiedCore::verify(&working, None).unwrap_or_else(|_| panic!("core verification failed"));
     let product = convert_to_protobuf(&core, request.as_bytes(), Duration::from_secs(30))
         .unwrap_or_else(|_| panic!("first conversion failed"));
     assert!(!product.is_empty());
 
-    // 2. Path swap: unlink the working path and write garbage there. The
-    // descriptor still refers to the verified inode; the pre-spawn re-hash
-    // still matches, so conversion keeps working through /proc/self/fd.
+    // 2. Path swap on the ORIGINAL: unlink the working path and write
+    //    garbage there. The sealed snapshot is unaffected (it is an
+    //    anonymous inode, not the original), so conversion keeps
+    //    working through /proc/self/fd.
     let swapped = directory.join("xray-swapped");
     std::fs::rename(&working, &swapped).unwrap();
     std::fs::write(&working, b"garbage that replaced the path").unwrap();
@@ -340,35 +404,30 @@ fn descriptor_execution_survives_replacement_and_refuses_rewrites() {
         .unwrap_or_else(|_| panic!("conversion after path swap failed"));
     assert!(!product.is_empty());
 
-    // 3. Defense layers on in-place rewrites of the verified inode:
-    //    (a) while the kernel is executing the file, any write to that
-    //        inode is refused by the kernel itself (ETXTBSY);
-    //    (b) outside that window, a successful in-place rewrite is caught
-    //        by the pre-spawn full re-hash: the next conversion is refused
-    //        (Unavailable), never garbage execution.
+    // 3. In-place rewrite of the ORIGINAL inode: the snapshot already
+    //    holds the verified bytes, so this attack is moot for execution;
+    //    the write itself may even be refused while children execute the
+    //    snapshot (ETXTBSY on the anonymous inode, defense (a)) or
+    //    succeed on the detached original (harmless). Either way the
+    //    next conversion through the same core must still succeed: the
+    //    re-hash hashes the snapshot, not the original.
     let rewrite = std::fs::OpenOptions::new().write(true).open(&swapped);
     match rewrite {
-        // The kernel refused the write on the live executable: defense (a).
-        Err(error) if error.raw_os_error() == Some(26) => {}
-        // The kernel allowed opening (the child is gone): the rewrite now
-        // changes the digest, so the re-hash must refuse the next spawn.
         Ok(mut rewriter) => {
-            rewriter.write_all(&[0u8; 16]).unwrap();
-            let result = convert_to_protobuf(&core, request.as_bytes(), Duration::from_secs(30));
-            match result {
-                Err(CoreError::Unavailable) => {}
-                Err(other) => {
-                    panic!(
-                        "in-place rewrite must be refused, got {}",
-                        error_name(other)
-                    )
-                }
-                Ok(_) => panic!("in-place rewrite was executed"),
-            }
+            let _ = rewriter.write_all(&[0u8; 16]);
+        }
+        Err(error) if error.raw_os_error() == Some(26) => {
+            // ETXTBSY: only reachable if some child still executes the
+            // same inode; harmless either way.
         }
         Err(other) => panic!("unexpected open error: {other}"),
     }
-    // A freshly damaged copy is also refused at verification time.
+    let product = convert_to_protobuf(&core, request.as_bytes(), Duration::from_secs(30))
+        .unwrap_or_else(|_| panic!("conversion after original rewrite failed"));
+    assert!(!product.is_empty());
+
+    // 4. A freshly damaged original is refused at the NEXT verify: no
+    //    new sealed snapshot can be taken from it.
     let damaged = directory.join("xray-damaged");
     std::fs::copy(&swapped, &damaged).unwrap();
     {
@@ -381,13 +440,13 @@ fn descriptor_execution_survives_replacement_and_refuses_rewrites() {
     match VerifiedCore::verify(&damaged, None) {
         Err(CoreError::VerificationFailed) => {}
         Err(other) => panic!(
-            "damaged copy must fail verification, got {}",
+            "damaged original must fail verification, got {}",
             error_name(other)
         ),
-        Ok(_) => panic!("damaged copy passed verification"),
+        Ok(_) => panic!("damaged original passed verification"),
     }
 
-    // 4. Cleanup.
+    // 5. Cleanup.
     let _ = std::fs::remove_dir_all(&directory);
 }
 
@@ -395,10 +454,11 @@ fn descriptor_execution_survives_replacement_and_refuses_rewrites() {
 /// `supervisor.rs` as unit tests: `MAX_OUTPUT` and `drain_capped` are
 /// private to the crate and stay that way.
 ///
-/// The remaining G-listed guarantees are covered where they live:
-/// - SIGPIPE self-kill with no residue: the 4000-node payload above with an
-///   early-closed reader; the exit-status gate maps it to InvalidConfig.
-/// - The Windows regression: `core_control.rs` on the Windows host.
+/// The Windows regression: `core_control.rs` on the Windows host.
+///
+/// SIGPIPE proof chain (G: prove the child entered the product-writing
+/// phase, that the reader was closed deliberately and after writing
+/// started, the true exit reason, and the reaping):
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn sigpipe_after_early_reader_close_leaves_no_residue() {
@@ -406,18 +466,9 @@ fn sigpipe_after_early_reader_close_leaves_no_residue() {
 
     let core = VerifiedCore::verify(&core_binary(), None)
         .unwrap_or_else(|_| panic!("core verification failed"));
-    let huge = format!(
-        "{{\"outbounds\":{}}}",
-        (0..4000)
-            .map(|i| format!("{{\"tag\":\"pool/t/{i}\",\"protocol\":\"freedom\"}}"))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    let huge = huge_outbounds_payload();
 
-    // Drive the converter with the product pipe held by nobody but us, then
-    // drop the read end before the child finishes writing: the Go runtime
-    // self-kills on SIGPIPE. The exit-status gate must map the result to an
-    // error, not hang, and no xray process may remain.
+    // Drive the converter with the product pipe held by nobody but us.
     let mut command =
         Command::new(std::fs::canonicalize(core_binary()).unwrap_or_else(|_| core_binary()));
     command
@@ -428,17 +479,51 @@ fn sigpipe_after_early_reader_close_leaves_no_residue() {
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(huge.as_bytes()).unwrap();
-    drop(stdin);
-    // Read a little from the product pipe, then close it early.
+    // Step 1 — the write phase is entered: the child is already writing
+    // the protobuf product into its fd 2. Reading a non-empty byte
+    // proves the product stream started (before this evidence the pipe
+    // could have been closed in a phase where nothing was written).
     let mut stderr = child.stderr.take().unwrap();
-    let mut buffer = [0u8; 4096];
-    let _ = stderr.read(&mut buffer);
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let entered_write_phase = loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break false, // EOF before any byte: never wrote.
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if !buffer.is_empty() {
+                    break true;
+                }
+            }
+            Err(_) => break false,
+        }
+    };
+    assert!(
+        entered_write_phase,
+        "the converter must enter the product-writing phase before the close"
+    );
+    // Step 2 — the deliberate close, in order: after the write phase is
+    // proven, we (the only reader) drop the read end. The next write to
+    // the broken pipe raises SIGPIPE.
     drop(stderr);
+    // Step 3 — the exit reason and the reaping: the Go runtime dies from
+    // SIGPIPE on a broken fd 2 (signal 13); the wait proves the child is
+    // reaped and not left as a zombie.
     let status = child.wait().unwrap();
     assert!(!status.success(), "a broken pipe must not report success");
-    // No residue: the child is reaped (wait returned above), and a fresh
-    // small conversion through the same VerifiedCore (pre-spawn re-hash
-    // included) still works: the casualty left nothing behind.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let signal = status.signal();
+        assert!(
+            signal == Some(13),
+            "the converter must die from SIGPIPE (13), got signal {signal:?} / code {:?}",
+            status.code()
+        );
+    }
+    // Step 4 — no residue: a fresh small conversion through the same
+    // VerifiedCore (pre-spawn re-hash included) still works; the
+    // casualty left nothing behind.
     let small = serde_json::json!({
         "outbounds": [{"tag": "pool/after/1", "protocol": "freedom"}]
     })
@@ -446,5 +531,4 @@ fn sigpipe_after_early_reader_close_leaves_no_residue() {
     let product = convert_to_protobuf(&core, small.as_bytes(), Duration::from_secs(60))
         .unwrap_or_else(|error| panic!("second conversion failed: {}", error_name(error)));
     assert!(ConvertedConfig::parse(&product).is_ok());
-    let _ = buffer;
 }

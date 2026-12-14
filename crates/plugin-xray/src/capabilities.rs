@@ -29,13 +29,37 @@ pub const ROUTING_RELOAD: &str = "routing_reload";
 
 /// Changing outbounds or rules in a running core needs the core's own
 /// JSON-to-protobuf conversion. On Windows the private return channel is a
-/// single-instance named pipe with a user-only DACL; on Linux the core's
-/// own `-o /proc/self/fd/2` mode delivers the protobuf through a private
-/// stderr pipe while the core's notices and log lines go to a discarded
-/// stdout. Both channels are private to the adapter, so both platforms
-/// report the capability; other platforms stay without it until their
-/// private channel is designed and pinned by their own card.
-pub const HOT_CONVERSION: bool = cfg!(windows) || cfg!(target_os = "linux");
+/// single-instance named pipe with a user-only DACL; on Linux x86_64 the
+/// core's own `-o /proc/self/fd/2` mode delivers the protobuf through a
+/// private stderr pipe while the core's notices and log lines go to a
+/// discarded stdout. Both channels are private to the adapter. All other
+/// targets keep the pre-card behavior: no hot conversion, and the Linux
+/// arm stays off until `contracts/core-lock.json` carries a signed
+/// executable pin for it (B1 lock approval) — the supervisor's `verify`
+/// already refuses without one, so the capability gate matches the
+/// verification gate.
+pub const HOT_CONVERSION: bool =
+    cfg!(windows) || cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+/// Whether the hot-conversion features may be reported **right now**.
+///
+/// The platform arm (`HOT_CONVERSION`) is compiled in for Linux x86_64,
+/// but the capability stays **off at runtime** until
+/// `contracts/core-lock.json` carries a signed executable pin for the
+/// Linux asset (the B1 lock approval). The supervisor's `verify` refuses
+/// any core without that pin, so the reported capability must match the
+/// verification gate or the host would advertise routing reloads that
+/// every actual conversion then fails.
+fn hot_conversion_available() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        crate::supervisor::linux_executable_pin_present()
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        HOT_CONVERSION
+    }
+}
 
 pub struct Capabilities {
     pub core_version: String,
@@ -48,7 +72,7 @@ pub struct Capabilities {
 pub fn capabilities() -> Capabilities {
     let (core_version, core_commit) = pinned_upstream().unwrap_or_default();
     let mut features = vec![SUPERVISED_PROCESS, RESTART_REPLAY, TRAFFIC_STATS];
-    if HOT_CONVERSION {
+    if hot_conversion_available() {
         features.extend([BALANCER_OVERRIDE, OUTBOUND_SYNC, ROUTING_RELOAD]);
     }
     Capabilities {

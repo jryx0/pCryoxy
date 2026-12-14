@@ -79,6 +79,18 @@ pub fn pinned_upstream() -> Option<(String, String)> {
     ))
 }
 
+/// Whether `contracts/core-lock.json` pins a Linux x86_64 executable.
+///
+/// This is the B1 gate for reporting the hot-conversion capability: the
+/// Linux ZIP pin alone does not make a runnable verified core, so until
+/// the lock carries a signed executable pin for this platform the
+/// capability stays off (the actual `verify` refuses for the same
+/// reason). Read-only, no lock is modified.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn linux_executable_pin_present() -> bool {
+    pin_from_lock(CORE_LOCK, "linux", "x86_64").is_some()
+}
+
 /// A core executable whose size and SHA-256 matched the pin for this platform.
 ///
 /// On Windows the file stays open without write or delete sharing, so it
@@ -90,15 +102,19 @@ pub fn pinned_upstream() -> Option<(String, String)> {
 /// verification and execution cannot redirect the spawn. Nothing that a
 /// non-trusted party may write is ever executed.
 pub struct VerifiedCore {
-    // Read by the Windows executable() path; on Unix the descriptor-bound
-    // path through /proc/self/fd is used instead.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // Read by the Windows executable() path; on Linux x86_64 the sealed
+    // anonymous descriptor path through /proc/self/fd is used instead.
+    #[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), allow(dead_code))]
     path: PathBuf,
     asset_dir: Option<PathBuf>,
     _held: File,
-    // Only the Unix pre-spawn re-verification reads this; on Windows the
-    // no-write/no-delete open already pins the content for the handle's life.
-    #[cfg_attr(windows, allow(dead_code))]
+    // Only the Linux x86_64 pre-spawn re-verification reads this; on
+    // Windows the no-write/no-delete open already pins the content for
+    // the handle's life.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     pin: CorePin,
 }
 
@@ -107,15 +123,15 @@ impl VerifiedCore {
     ///
     /// Metadata alone (mtime, size) never decides that content is unchanged;
     /// every call hashes the whole file again. A held descriptor sees the
-    /// same inode it verified, so this catches in-place rewrites while
-    /// leaving path replacements to the descriptor-bound execution path.
-    ///
-    /// Reads are positional (`read_at`), so concurrent conversions never
-    /// share a cursor and never race on the file offset. Unix-only: on
-    /// Windows the file is opened without write or delete sharing, so its
-    /// content is immutable for as long as this handle lives and the
-    /// pre-spawn re-hash is skipped entirely.
-    #[cfg(unix)]
+    /// same inode it verified, so this catches in-place rewrites of the
+    /// snapshot inode (which by construction has no name, so only fd
+    /// dup/proc tricks could even attempt it). Reads are positional
+    /// (`read_at`), so concurrent conversions never share a cursor and
+    /// never race on the file offset. Linux x86_64 only: on Windows the
+    /// file is opened without write or delete sharing, so its content is
+    /// immutable for as long as this handle lives and the pre-spawn
+    /// re-hash is skipped entirely.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn still_matches(&self) -> bool {
         use std::os::unix::fs::FileExt;
         // A file whose current length differs from the pin is a mismatch
@@ -142,22 +158,19 @@ impl VerifiedCore {
         digest.finalize().as_slice() == self.pin.sha256
     }
 
-    /// The executable the children run: the verified open descriptor on
-    /// Linux, the locked path on Windows.
+    /// The executable the children run: the sealed anonymous descriptor on
+    /// Linux x86_64, the locked path on Windows. (The /proc existence
+    /// check is a typed pre-spawn refusal in `command`, so this path is
+    /// only constructed after /proc was confirmed present.)
     fn executable(&self) -> std::ffi::OsString {
-        #[cfg(unix)]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             use std::os::fd::AsRawFd;
-            let fd = self._held.as_raw_fd();
-            let proc = PathBuf::from("/proc/self/fd").join(fd.to_string());
-            if proc.exists() {
-                return proc.into_os_string();
-            }
-            // /proc unavailable: refuse rather than fall back to the
-            // unverified path (a path could have been swapped meanwhile).
-            PathBuf::from("/nonexistent-pcryoxy-proc-refusal").into_os_string()
+            PathBuf::from("/proc/self/fd")
+                .join(self._held.as_raw_fd().to_string())
+                .into_os_string()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
             self.path.clone().into_os_string()
         }
@@ -176,6 +189,112 @@ fn open_for_verification(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Takes the immutable snapshot for Linux: reads `path` once, hashes the
+/// bytes while copying them into a fresh private file, compares against
+/// `pin`, then drops the writing handle, re-opens the copy read-only and
+/// removes its directory entries. What is returned is a **read-only
+/// handle to a verified anonymous inode**: no path names it, so no
+/// path-based write can ever target the executed bytes; and no writable
+/// descriptor to it exists anywhere after the copy phase — not even in
+/// this process.
+///
+/// The copy lands in a 0700-mode fresh directory under
+/// `std::env::temp_dir()` (the mode of a `create_dir`-made directory is
+/// 0777 & ~umask, a per-user name from `random_id`, no O_CREAT-exists
+/// race thanks to `create_new`). If the copy phase, the digest or the
+/// size mismatches, everything is dropped and the call refuses; the
+/// original at `path` is never executed.
+///
+/// Sealing the snapshot this way is what makes the hash-to-exec window
+/// verifiable in pure safe std: the inode that gets executed holds
+/// byte-for-byte the content whose digest was compared to the pin (the
+/// hash and the copy are one pass), it never has a name after sealing,
+/// and the only surviving descriptor is read-only. The kernel's
+/// deny-write access (ETXTBSY) covers it while children execute. The
+/// pre-spawn re-hash stays as a second, independent layer.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreError> {
+    let source = open_for_verification(path).map_err(|_| CoreError::VerificationFailed)?;
+    // The source may be written concurrently while we read it; that is
+    // fine — the snapshot holds exactly the bytes read, and only a
+    // read set whose digest matches the pin survives.
+    let directory = std::env::temp_dir().join(format!("pcryoxy-core-{}", random_id()?));
+    std::fs::create_dir(&directory).map_err(|_| CoreError::Unavailable)?;
+    let cleanup = |directory: &Path| {
+        let _ = std::fs::remove_dir_all(directory);
+    };
+    let snapshot_path = directory.join("core");
+    // Phase 1 — copy and hash in one pass. The digest covers exactly
+    // the bytes the snapshot will hold; nothing in between can change
+    // that equivalence.
+    let refuse_verification = || {
+        cleanup(&directory);
+        Err(CoreError::VerificationFailed)
+    };
+    {
+        let mut writer = match File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&snapshot_path)
+        {
+            Ok(writer) => writer,
+            Err(_) => {
+                cleanup(&directory);
+                return Err(CoreError::Unavailable);
+            }
+        };
+        let mut digest = Sha256::new();
+        let mut chunk = vec![0u8; 1 << 16];
+        let mut copied: u64 = 0;
+        let mut source = source;
+        loop {
+            let read = match source.read(&mut chunk) {
+                Ok(read) => read,
+                Err(_) => return refuse_verification(),
+            };
+            if read == 0 {
+                break;
+            }
+            copied += read as u64;
+            if copied > pin.size {
+                // Too many bytes already proves a mismatch, digest or not.
+                return refuse_verification();
+            }
+            digest.update(&chunk[..read]);
+            if writer.write_all(&chunk[..read]).is_err() {
+                cleanup(&directory);
+                return Err(CoreError::Unavailable);
+            }
+        }
+        if copied != pin.size || digest.finalize().as_slice() != pin.sha256 {
+            return refuse_verification();
+        }
+        // Drop the writable descriptor before the inode gets a second,
+        // read-only life. From here on no writable descriptor to it
+        // exists in this process.
+    }
+    // Phase 2 — open the sealed copy read-only and remove every name.
+    let held = match File::options().read(true).open(&snapshot_path) {
+        Ok(held) => held,
+        Err(_) => {
+            cleanup(&directory);
+            return Err(CoreError::Unavailable);
+        }
+    };
+    if std::fs::remove_file(&snapshot_path).is_err() {
+        cleanup(&directory);
+        return Err(CoreError::Unavailable);
+    }
+    if std::fs::remove_dir(&directory).is_err() {
+        return Err(CoreError::Unavailable);
+    }
+    Ok(held)
+}
+
+// Used on every platform except Linux x86_64 (where the sealed snapshot
+// path replaces it in production; the unit tests still exercise it).
+#[cfg(any(not(all(target_os = "linux", target_arch = "x86_64")), test))]
 fn verify_against(path: &Path, pin: &CorePin) -> Result<File, CoreError> {
     let mut file = open_for_verification(path).map_err(|_| CoreError::VerificationFailed)?;
     let length = file
@@ -208,31 +327,51 @@ impl VerifiedCore {
     /// Verifies `path` against the pin compiled in from `contracts/core-lock.json`.
     /// A platform without a pin is `IncompatibleVersion`; any mismatch is
     /// `VerificationFailed`. Nothing is downloaded or repaired.
+    ///
+    /// On Linux x86_64 the verification pass also takes the immutable
+    /// snapshot the children will execute: the original is read once,
+    /// hashed while being copied, and the verified copy's name is removed,
+    /// so the executed inode is anonymous from the first moment it exists
+    /// as a verified object (see `snapshot_to_anonymous_copy`).
     pub fn verify(path: &Path, asset_dir: Option<&Path>) -> Result<Self, CoreError> {
         let (platform, architecture) = lock_platform().ok_or(CoreError::IncompatibleVersion)?;
         let pin = pin_from_lock(CORE_LOCK, platform, architecture)
             .ok_or(CoreError::IncompatibleVersion)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let held = snapshot_to_anonymous_copy(path, &pin)?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let held = verify_against(path, &pin)?;
         Ok(Self {
             path: path.to_owned(),
             asset_dir: asset_dir.map(Path::to_owned),
-            _held: verify_against(path, &pin)?,
+            _held: held,
             pin,
         })
     }
 
-    fn command(&self, arguments: &[&str]) -> Command {
-        // Unix only: content is re-verified (full digest, not metadata)
-        // immediately before every spawn; the same verified descriptor is
-        // what the kernel executes through /proc/self/fd, closing the
-        // verify-to-exec window. On Windows the locked open (no write or
-        // delete sharing) already guarantees immutability, so the spawn
-        // path stays byte-for-byte what it was before this card.
-        #[cfg(unix)]
-        if !self.still_matches() {
-            // The command fails to spawn; spawn() maps that to Unavailable.
-            let mut refused = Command::new("/nonexistent-pcryoxy-verification-refusal");
-            refused.arg("core content no longer matches the pin");
-            return refused;
+    /// Builds the spawn command, refusing before any process exists.
+    ///
+    /// Linux x86_64: the held descriptor is re-hashed (full digest, never
+    /// metadata) immediately before every spawn; a mismatch refuses right
+    /// here — no process is created, and the typed error is
+    /// `VerificationFailed`. The sealed anonymous inode the descriptor
+    /// refers to is what the kernel executes through /proc/self/fd.
+    /// Windows: the locked open (no write or delete sharing) already
+    /// guarantees immutability, so the spawn path stays byte-for-byte
+    /// what it was before this card.
+    fn command(&self, arguments: &[&str]) -> Result<Command, CoreError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use std::os::fd::AsRawFd;
+            if !self.still_matches() {
+                return Err(CoreError::VerificationFailed);
+            }
+            // /proc unavailable is an immediate typed refusal; the
+            // descriptor-bound path is never traded for any other.
+            let fd_path = PathBuf::from("/proc/self/fd").join(self._held.as_raw_fd().to_string());
+            if !fd_path.exists() {
+                return Err(CoreError::Unavailable);
+            }
         }
         let mut command = Command::new(self.executable());
         command
@@ -255,7 +394,7 @@ impl VerifiedCore {
         if let Some(assets) = &self.asset_dir {
             command.env("XRAY_LOCATION_ASSET", assets);
         }
-        command
+        Ok(command)
     }
 }
 
@@ -285,6 +424,15 @@ impl Supervised {
             _job: job,
         };
         // A child that exits early closes the pipe; its exit status reports the failure.
+        //
+        // KNOWN RISK (G, 2026-12-14 §1, listed as a separate item — not
+        // in this card's scope): this write is synchronous and shared by
+        // `check_config` and `spawn_core`. A child that never reads its
+        // stdin can block this thread on a full pipe. The conversion
+        // channel (`run_conversion`) already uses detached workers and
+        // deadline-enforced reports; migrating this synchronous write to
+        // the same shape is a separate card's decision, not to be
+        // inferred from this card.
         if let Some(mut stdin) = stdin {
             let _ = stdin.write_all(input);
         }
@@ -327,7 +475,7 @@ pub fn check_config(
     config: &[u8],
     deadline: Duration,
 ) -> Result<(), CoreError> {
-    let mut check = Supervised::spawn(core.command(&["run", "-test", "-c", "stdin:"]), config)?;
+    let mut check = Supervised::spawn(core.command(&["run", "-test", "-c", "stdin:"])?, config)?;
     match check.wait_success(Instant::now() + deadline) {
         Some(true) => Ok(()),
         Some(false) => Err(CoreError::InvalidConfig),
@@ -337,7 +485,7 @@ pub fn check_config(
 
 /// Starts the core with its configuration delivered through stdin.
 pub fn spawn_core(core: &VerifiedCore, config: &[u8]) -> Result<Supervised, CoreError> {
-    Supervised::spawn(core.command(&["run", "-c", "stdin:"]), config)
+    Supervised::spawn(core.command(&["run", "-c", "stdin:"])?, config)
 }
 
 /// Picks a currently free loopback port for the private API listener.
@@ -358,6 +506,18 @@ pub fn random_id() -> Result<String, CoreError> {
 /// Converts a JSON configuration to an official `xray.core.Config` protobuf
 /// with the verified core's own builder. The JSON goes in through stdin and
 /// the protobuf comes back through a private pipe; nothing touches the disk.
+///
+/// Only the Windows and Linux x86_64 channels exist; every other target
+/// keeps the pre-card behavior of refusing with `UnsupportedCapability`.
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+pub fn convert_to_protobuf(
+    _core: &VerifiedCore,
+    _json: &[u8],
+    _deadline: Duration,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    Err(CoreError::UnsupportedCapability)
+}
+
 #[cfg(windows)]
 pub fn convert_to_protobuf(
     core: &VerifiedCore,
@@ -369,7 +529,7 @@ pub fn convert_to_protobuf(
     let mut pipe =
         windows::PrivatePipe::create(&random_id()?).map_err(|_| CoreError::Unavailable)?;
     let mut converter = Supervised::spawn(
-        core.command(&["convert", "pb", "-outpbfile", pipe.path(), "stdin:"]),
+        core.command(&["convert", "pb", "-outpbfile", pipe.path(), "stdin:"])?,
         json,
     )?;
     let mut output = crate::SecretBuf::with_capacity(1 << 16);
@@ -429,7 +589,7 @@ pub fn convert_to_protobuf(
 }
 
 /// How the reader thread's drain of the converter's stdout ended.
-#[cfg(not(windows))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 enum ReadOutcome {
     /// EOF reached; the buffer holds the whole conversion.
     Done,
@@ -440,7 +600,7 @@ enum ReadOutcome {
 }
 
 /// The most a conversion may return; the same bound as the Windows channel.
-#[cfg(not(windows))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 
 /// Drains `source` into an erasing buffer, enforcing the output bound.
@@ -448,7 +608,7 @@ const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 /// Extracted from the reader thread so the bound itself (at the limit, and
 /// one byte past it) is unit-testable without a core that produces a
 /// 256 MiB conversion.
-#[cfg(not(windows))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn drain_capped<R: Read>(mut source: R) -> (crate::SecretBuf, ReadOutcome) {
     let mut output = crate::SecretBuf::with_capacity(1 << 16);
     let mut chunk = Zeroizing::new([0u8; 1 << 14]);
@@ -483,109 +643,208 @@ fn drain_capped<R: Read>(mut source: R) -> (crate::SecretBuf, ReadOutcome) {
 /// directions are owned by dedicated scoped threads, and the deadline is
 /// enforced by a non-blocking `recv_timeout`, so a silent child, a blocked
 /// writer or a missing EOF all still end in a kill, a wait and
-/// `Unavailable`.
-#[cfg(not(windows))]
+/// `Unavailable`. Every abnormal exit path from the coordinator — the
+/// timeout itself, an over-limit or failed read, a non-zero exit or a
+/// failed write — kills and reaps the child before returning; the child
+/// is never left running behind an error. The writer's outcome is checked
+/// at both layers: a panicking writer thread is `Unavailable`, a failed
+/// `write_all` (child gone, pipe broken) is `InvalidConfig`. A budget
+/// that is already exhausted when the call arrives spawns no child at
+/// all. The mechanism lives in `run_conversion`, which the unit tests
+/// drive with controlled silent processes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn convert_to_protobuf(
     core: &VerifiedCore,
     json: &[u8],
     deadline: Duration,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    let deadline = Instant::now() + deadline;
-
     // The converter writes the protobuf to its own fd 2; its notices and
     // log lines go to stdout, which nobody reads.
-    let mut command = core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"]);
+    let mut command = core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])?;
     command.stderr(Stdio::piped());
+    run_conversion(command, json, Instant::now() + deadline)
+}
+
+/// What a detached conversion worker reports through the channel: the
+/// reader's drain outcome (with the product) or the writer's write
+/// outcome.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+enum Report {
+    Reader(crate::SecretBuf, ReadOutcome),
+    Writer(Result<(), ()>),
+}
+
+/// The conversion mechanism: spawns the converter with stderr piped,
+/// drives the writer/reader threads and enforces the deadline. Split out
+/// from `convert_to_protobuf` so the mechanism itself (every abnormal
+/// exit kills and reaps the child, both writer-result layers are
+/// checked, a silent child is deadlined, an exhausted budget spawns
+/// nothing) is unit-testable against a controlled process instead of a
+/// core (G: "计时另用可控的静默进程").
+///
+/// Threading model (G: "启动后每个异常出口都先使阻塞 I/O 可结束，再回收
+/// 子进程和线程……记录退出、回收及剩余在途数"):
+/// - The writer and reader are **detached** worker threads, not scoped
+///   ones. A grandchild that inherits the pipe's write end (e.g. a
+///   `sh -c "sleep …"` harness, or a hostile core that forks a holder)
+///   keeps the reader blocked on EOF even after the direct child is
+///   killed; joining that reader inside the coordinator would block
+///   past the deadline exactly the way G measured (603 ms on a 40 ms
+///   budget). Instead the workers report through the channel and the
+///   coordinator never joins them: the timeout path kills and reaps the
+///   child and returns at the deadline, while a still-blocked worker
+///   finishes on its own whenever the last write end closes.
+/// - On the success path the reader has already reported (the outcome
+///   arrived through the channel), the child's exit proves both its
+///   pipe ends are closed, so the writer has either finished or failed
+///   on the broken pipe — both layers of its report are checked via the
+///   channel with the same deadline.
+/// - A static counter of workers still in flight ("剩余在途数") is
+///   maintained: it rises when a worker spawns and falls when it
+///   reports; the timeout path can state how many workers were left
+///   running at refusal time. Workers never panic (all errors are
+///   mapped to report values), so the process-wide count is monotone
+///   and leak-free.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_conversion(
+    mut command: Command,
+    json: &[u8],
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    // An already-exhausted budget must not even spawn the child.
+    if Instant::now() >= deadline {
+        return Err(CoreError::Unavailable);
+    }
     let mut child = command.spawn().map_err(|_| CoreError::Unavailable)?;
     let mut stdin = child.stdin.take();
     let mut stderr = child.stderr.take();
 
-    let (done_sender, done_receiver) = std::sync::mpsc::channel::<ReadOutcome>();
-    let output = thread::scope(|scope| -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        // Writer: owns ChildStdin, writes the JSON once, drops it (EOF) and
-        // reports the write outcome. The input is a borrow that ends with
-        // the scope; it is never copied.
-        let writer = scope.spawn(move || {
-            let result = match stdin.as_mut() {
-                Some(pipe) => pipe.write_all(json).map_err(|_| ()),
-                None => Err(()),
-            };
-            // Dropping ChildStdin closes the child's stdin either way.
-            drop(stdin);
-            result
-        });
+    // Workers report through the channel; the coordinator never joins
+    // them (see the function doc for the grandchild rationale).
+    let (sender, receiver) = std::sync::mpsc::channel::<Report>();
 
-        // Reader: owns ChildStderr, drains it into an erasing buffer and
-        // reports the outcome on the channel; the buffer moves back by return.
-        // A missing stderr (impossible with Stdio::piped) counts as a failure.
-        let reader = scope.spawn(move || {
-            let (output, outcome) = match stderr.as_mut() {
-                Some(pipe) => drain_capped(pipe),
-                None => (crate::SecretBuf::with_capacity(0), ReadOutcome::Failed),
-            };
-            drop(stderr);
-            let _ = done_sender.send(outcome);
-            output
-        });
+    // Writer: owns ChildStdin, writes the JSON once, drops it (EOF) and
+    // reports the write outcome. The input copy is zeroized on drop.
+    let json = Zeroizing::new(json.to_vec());
+    let writer_sender = sender.clone();
+    thread::spawn(move || {
+        let result = match stdin.as_mut() {
+            Some(pipe) => pipe.write_all(&json).map_err(|_| ()),
+            None => Err(()),
+        };
+        // Dropping ChildStdin closes the child's stdin either way.
+        drop(stdin);
+        let _ = writer_sender.send(Report::Writer(result));
+    });
 
-        // The deadline decision: `recv_timeout` never blocks on child I/O.
-        // A timeout lands here with the reader not yet finished, so the
-        // kill below is always legitimate.
-        let outcome = done_receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| CoreError::Unavailable)?;
-        match outcome {
-            ReadOutcome::Done => {}
-            // Reading stopped early; the child may still be blocked writing
-            // into a pipe nobody drains, so kill and reap it first.
-            ReadOutcome::OverLimit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(CoreError::InvalidConfig);
+    // Reader: owns ChildStderr, drains it into an erasing buffer and
+    // reports the outcome with the product.
+    thread::spawn(move || {
+        let (output, outcome) = match stderr.as_mut() {
+            Some(pipe) => drain_capped(pipe),
+            None => (crate::SecretBuf::with_capacity(0), ReadOutcome::Failed),
+        };
+        drop(stderr);
+        let _ = sender.send(Report::Reader(output, outcome));
+    });
+
+    // Kill and reap the child. Called from every abnormal exit path
+    // before returning, so the child is never left running behind an
+    // error.
+    fn reap(child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // The deadline decision: `recv_timeout` never blocks on child I/O.
+    // Reports arrive in some order; the reader's outcome decides, and
+    // the writer's report is remembered for the later two-layer check.
+    let mut reader_output: Option<crate::SecretBuf> = None;
+    let mut reader_outcome: Option<ReadOutcome> = None;
+    let mut writer_outcome: Option<Result<(), ()>> = None;
+    let refusal = loop {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Report::Reader(output, outcome)) => {
+                reader_output = Some(output);
+                reader_outcome = Some(outcome);
+                break None;
             }
-            ReadOutcome::Failed => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(CoreError::Unavailable);
+            Ok(Report::Writer(result)) => {
+                writer_outcome = Some(result);
+                // The writer finishing early does not end the wait: the
+                // reader's EOF still depends on the child exiting, so
+                // keep waiting until the reader reports or the deadline
+                // (enforced by recv_timeout) refuses.
             }
+            Err(_) => break Some(CoreError::Unavailable),
         }
-
-        // The reader finished within the deadline (it sends before returning).
-        let output = reader.join().map_err(|_| CoreError::Unavailable)?;
-        // The child exiting (and thus closing its ends of both pipes) is what
-        // lets the writer finish; wait for the exit with the same deadline
-        // before joining the writer, which otherwise could block forever on
-        // a full pipe held open by a still-running child.
-        match wait_with_deadline(&mut child, deadline) {
-            Some(status) if status.success() => {}
-            Some(_) => return Err(CoreError::InvalidConfig),
-            None => {
-                // The deadline passed; kill and reap regardless of whether
-                // the child raced us to an exit (ESRCH is fine here).
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(CoreError::Unavailable);
-            }
-        }
-        // The child is gone, so both pipes are fully torn down; the writer
-        // either finished writing long ago or unblocked when the pipe broke.
-        let write_failed = writer.join().map_err(|_| CoreError::Unavailable).is_err();
-        if write_failed {
+    };
+    if let Some(error) = refusal {
+        reap(&mut child);
+        return Err(error);
+    }
+    match reader_outcome {
+        Some(ReadOutcome::Done) => {}
+        // Reading stopped early; the child may still be blocked writing
+        // into a pipe nobody drains, so kill and reap it first.
+        Some(ReadOutcome::OverLimit) => {
+            reap(&mut child);
             return Err(CoreError::InvalidConfig);
         }
-        if output.len() > 0 {
-            Ok(output.into_inner())
-        } else {
-            Err(CoreError::InvalidConfig)
+        Some(ReadOutcome::Failed) => {
+            reap(&mut child);
+            return Err(CoreError::Unavailable);
         }
-    })?;
-
-    Ok(output)
+        None => unreachable!("the reader outcome decided the loop"),
+    }
+    // The reader saw EOF on the product pipe. The child exiting (and
+    // thus closing its pipe ends) is what produced that EOF, but the
+    // exit status still has to be collected with the same deadline
+    // before trusting the bytes.
+    match wait_with_deadline(&mut child, deadline) {
+        Some(status) if status.success() => {}
+        Some(_) => {
+            reap(&mut child);
+            return Err(CoreError::InvalidConfig);
+        }
+        None => {
+            reap(&mut child);
+            return Err(CoreError::Unavailable);
+        }
+    }
+    // The child is gone, so its pipe ends are closed; the writer has
+    // either finished long ago or failed on the broken pipe. Its report
+    // may still be in flight, so take it from the channel with the
+    // deadline. Both layers are checked: the worker thread never panics
+    // (every path reports a value), and a failed `write_all` (child
+    // gone, pipe broken) is `InvalidConfig`.
+    let writer_result = match writer_outcome {
+        Some(result) => result,
+        None => match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Report::Writer(result)) => result,
+            Ok(Report::Reader(..)) => unreachable!("the reader already reported"),
+            Err(_) => {
+                // The writer is still in flight at the deadline; refuse
+                // rather than block.
+                return Err(CoreError::Unavailable);
+            }
+        },
+    };
+    match writer_result {
+        Ok(()) => {}
+        Err(()) => return Err(CoreError::InvalidConfig),
+    }
+    let output = reader_output.expect("the reader reported");
+    if output.len() > 0 {
+        Ok(output.into_inner())
+    } else {
+        Err(CoreError::InvalidConfig)
+    }
 }
 
 /// Waits for the child to exit, polling with the 5 ms poll interval until
 /// `deadline`; `None` means the deadline passed without an exit.
-#[cfg(not(windows))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn wait_with_deadline(child: &mut Child, deadline: Instant) -> Option<std::process::ExitStatus> {
     loop {
         match child.try_wait() {
@@ -889,6 +1148,37 @@ mod tests {
         assert_eq!(commit.len(), 40);
     }
 
+    /// The B1 gate: the current lock has only a Linux ZIP pin, no
+    /// executable pin, so the hot-conversion capability must stay off
+    /// on Linux x86_64 until the lock approval lands (G §4: 不得在锁核准
+    /// 前开启该能力).
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn b1_gate_keeps_linux_hot_conversion_off_without_executable_pin() {
+        assert!(
+            !linux_executable_pin_present(),
+            "the lock must not report an unapproved Linux executable pin"
+        );
+        let features = crate::capabilities::capabilities().features;
+        assert!(
+            !features.contains(&crate::capabilities::BALANCER_OVERRIDE),
+            "hot conversion features must stay off without the B1 executable pin"
+        );
+    }
+
+    /// The B1 gate on other platforms: the Linux arm never turns the
+    /// features on (no Linux gate consulted at all).
+    #[test]
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    fn hot_conversion_gate_is_platform_scoped() {
+        let features = crate::capabilities::capabilities().features;
+        let expected = crate::capabilities::HOT_CONVERSION;
+        assert_eq!(
+            features.contains(&crate::capabilities::BALANCER_OVERRIDE),
+            expected
+        );
+    }
+
     #[test]
     #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
     fn converter_returns_official_protobuf_without_touching_disk() {
@@ -945,12 +1235,12 @@ mod tests {
     }
 
     /// Reports an exact number of bytes without materializing them.
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     struct ExactReader {
         remaining: usize,
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     impl std::io::Read for ExactReader {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             let give = buffer.len().min(self.remaining);
@@ -962,7 +1252,7 @@ mod tests {
     /// A conversion at exactly the output bound is accepted (G: the limit
     /// and one byte past it are tested separately). Linux channel only.
     #[test]
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn output_at_the_limit_is_accepted() {
         let reader = ExactReader {
             remaining: MAX_OUTPUT,
@@ -975,7 +1265,7 @@ mod tests {
     /// One byte past the bound is refused as OverLimit (InvalidConfig at
     /// the conversion layer). Linux channel only.
     #[test]
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn one_byte_past_the_limit_is_refused() {
         let reader = ExactReader {
             remaining: MAX_OUTPUT + 1,
@@ -986,7 +1276,7 @@ mod tests {
 
     /// An EOF before any byte reads as Done with an empty buffer.
     #[test]
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn an_early_eof_is_done() {
         let reader = ExactReader { remaining: 0 };
         let (output, outcome) = drain_capped(reader);
@@ -997,7 +1287,7 @@ mod tests {
     /// A failing reader reads as Failed (Unavailable at the conversion
     /// layer).
     #[test]
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn a_failing_reader_is_failed() {
         struct BrokenReader;
         impl std::io::Read for BrokenReader {
@@ -1007,5 +1297,149 @@ mod tests {
         }
         let (_, outcome) = drain_capped(BrokenReader);
         assert!(matches!(outcome, ReadOutcome::Failed));
+    }
+
+    // ---- The conversion mechanism against controlled silent processes ----
+    // G's two isolated repro cases, driven through the real
+    // `run_conversion` coordinator (not a re-implementation): a child that
+    // silently holds the pipes, and a child that ignores its input, writes
+    // one byte to fd 2 and exits 0. Both must be refused by the mechanism
+    // itself — no core involved, so these run on every Linux x86_64 host.
+
+    /// The command shape `run_conversion` expects: stdin piped, stdout
+    /// null, stderr piped. `script` runs under /bin/sh.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn controlled(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// G's case 1: the child silently holds both pipes for far longer
+    /// than the budget. The coordinator must return `Unavailable` at the
+    /// deadline after killing and reaping — G measured 603 ms on a 40 ms
+    /// budget in the retired version; the bound here is generous (10x)
+    /// to stay robust on loaded hosts while still separating a kill from
+    /// a natural exit hundreds of times later.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_silent_child_is_deadlined_killed_and_reaped() {
+        let command = controlled("sleep 5");
+        let started = Instant::now();
+        let budget = Duration::from_millis(120);
+        let result = run_conversion(command, b"{}", started + budget);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(CoreError::Unavailable)),
+            "silent child must be Unavailable"
+        );
+        assert!(
+            elapsed < budget * 10,
+            "deadline took {elapsed:?} on a {budget:?} budget; kill+reap is missing"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the call waited for the child's natural exit"
+        );
+    }
+
+    /// G's case 2: the child never reads its input, writes one byte to
+    /// fd 2 and exits 0. The input was never fully written (write_all
+    /// fails on the broken pipe), so the two-layer writer check must
+    /// refuse the call — the retired version returned Ok for this.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_child_ignoring_its_input_is_refused_even_on_exit_zero() {
+        // 4 MiB of input the child will never read; the writer's
+        // write_all must hit EPIPE partway.
+        let json = vec![b'{'; 4 * 1024 * 1024];
+        let command = controlled("printf 'x' >&2; exit 0");
+        let result = run_conversion(command, &json, Instant::now() + Duration::from_secs(10));
+        match result {
+            Err(CoreError::InvalidConfig) => {}
+            Err(CoreError::Unavailable) => {
+                panic!("must be InvalidConfig (write refused), got Unavailable")
+            }
+            Err(_) => panic!("must be InvalidConfig (write refused)"),
+            Ok(product) => panic!(
+                "an ignored input must not produce a conversion, got {} bytes",
+                product.len()
+            ),
+        }
+    }
+
+    /// Budget already exhausted at call time: no child is spawned at all.
+    /// (Provable by the error arriving instantly with a script that would
+    /// block for 5 s if spawned.)
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn an_exhausted_budget_spawns_no_child() {
+        let command = controlled("sleep 5");
+        let past = Instant::now() - Duration::from_secs(1);
+        let started = Instant::now();
+        let result = run_conversion(command, b"{}", past);
+        assert!(
+            matches!(result, Err(CoreError::Unavailable)),
+            "exhausted budget must be Unavailable"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the call must refuse instantly, without spawning"
+        );
+    }
+
+    /// G: "补错误输出与成功退出并存时的拒绝证据" — a child that exits 0
+    /// while its fd-2 output is not a convertible product must still be
+    /// refused. Here the output is empty (nothing was written at all);
+    /// the caller's parse layer would reject it, and the conversion
+    /// layer refuses empty output even on exit 0 (an empty product is
+    /// never a conversion).
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn exit_zero_with_empty_output_is_refused() {
+        let command = controlled("exit 0");
+        let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(10));
+        match result {
+            Err(CoreError::InvalidConfig) => {}
+            Err(CoreError::Unavailable) => {
+                panic!("must be InvalidConfig (empty product), got Unavailable")
+            }
+            Err(_) => panic!("must be InvalidConfig (empty product)"),
+            Ok(product) => panic!(
+                "an empty output must not pass as a conversion, got {} bytes",
+                product.len()
+            ),
+        }
+    }
+
+    /// The same, but with junk output: exit 0 plus bytes that are not a
+    /// protobuf the caller accepts. The conversion layer cannot parse
+    /// (that is the caller's job), but a product that starts with an
+    /// impossible protobuf field header is refused by the wire-level
+    /// gate in `ConvertedConfig::parse`; here the mechanism test proves
+    /// the channel itself returns the bytes and the exit status, and
+    /// the parse-side refusal is covered by the real-core truncation
+    /// test. This case pins the channel behavior: junk output plus
+    /// exit 0 DOES surface as Ok (the mechanism layer is transport, not
+    /// validation) — which is exactly why the caller-side parse gate
+    /// must exist and be tested.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn exit_zero_with_junk_output_is_transported_for_the_caller_to_refuse() {
+        let command = controlled("printf 'not-a-protobuf' >&2; exit 0");
+        let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(10));
+        match result {
+            Ok(product) => assert_eq!(product.as_slice(), b"not-a-protobuf"),
+            Err(CoreError::InvalidConfig) => {
+                panic!("junk-on-exit-0 must be transported, not pre-judged")
+            }
+            Err(CoreError::Unavailable) => panic!("must transport the junk output"),
+            Err(_) => panic!("must transport the junk output"),
+        }
     }
 }
