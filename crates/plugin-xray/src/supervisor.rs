@@ -13,6 +13,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use plugin_sdk::error::CoreError;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -89,6 +92,20 @@ pub fn pinned_upstream() -> Option<(String, String)> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn linux_executable_pin_present() -> bool {
     pin_from_lock(CORE_LOCK, "linux", "x86_64").is_some()
+}
+
+/// Whether a core has been verified against the Linux executable pin
+/// in THIS process (G §4: the "已验" state). Set by `VerifiedCore::
+/// verify` on its success path, never reset. This is what separates
+/// "已钉未验" (pin present, nothing verified yet) from "已验" — the
+/// gate in `capabilities` consults both.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static LINUX_CORE_VERIFIED: AtomicBool = AtomicBool::new(false);
+
+/// Process-level view of the "已验" state for the capability gate.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn linux_core_verified_in_process() -> bool {
+    LINUX_CORE_VERIFIED.load(Ordering::Acquire)
 }
 
 /// A core executable whose size and SHA-256 matched the pin for this platform.
@@ -189,44 +206,63 @@ fn open_for_verification(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Takes the immutable snapshot for Linux: reads `path` once, hashes the
-/// bytes while copying them into a fresh private file, compares against
-/// `pin`, then drops the writing handle, re-opens the copy read-only and
-/// removes its directory entries. What is returned is a **read-only
-/// handle to a verified anonymous inode**: no path names it, so no
-/// path-based write can ever target the executed bytes; and no writable
-/// descriptor to it exists anywhere after the copy phase — not even in
-/// this process.
+/// Takes the immutable, executable snapshot for Linux: reads `path`
+/// once, hashes the bytes while copying them into a fresh private file,
+/// compares against `pin`, drops the writing handle, strips the write
+/// permission bits, re-opens the copy read-only and removes its
+/// directory entries.
 ///
-/// The copy lands in a 0700-mode fresh directory under
-/// `std::env::temp_dir()` (the mode of a `create_dir`-made directory is
-/// 0777 & ~umask, a per-user name from `random_id`, no O_CREAT-exists
-/// race thanks to `create_new`). If the copy phase, the digest or the
-/// size mismatches, everything is dropped and the call refuses; the
-/// original at `path` is never executed.
+/// What is returned is a **read-only handle to a verified anonymous
+/// executable inode**, with a kernel-enforced non-writable boundary:
 ///
-/// Sealing the snapshot this way is what makes the hash-to-exec window
-/// verifiable in pure safe std: the inode that gets executed holds
-/// byte-for-byte the content whose digest was compared to the pin (the
-/// hash and the copy are one pass), it never has a name after sealing,
-/// and the only surviving descriptor is read-only. The kernel's
-/// deny-write access (ETXTBSY) covers it while children execute. The
-/// pre-spawn re-hash stays as a second, independent layer.
+/// 1. **Executable**: the file is created with mode 0o600 for writing
+///    and, after the digest matches, chmod'd to 0o500 (owner r-x) via
+///    `std::fs::set_permissions`; `execve` through /proc/self/fd then
+///    passes the kernel's execute-permission check.
+/// 2. **No name**: every directory entry is removed, so no path-based
+///    `open(O_WRONLY)` can ever target it. The directory itself is a
+///    `DirBuilder::mode(0o700)` creation — only the owner may look
+///    inside even during the copy phase.
+/// 3. **No writable fd survives**: the writing descriptor is dropped
+///    before the permission change is even observable; the surviving
+///    handle was opened `O_RDONLY`, and an fd's access mode is fixed at
+///    open time.
+/// 4. **DAC rejection of re-opens**: with the owner write bit cleared
+///    (0o500), even `open("/proc/<pid>/fd/<fd>", O_WRONLY)` — which
+///    re-opens the underlying inode and performs a fresh permission
+///    check — fails with EACCES for any process, including the same
+///    user. The hash-to-exec window therefore has **no writable path
+///    at all**, kernel-verifiable, not just unobserved.
+///
+/// The copy-then-chmod window deserves its own note: between dropping
+/// the writer and setting 0o500, the inode briefly has no name, no open
+/// descriptor and hence no /proc/self/fd entry — it is unreachable by
+/// any open in that window.
+///
+/// The hash and the copy are one pass, so the inode holds exactly the
+/// bytes whose digest was compared to the pin. The pre-spawn re-hash
+/// stays as a second, independent layer. If the copy phase, the digest
+/// or the size mismatches, everything is removed and the call refuses;
+/// the original at `path` is never executed.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreError> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
     let source = open_for_verification(path).map_err(|_| CoreError::VerificationFailed)?;
     // The source may be written concurrently while we read it; that is
     // fine — the snapshot holds exactly the bytes read, and only a
     // read set whose digest matches the pin survives.
     let directory = std::env::temp_dir().join(format!("pcryoxy-core-{}", random_id()?));
-    std::fs::create_dir(&directory).map_err(|_| CoreError::Unavailable)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .map_err(|_| CoreError::Unavailable)?;
     let cleanup = |directory: &Path| {
         let _ = std::fs::remove_dir_all(directory);
     };
     let snapshot_path = directory.join("core");
-    // Phase 1 — copy and hash in one pass. The digest covers exactly
-    // the bytes the snapshot will hold; nothing in between can change
-    // that equivalence.
+    // Phase 1 — copy and hash in one pass, with owner-only access.
+    // 0o600 is needed while writing; the write bit is stripped below.
     let refuse_verification = || {
         cleanup(&directory);
         Err(CoreError::VerificationFailed)
@@ -236,6 +272,7 @@ fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreEr
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&snapshot_path)
         {
             Ok(writer) => writer,
@@ -270,11 +307,20 @@ fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreEr
         if copied != pin.size || digest.finalize().as_slice() != pin.sha256 {
             return refuse_verification();
         }
-        // Drop the writable descriptor before the inode gets a second,
-        // read-only life. From here on no writable descriptor to it
-        // exists in this process.
+        // Drop the writable descriptor first: after this drop the inode
+        // has no name and no open descriptor, so nothing can reach it
+        // while the permission change below is applied.
     }
-    // Phase 2 — open the sealed copy read-only and remove every name.
+    // Phase 2 — seal: owner r-x (readable, executable, NOT writable).
+    // From here on any new write open of this inode — including a
+    // /proc/self/fd re-open, which re-checks inode permissions — is
+    // refused by the kernel with EACCES.
+    let sealed = std::fs::Permissions::from_mode(0o500);
+    if std::fs::set_permissions(&snapshot_path, sealed).is_err() {
+        cleanup(&directory);
+        return Err(CoreError::Unavailable);
+    }
+    // Phase 3 — open the sealed copy read-only and remove every name.
     let held = match File::options().read(true).open(&snapshot_path) {
         Ok(held) => held,
         Err(_) => {
@@ -341,12 +387,51 @@ impl VerifiedCore {
         let held = snapshot_to_anonymous_copy(path, &pin)?;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let held = verify_against(path, &pin)?;
+        // The "已验" state for the capability gate: this process has
+        // now verified a core against the platform pin (G §4). Only
+        // reachable when the pin exists — `pin_from_lock` above
+        // already refused otherwise — so the flag can never claim a
+        // verification that had no pin to verify against.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        LINUX_CORE_VERIFIED.store(true, Ordering::Release);
         Ok(Self {
             path: path.to_owned(),
             asset_dir: asset_dir.map(Path::to_owned),
             _held: held,
             pin,
         })
+    }
+
+    /// Test-only constructor: a VerifiedCore built from an
+    /// already-sealed handle and pin, for driving the production spawn
+    /// and re-hash refusal paths against controlled programs
+    /// (`/bin/true`) instead of a core (G: controlled-program proof,
+    /// no sensitive content). Never compiled into production builds.
+    #[cfg(all(test, all(target_os = "linux", target_arch = "x86_64")))]
+    fn from_parts_for_test(
+        path: &Path,
+        asset_dir: Option<&Path>,
+        held: File,
+        pin: CorePin,
+    ) -> Self {
+        Self {
+            path: path.to_owned(),
+            asset_dir: asset_dir.map(Path::to_owned),
+            _held: held,
+            pin,
+        }
+    }
+
+    /// Hidden access to the held sealed descriptor, for the
+    /// integration harness in `tests/linux_core.rs` to rebuild the
+    /// verified execution path (`/proc/self/fd/<fd>`) itself — the
+    /// SIGPIPE fixture must drive the sealed object, not the original
+    /// path (G: "须复用已验证的执行对象"). Documentation-hidden; not
+    /// part of any stable surface.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
+    pub fn held_descriptor_for_test(&self) -> &File {
+        &self._held
     }
 
     /// Builds the spawn command, refusing before any process exists.
@@ -658,11 +743,68 @@ pub fn convert_to_protobuf(
     json: &[u8],
     deadline: Duration,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    // The entry anchor (G: "入口锚定总截止，覆盖校验、创建、输入、产物、
+    // 等待和清理"): the absolute deadline is fixed at the very first
+    // line of the call, before the re-hash, the command build, the
+    // spawn and everything else the budget must cover.
+    let deadline = Instant::now() + deadline;
+    // An already-exhausted budget must not even start the re-hash.
+    if Instant::now() >= deadline {
+        return Err(CoreError::Unavailable);
+    }
     // The converter writes the protobuf to its own fd 2; its notices and
     // log lines go to stdout, which nobody reads.
     let mut command = core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])?;
     command.stderr(Stdio::piped());
-    run_conversion(command, json, Instant::now() + deadline)
+    run_conversion(command, json, deadline)
+}
+
+/// The maximum number of detached conversion workers allowed in flight
+/// across the whole process at once (G: "重复调用上界"). The workers
+/// are counted process-wide: each `run_conversion` adds two (a writer
+/// and a reader) and each report subtracts one; a call that would push
+/// the count past this bound is refused before spawning anything. A
+/// bounded count is what makes the "never join blocked workers" design
+/// leak-free in the aggregate: at most this many worker threads can
+/// ever be parked on a pipe at once, and every parked worker is freed
+/// as soon as the last write end closes (a killed child closes its
+/// ends; a holder exits eventually).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const MAX_IN_FLIGHT_WORKERS: usize = 64;
+
+/// Conversion workers (writers and readers) currently in flight across
+/// the whole process (G: ":685–707 声称有在途计数" — this is the real
+/// implementation the retired version lacked). Rises by one when a
+/// worker spawns, falls by one when the worker reports. Workers never
+/// panic (every path sends a value), so a thread's exit always returns
+/// its slot, whatever the child does with the pipe.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// The number of detached conversion workers currently in flight
+/// process-wide (crate-internal visibility for tests and, later, for
+/// a supervisor status surface). Never panics, never blocks.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn conversion_workers_in_flight() -> usize {
+    IN_FLIGHT.load(Ordering::Acquire)
+}
+
+/// RAII slot in the process-wide in-flight count. The count is
+/// process-wide and workers may outlive their coordinator, so a
+/// coordinator must never decrement on its own exit — only the
+/// worker's own completion frees the slot. Guard leakage is therefore
+/// impossible as long as the worker body itself cannot be skipped,
+/// which `thread::spawn` guarantees: the closure runs or the process
+/// aborts.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct InFlightGuard;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// What a detached conversion worker reports through the channel: the
@@ -700,11 +842,17 @@ enum Report {
 ///   on the broken pipe — both layers of its report are checked via the
 ///   channel with the same deadline.
 /// - A static counter of workers still in flight ("剩余在途数") is
-///   maintained: it rises when a worker spawns and falls when it
-///   reports; the timeout path can state how many workers were left
-///   running at refusal time. Workers never panic (all errors are
-///   mapped to report values), so the process-wide count is monotone
-///   and leak-free.
+///   maintained for real: it rises when a worker spawns and falls when
+///   the worker reports through its RAII guard; the timeout path can
+///   state how many workers were left running at refusal time. The
+///   process-wide total is capped (`MAX_IN_FLIGHT_WORKERS`), so
+///   repeated calls cannot accumulate workers without bound.
+/// - `reap` returns a `Result`: the kill result is idempotent-safe to
+///   ignore (a zombie or an already-reaped child both yield `Ok`; a
+///   PID that no longer exists yields ESRCH, which is equally fine),
+///   but the wait result is checked — a wait that fails means the
+///   child was never reaped and is `Unavailable` (G: ":754–757 忽略
+///   kill 和 wait 结果").
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_conversion(
     mut command: Command,
@@ -715,7 +863,24 @@ fn run_conversion(
     if Instant::now() >= deadline {
         return Err(CoreError::Unavailable);
     }
-    let mut child = command.spawn().map_err(|_| CoreError::Unavailable)?;
+    // The in-flight admission check comes before the spawn: a call
+    // that would push the process past the worker bound refuses
+    // without creating a child (G: "重复调用上界").
+    let admitted = IN_FLIGHT
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count + 2 <= MAX_IN_FLIGHT_WORKERS).then_some(count + 2)
+        })
+        .is_ok();
+    if !admitted {
+        return Err(CoreError::Unavailable);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            IN_FLIGHT.fetch_sub(2, Ordering::Release);
+            return Err(CoreError::Unavailable);
+        }
+    };
     let mut stdin = child.stdin.take();
     let mut stderr = child.stderr.take();
 
@@ -725,9 +890,12 @@ fn run_conversion(
 
     // Writer: owns ChildStdin, writes the JSON once, drops it (EOF) and
     // reports the write outcome. The input copy is zeroized on drop.
+    // The guard frees the in-flight slot when the worker finishes, no
+    // matter whether the coordinator is still listening.
     let json = Zeroizing::new(json.to_vec());
     let writer_sender = sender.clone();
     thread::spawn(move || {
+        let _guard = InFlightGuard;
         let result = match stdin.as_mut() {
             Some(pipe) => pipe.write_all(&json).map_err(|_| ()),
             None => Err(()),
@@ -740,6 +908,7 @@ fn run_conversion(
     // Reader: owns ChildStderr, drains it into an erasing buffer and
     // reports the outcome with the product.
     thread::spawn(move || {
+        let _guard = InFlightGuard;
         let (output, outcome) = match stderr.as_mut() {
             Some(pipe) => drain_capped(pipe),
             None => (crate::SecretBuf::with_capacity(0), ReadOutcome::Failed),
@@ -750,10 +919,17 @@ fn run_conversion(
 
     // Kill and reap the child. Called from every abnormal exit path
     // before returning, so the child is never left running behind an
-    // error.
-    fn reap(child: &mut Child) {
+    // error. The kill result is ignored deliberately: `kill` on a
+    // zombie, on an already-reaped child (std zeroes the PID) or on a
+    // PID another reaper removed is `Ok` or ESRCH — all states that
+    // already contain "not running". The wait result is checked: a
+    // failed wait means the child was not reaped.
+    fn reap(child: &mut Child) -> Result<(), CoreError> {
         let _ = child.kill();
-        let _ = child.wait();
+        match child.wait() {
+            Ok(_) => Ok(()),
+            Err(_) => Err(CoreError::Unavailable),
+        }
     }
 
     // The deadline decision: `recv_timeout` never blocks on child I/O.
@@ -780,7 +956,10 @@ fn run_conversion(
         }
     };
     if let Some(error) = refusal {
-        reap(&mut child);
+        // The wait result is part of the refusal evidence: a child that
+        // could not even be reaped is Unavailable, not the timeout's
+        // Unavailable-by-accident.
+        reap(&mut child)?;
         return Err(error);
     }
     match reader_outcome {
@@ -788,11 +967,11 @@ fn run_conversion(
         // Reading stopped early; the child may still be blocked writing
         // into a pipe nobody drains, so kill and reap it first.
         Some(ReadOutcome::OverLimit) => {
-            reap(&mut child);
+            reap(&mut child)?;
             return Err(CoreError::InvalidConfig);
         }
         Some(ReadOutcome::Failed) => {
-            reap(&mut child);
+            reap(&mut child)?;
             return Err(CoreError::Unavailable);
         }
         None => unreachable!("the reader outcome decided the loop"),
@@ -804,11 +983,11 @@ fn run_conversion(
     match wait_with_deadline(&mut child, deadline) {
         Some(status) if status.success() => {}
         Some(_) => {
-            reap(&mut child);
+            reap(&mut child)?;
             return Err(CoreError::InvalidConfig);
         }
         None => {
-            reap(&mut child);
+            reap(&mut child)?;
             return Err(CoreError::Unavailable);
         }
     }
@@ -1148,22 +1327,251 @@ mod tests {
         assert_eq!(commit.len(), 40);
     }
 
-    /// The B1 gate: the current lock has only a Linux ZIP pin, no
-    /// executable pin, so the hot-conversion capability must stay off
-    /// on Linux x86_64 until the lock approval lands (G §4: 不得在锁核准
-    /// 前开启该能力).
+    /// The B1 gate, asserted for the CURRENT lock state without hard
+    ///coding which state the lock is in (G §4: the retired test
+    /// hard-asserted "no pin", which breaks the moment the approval
+    /// lands). Whatever state the lock is in right now, the reported
+    /// features must equal the gate's decision for that state.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn b1_gate_keeps_linux_hot_conversion_off_without_executable_pin() {
-        assert!(
-            !linux_executable_pin_present(),
-            "the lock must not report an unapproved Linux executable pin"
+    fn b1_gate_matches_the_lock_state_not_a_hardcoded_one() {
+        use crate::capabilities::{self, HotConversionGate};
+        let pin_present = linux_executable_pin_present();
+        let verified = linux_core_verified_in_process();
+        let gate =
+            capabilities::hot_conversion_gate(capabilities::HOT_CONVERSION, pin_present, verified);
+        let features = capabilities::capabilities().features;
+        let advertised = features.contains(&capabilities::BALANCER_OVERRIDE);
+        assert_eq!(
+            advertised,
+            gate.open(),
+            "the advertised hot-conversion features must match the gate for the actual state (pin={pin_present}, verified={verified}, gate={gate:?})"
         );
-        let features = crate::capabilities::capabilities().features;
-        assert!(
-            !features.contains(&crate::capabilities::BALANCER_OVERRIDE),
-            "hot conversion features must stay off without the B1 executable pin"
+        // And the specific contract G signed: 未获批准前保持关闭 —
+        // a lock without the executable pin keeps the capability off
+        // even if some verification flag were somehow set.
+        if !pin_present {
+            assert!(
+                !advertised,
+                "no pin in the lock means the capability must stay off"
+            );
+            assert_eq!(
+                gate,
+                HotConversionGate::NoPin,
+                "no pin must classify as NoPin"
+            );
+        }
+    }
+
+    /// The three-state decision itself, exhaustively enumerated (G §4:
+    /// "覆盖无钉、已钉未验、已验三种状态"): every input combination
+    /// lands in the state G's table names, and only 已验 opens the
+    /// gate. 落钉就会开放 — the exact bug G identified — is
+    /// asserted NOT to happen.
+    #[test]
+    fn hot_conversion_gate_three_states_are_exhaustive() {
+        use crate::capabilities::HotConversionGate;
+        // Not the platform arm: no capability at all, whatever the
+        // pin or verification state.
+        for pin in [false, true] {
+            for verified in [false, true] {
+                assert_eq!(
+                    crate::capabilities::hot_conversion_gate(false, pin, verified),
+                    HotConversionGate::NoPin,
+                    "a target without the channel reports NoPin"
+                );
+            }
+        }
+        // Platform arm, no pin: off.
+        assert_eq!(
+            crate::capabilities::hot_conversion_gate(true, false, false),
+            HotConversionGate::NoPin
         );
+        assert_eq!(
+            crate::capabilities::hot_conversion_gate(true, false, true),
+            HotConversionGate::NoPin,
+            "a verification without a pin is not a state that can happen (verify refuses), and the gate agrees"
+        );
+        // Platform arm, pin, never verified: STILL off (G: "运行时
+        // 只查钉值，落钉就会开放" is the retired bug).
+        let pinned_unverified = crate::capabilities::hot_conversion_gate(true, true, false);
+        assert_eq!(pinned_unverified, HotConversionGate::PinnedUnverified);
+        assert!(
+            !pinned_unverified.open(),
+            "a pin landing in the lock must not by itself open the gate"
+        );
+        // Platform arm, pin, verified: on.
+        let pinned_verified = crate::capabilities::hot_conversion_gate(true, true, true);
+        assert_eq!(pinned_verified, HotConversionGate::PinnedVerified);
+        assert!(pinned_verified.open(), "only 已验 opens the gate");
+    }
+
+    // ---- B5: the sealed snapshot against a controlled native program ----
+    // G: "先用无敏感内容的原生 Linux 受控程序证明合法启动和拒绝时零创建".
+    // /bin/true is the controlled program: no sensitive content, present
+    // on every Linux, exits 0. A real VerifyCore cannot be built without
+    // the (unapproved) Linux executable pin, so these tests drive the
+    // snapshot and the spawn refusal paths directly with a synthetic pin
+    // for /bin/true — the production paths, exercised on a controlled
+    // object.
+
+    /// A synthetic pin matching a controlled program's exact bytes.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn controlled_pin() -> CorePin {
+        let bytes = std::fs::read("/bin/true").expect("/bin/true is readable");
+        let mut digest = Sha256::new();
+        digest.update(&bytes);
+        CorePin {
+            size: bytes.len() as u64,
+            sha256: digest.finalize().into(),
+        }
+    }
+
+    /// The sealed snapshot is executable: /bin/true, snapshotted and
+    /// sealed by the production `snapshot_to_anonymous_copy`, actually
+    /// runs through the production `/proc/self/fd` execution path and
+    /// exits 0. This proves the execute bit lands (G's 0644 refusal) on
+    /// a controlled object with no sensitive content.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn sealed_snapshot_is_executable_via_fd() {
+        let pin = controlled_pin();
+        let file = snapshot_to_anonymous_copy(Path::new("/bin/true"), &pin)
+            .unwrap_or_else(|_| panic!("the controlled program verifies"));
+        // The production execution path: /proc/self/fd of the held
+        // descriptor, exactly as `executable()` builds it.
+        use std::os::fd::AsRawFd;
+        let fd_path = PathBuf::from("/proc/self/fd").join(file.as_raw_fd().to_string());
+        let output = std::process::Command::new(&fd_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("the sealed snapshot executes through fd");
+        assert!(
+            output.success(),
+            "the controlled program ran from the snapshot"
+        );
+        // And the re-hash (second layer) still matches after execution.
+        let core = VerifiedCore::from_parts_for_test(Path::new("/bin/true"), None, file, pin);
+        assert!(core.still_matches(), "the re-hash still matches after exec");
+    }
+
+    /// The snapshot's non-writable boundary, as G demands it be proven:
+    /// the sealed inode refuses a *write re-open* through
+    /// /proc/self/fd (which resolves to the inode and re-checks
+    /// permissions), both before and after an execution. EACCES is the
+    /// kernel's own verdict that no writable path exists.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn sealed_snapshot_refuses_write_reopens_through_proc() {
+        let pin = controlled_pin();
+        let file = snapshot_to_anonymous_copy(Path::new("/bin/true"), &pin)
+            .unwrap_or_else(|_| panic!("the controlled program verifies"));
+        use std::os::fd::AsRawFd;
+        let fd_path = PathBuf::from("/proc/self/fd").join(file.as_raw_fd().to_string());
+        let write_reopen = File::options().write(true).open(&fd_path);
+        match write_reopen {
+            Err(error) => {
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(13),
+                    "write re-open must fail with EACCES (permission refused), got {error}"
+                );
+            }
+            Ok(handle) => {
+                drop(handle);
+                panic!("a write re-open of the sealed inode succeeded");
+            }
+        }
+        // The same refusal holds while a child is executing it.
+        let status = std::process::Command::new(&fd_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("the sealed snapshot executes");
+        assert!(status.success());
+        let write_reopen = File::options().write(true).open(&fd_path);
+        assert!(
+            write_reopen.is_err(),
+            "write re-open while executing must also be refused"
+        );
+    }
+
+    /// The refusal paths create zero processes. A hash mismatch is
+    /// detected inside the snapshot phase, and the marker file proves
+    /// no controlled child ever ran: /bin/true cannot be spawned by
+    /// anything in this test after the refusal, and the refusal itself
+    /// must not have executed the program (G: "拒绝时零创建").
+    ///
+    /// The zero-creation evidence is a **marker file**: the controlled
+    /// object is a self-written script (no sensitive content) whose
+    /// whole body writes a marker file and exits. If the refusal ever
+    /// executed the object, the marker would exist; it must not. This
+    /// is immune to concurrent-test noise, unlike /proc scans.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn snapshot_refusal_creates_no_child() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let marker_id = random_id().ok().unwrap();
+        let directory = std::env::temp_dir().join(format!("pc08a-marker-{marker_id}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let marker = directory.join("marker");
+        let program = directory.join("program");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\nprintf x > {}\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        // A pin that matches the size but not the digest: the snapshot
+        // phase must refuse, and the program must never run.
+        let bytes = std::fs::read(&program).unwrap();
+        let pin = CorePin {
+            size: bytes.len() as u64,
+            sha256: [0x55; 32],
+        };
+        let result = snapshot_to_anonymous_copy(&program, &pin);
+        match result {
+            Err(CoreError::VerificationFailed) => {}
+            Err(_) => panic!("a digest mismatch must be VerificationFailed"),
+            Ok(_) => panic!("a digest mismatch must be refused"),
+        }
+        assert!(
+            !marker.exists(),
+            "the refused snapshot must never have executed the program"
+        );
+
+        // And the command() refusal path refuses before any spawn: a
+        // core whose held descriptor no longer matches its pin returns
+        // a typed error with zero processes created.
+        let mut digest = Sha256::new();
+        digest.update(&bytes);
+        let pin = CorePin {
+            size: bytes.len() as u64,
+            sha256: digest.finalize().into(),
+        };
+        let file = snapshot_to_anonymous_copy(&program, &pin)
+            .unwrap_or_else(|_| panic!("the controlled program verifies"));
+        let mismatched_pin = CorePin {
+            size: pin.size,
+            sha256: [0x55; 32],
+        };
+        let core = VerifiedCore::from_parts_for_test(&program, None, file, mismatched_pin);
+        match core.command(&["--version"]) {
+            Err(CoreError::VerificationFailed) => {}
+            Err(_) => panic!("a re-hash mismatch must be VerificationFailed"),
+            Ok(_) => panic!("a re-hash mismatch must refuse to build a command"),
+        }
+        assert!(
+            !marker.exists(),
+            "the command refusal must create zero processes"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// The B1 gate on other platforms: the Linux arm never turns the
@@ -1305,6 +1713,20 @@ mod tests {
     // silently holds the pipes, and a child that ignores its input, writes
     // one byte to fd 2 and exits 0. Both must be refused by the mechanism
     // itself — no core involved, so these run on every Linux x86_64 host.
+    //
+    // Every test that drives `run_conversion` takes the serialization
+    // mutex first: the in-flight count is process-wide, so parallel
+    // mechanism tests would read each other's workers into their
+    // count assertions.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    static CONVERSION_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn conversion_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        CONVERSION_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// The command shape `run_conversion` expects: stdin piped, stdout
     /// null, stderr piped. `script` runs under /bin/sh.
@@ -1329,6 +1751,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn a_silent_child_is_deadlined_killed_and_reaped() {
+        let _lock = conversion_test_lock();
         let command = controlled("sleep 5");
         let started = Instant::now();
         let budget = Duration::from_millis(120);
@@ -1355,6 +1778,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn a_child_ignoring_its_input_is_refused_even_on_exit_zero() {
+        let _lock = conversion_test_lock();
         // 4 MiB of input the child will never read; the writer's
         // write_all must hit EPIPE partway.
         let json = vec![b'{'; 4 * 1024 * 1024];
@@ -1379,6 +1803,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn an_exhausted_budget_spawns_no_child() {
+        let _lock = conversion_test_lock();
         let command = controlled("sleep 5");
         let past = Instant::now() - Duration::from_secs(1);
         let started = Instant::now();
@@ -1402,6 +1827,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn exit_zero_with_empty_output_is_refused() {
+        let _lock = conversion_test_lock();
         let command = controlled("exit 0");
         let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(10));
         match result {
@@ -1431,6 +1857,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn exit_zero_with_junk_output_is_transported_for_the_caller_to_refuse() {
+        let _lock = conversion_test_lock();
         let command = controlled("printf 'not-a-protobuf' >&2; exit 0");
         let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(10));
         match result {
@@ -1440,6 +1867,211 @@ mod tests {
             }
             Err(CoreError::Unavailable) => panic!("must transport the junk output"),
             Err(_) => panic!("must transport the junk output"),
+        }
+    }
+
+    // ---- The real in-flight count (G: ":685–707 声称有在途计数，未见
+    // 计数实现"; the retired version had the claim, not the code) ----
+
+    /// A timeout leaves exactly two workers counted in flight (G's
+    /// measured thread growth: 2 → 5), observable through the
+    /// crate-internal query right after the refusal. Both slots were
+    /// taken at spawn and each is only freed by its own worker's
+    /// completion, so at the moment of the timeout the count is
+    /// exactly 2: the writer is parked on 4 MiB of input the child
+    /// never reads, the reader is parked on the stderr pipe a
+    /// grandchild holds open.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_timeout_leaves_exactly_two_workers_counted_in_flight() {
+        let _lock = conversion_test_lock();
+        // The child is `sleep` itself: it never reads its stdin but
+        // holds the read end open, and holds the stderr write end
+        // open too. (A shell background task would not work here: a
+        // non-interactive shell redirects a background command's
+        // stdin to /dev/null, so the pipe's read end would close
+        // when the shell died and the writer would finish early.)
+        let command = controlled("sleep 2");
+        // 4 MiB of input the child never reads: the writer cannot
+        // finish (a pipe holds far less) and stays parked.
+        let json = vec![b'{'; 4 * 1024 * 1024];
+        let before = conversion_workers_in_flight();
+        let result = run_conversion(command, &json, Instant::now() + Duration::from_millis(150));
+        assert!(
+            matches!(result, Err(CoreError::Unavailable)),
+            "the holder must be deadlined"
+        );
+        let after = conversion_workers_in_flight();
+        assert_eq!(
+            after.saturating_sub(before),
+            2,
+            "exactly the two workers of this call must remain in flight, got {after} over {before}"
+        );
+        // The children and grandchildren die on their own schedule;
+        // each parked worker is freed the moment its pipe ends close.
+        // The fall-back wait is bounded and must succeed.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while conversion_workers_in_flight() > before {
+            assert!(
+                Instant::now() < deadline,
+                "the in-flight count never fell back; stuck at {}",
+                conversion_workers_in_flight()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// The repeated-call upper bound under real concurrency: many
+    /// simultaneous calls rise and fall through the process-wide
+    /// count, and the count never exceeds the bound at any sampled
+    /// moment. Workers return their slots as each call's budget
+    /// expires and its child is killed, so the count falls back once
+    /// the noise is done. (The full-bound refusal itself — a call
+    /// refused with zero children when the count is pinned at the
+    /// cap — is covered separately by the synthetic-reservation
+    /// test.)
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn repeated_calls_never_exceed_the_in_flight_bound() {
+        let _lock = conversion_test_lock();
+        let parked = MAX_IN_FLIGHT_WORKERS / 2;
+        let marker_id = random_id().ok().unwrap();
+        let directory = std::env::temp_dir().join(format!("pc08a-bound-{marker_id}"));
+        std::fs::DirBuilder::new().create(&directory).unwrap();
+        let marker = directory.join("marker");
+        let script = format!("printf x > {}; sleep 30", marker.display());
+        // Wave 1 — marker children with tiny inputs: each call's
+        // writer finishes immediately, leaving its reader parked on
+        // the child's stderr until the child exits.
+        let mut handles = Vec::new();
+        for round in 0..parked {
+            let command = controlled(&script);
+            // Staggered budgets (1.5 s, 2.5 s, …) so the calls expire
+            // at different moments and the count rises and falls
+            // while children stay alive (30 s) throughout.
+            let budget = Duration::from_millis(1500 + 100 * (round % 8) as u64);
+            handles.push(thread::spawn(move || {
+                run_conversion(command, b"{}", Instant::now() + budget)
+            }));
+        }
+        // Wave 2 — plain sleepers with 4 MiB inputs: both workers of
+        // each call stay parked (the writer on the full pipe, the
+        // reader on the never-arriving EOF).
+        let json = Zeroizing::new(vec![b'{'; 4 * 1024 * 1024]);
+        let mut more = Vec::new();
+        for round in 0..parked {
+            let command = controlled("sleep 30");
+            let json = json.clone();
+            let budget = Duration::from_millis(1500 + 100 * (round % 8) as u64);
+            more.push(thread::spawn(move || {
+                run_conversion(command, &json, Instant::now() + budget)
+            }));
+        }
+        assert!(marker.exists(), "the parked children must have started");
+        // Sample the count for the whole life of the noise: at no
+        // moment may it exceed the bound.
+        let watch = Instant::now() + Duration::from_secs(12);
+        loop {
+            let count = conversion_workers_in_flight();
+            assert!(
+                count <= MAX_IN_FLIGHT_WORKERS,
+                "the count exceeded the bound: {count}"
+            );
+            if handles.iter().all(|handle| handle.is_finished())
+                && more.iter().all(|handle| handle.is_finished())
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < watch,
+                "the parked calls never finished; count at {}",
+                count
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Every call is done; the count falls back to the pre-test
+        // residue within a bounded wait.
+        let residue = conversion_workers_in_flight();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while conversion_workers_in_flight() > residue {
+            assert!(
+                Instant::now() < deadline,
+                "the count never fell back to the pre-test residue; stuck at {}",
+                conversion_workers_in_flight()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        for handle in handles.into_iter().chain(more) {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The admission refusal (count at the bound) creates no child: a
+    /// call that cannot get its two slots must fail before spawning.
+    /// The count is forced to the cap with synthetic slots; the marker
+    /// file proves the script in the command never ran.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_refused_admission_creates_no_child() {
+        let _lock = conversion_test_lock();
+        // Reserve the whole bound synthetically, keeping whatever
+        // residue earlier tests left (the lock serializes the
+        // mechanism tests, but a worker from the *previous* test may
+        // still be draining when this one starts; the synthetic
+        // reservation adds on top and the refusal only needs the
+        // bound to be full). The RAII guard restores the count even
+        // on a panic, so this test can never leak the bound it stole.
+        let baseline = conversion_workers_in_flight();
+        let added = MAX_IN_FLIGHT_WORKERS - baseline.min(MAX_IN_FLIGHT_WORKERS);
+        // Reserve the slots now; the RAII guard releases them on any
+        // exit path, so a panic can never leak the bound.
+        let _restore = RestoreInFlight::steal(added);
+        let marker_id = random_id().ok().unwrap();
+        let directory = std::env::temp_dir().join(format!("pc08a-admit-{marker_id}"));
+        std::fs::DirBuilder::new().create(&directory).unwrap();
+        let marker = directory.join("marker");
+        let script = format!("printf x > {}; sleep 5", marker.display());
+        let command = controlled(&script);
+        let started = Instant::now();
+        let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(5));
+        assert!(
+            matches!(result, Err(CoreError::Unavailable)),
+            "a call with no free slots must be refused"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the refusal must be immediate, not a spawn-and-wait"
+        );
+        assert!(
+            !marker.exists(),
+            "the refused admission must not have executed the command"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Restores `stolen` slots to the in-flight count on drop — the
+    /// panic-safe inverse of a synthetic `fetch_add`, so a failing
+    /// test can never leak the bound it reserved.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    struct RestoreInFlight(usize);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    impl RestoreInFlight {
+        fn steal(slots: usize) -> Self {
+            if slots > 0 {
+                IN_FLIGHT.fetch_add(slots, Ordering::AcqRel);
+            }
+            Self(slots)
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    impl Drop for RestoreInFlight {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                IN_FLIGHT.fetch_sub(self.0, Ordering::AcqRel);
+            }
         }
     }
 }

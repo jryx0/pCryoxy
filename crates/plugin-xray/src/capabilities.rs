@@ -38,22 +38,86 @@ pub const ROUTING_RELOAD: &str = "routing_reload";
 /// executable pin for it (B1 lock approval) — the supervisor's `verify`
 /// already refuses without one, so the capability gate matches the
 /// verification gate.
+///
+/// This constant describes the **platform implementation** only: which
+/// targets the conversion channel is compiled for. It is NOT the
+/// availability answer; see [`HotConversionGate`] for the three-state
+/// decision that separates "implemented here" from "approved and
+/// verified here".
 pub const HOT_CONVERSION: bool =
     cfg!(windows) || cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+/// The three states of the hot-conversion capability on Linux x86_64
+/// (G §4: "须区分平台实现与已验收可用性，覆盖无钉、已钉未验、已验
+/// 三种状态。未获批准前保持关闭").
+///
+/// - [`NoPin`]: the lock carries no Linux executable pin. Nothing is
+///   executable-verified on this platform, so the capability is off.
+/// - [`PinnedUnverified`]: the lock carries a pin, but this process has
+///   never successfully verified a core against it. A pin landing in
+///   the lock does not by itself open the gate (G: "运行时只查钉值，
+///   落钉就会开放" is exactly the bug this state closes); the
+///   capability stays off until a verification actually succeeds here.
+/// - [`PinnedVerified`]: a core has been verified against the pin in
+///   this process. The capability is on.
+///
+/// Windows has no three-state lifecycle: the pin is part of the lock
+/// and verification is the same call, so availability is the platform
+/// arm. Targets without the channel report no capability at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HotConversionGate {
+    NoPin,
+    PinnedUnverified,
+    PinnedVerified,
+}
+
+/// Decides the gate from its two inputs. A pure function, exhaustively
+/// unit-tested: the platform arm, whether the lock pins a Linux
+/// executable, and whether this process has verified a core against
+/// that pin.
+pub fn hot_conversion_gate(
+    platform_arm: bool,
+    pin_present: bool,
+    verified_in_process: bool,
+) -> HotConversionGate {
+    if !platform_arm {
+        // Not implemented on this target: report NoPin (the features
+        // list derives from `Option<...>`-style checks and never
+        // includes hot conversion here either way).
+        return HotConversionGate::NoPin;
+    }
+    match (pin_present, verified_in_process) {
+        (false, _) => HotConversionGate::NoPin,
+        (true, false) => HotConversionGate::PinnedUnverified,
+        (true, true) => HotConversionGate::PinnedVerified,
+    }
+}
+
+impl HotConversionGate {
+    /// Whether the hot-conversion features may be advertised.
+    pub fn open(self) -> bool {
+        self == HotConversionGate::PinnedVerified
+    }
+}
 
 /// Whether the hot-conversion features may be reported **right now**.
 ///
 /// The platform arm (`HOT_CONVERSION`) is compiled in for Linux x86_64,
-/// but the capability stays **off at runtime** until
-/// `contracts/core-lock.json` carries a signed executable pin for the
-/// Linux asset (the B1 lock approval). The supervisor's `verify` refuses
-/// any core without that pin, so the reported capability must match the
-/// verification gate or the host would advertise routing reloads that
-/// every actual conversion then fails.
+/// but the capability stays **off at runtime** until a core has
+/// actually been verified against the lock's Linux executable pin in
+/// this process (see [`HotConversionGate`]): pin present but never
+/// verified keeps it off, and the supervisor's `verify` refusing means
+/// no verification can silently succeed either. The reported
+/// capability therefore matches the verification gate at every state.
 fn hot_conversion_available() -> bool {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        crate::supervisor::linux_executable_pin_present()
+        hot_conversion_gate(
+            HOT_CONVERSION,
+            crate::supervisor::linux_executable_pin_present(),
+            crate::supervisor::linux_core_verified_in_process(),
+        )
+        .open()
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
