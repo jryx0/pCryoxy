@@ -129,6 +129,7 @@ impl From<android::Android> for Platform {
 }
 impl Platform {
     fn backend(&self) -> &dyn Backend {
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         match &self.0 {
             #[cfg(windows)]
             PlatformKind::Windows(value) => value,
@@ -137,6 +138,10 @@ impl Platform {
             #[cfg(target_os = "android")]
             PlatformKind::Android(value) => value,
         }
+
+        // Only the empty enum itself is uninhabited. A reference still needs a match arm.
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        match self.0 {}
     }
 }
 
