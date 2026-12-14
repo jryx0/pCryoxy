@@ -187,14 +187,28 @@ impl Vault {
     }
 
     pub fn reopen(backend: impl Into<Platform>, version: VaultVersion) -> Result<Self, StoreError> {
-        let backend = backend.into();
-        let committed = Self::read_authenticated_version(&backend, version)?;
-        Ok(Self {
-            backend,
-            committed,
-            staged: BTreeMap::new(),
-            unknown: None,
-        })
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        {
+            let backend = backend.into();
+            let committed = Self::read_authenticated_version(&backend, version)?;
+            Ok(Self {
+                backend,
+                committed,
+                staged: BTreeMap::new(),
+                unknown: None,
+            })
+        }
+
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        {
+            // Converting directly to the empty Platform makes the match itself unreachable.
+            fn into_never<T>(value: impl Into<T>, never: fn(T) -> !) -> ! {
+                never(value.into())
+            }
+
+            let _ = version;
+            into_never(backend, |Platform(kind)| match kind {})
+        }
     }
 
     /// Restores a previously published version after a failed coordinated transaction.
