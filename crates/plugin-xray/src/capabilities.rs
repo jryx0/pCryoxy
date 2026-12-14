@@ -28,8 +28,14 @@ pub const OUTBOUND_SYNC: &str = "outbound_sync";
 pub const ROUTING_RELOAD: &str = "routing_reload";
 
 /// Changing outbounds or rules in a running core needs the core's own
-/// JSON-to-protobuf conversion, whose private return channel exists on Windows only.
-pub const HOT_CONVERSION: bool = cfg!(windows);
+/// JSON-to-protobuf conversion. On Windows the private return channel is a
+/// single-instance named pipe with a user-only DACL; on Linux the core's
+/// own `-o /proc/self/fd/2` mode delivers the protobuf through a private
+/// stderr pipe while the core's notices and log lines go to a discarded
+/// stdout. Both channels are private to the adapter, so both platforms
+/// report the capability; other platforms stay without it until their
+/// private channel is designed and pinned by their own card.
+pub const HOT_CONVERSION: bool = cfg!(windows) || cfg!(target_os = "linux");
 
 pub struct Capabilities {
     pub core_version: String,
