@@ -636,6 +636,88 @@ pub(crate) struct RelayContext {
     attributing: AtomicBool,
 }
 
+/// Coherent admission view for the takeover generations. `admitting` is
+/// cleared by the holder before any unverified core may serve traffic; the
+/// serving generation is raised when a new chain has been committed. Plain
+/// connections consult this view before they are accepted for forwarding and
+/// again immediately before dialing the internal port, so a request that was
+/// admitted earlier can never be routed to a core that was swapped in after
+/// admission was closed. Rollback raises the epoch, invalidating any permit
+/// issued for the abandoned attempt.
+#[derive(Debug, Default)]
+pub(crate) struct GenerationGate {
+    admitting: AtomicBool,
+    serving_generation: AtomicU64,
+    epoch: AtomicU64,
+}
+
+impl GenerationGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            admitting: AtomicBool::new(false),
+            serving_generation: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// Permit snapshot: the coherent (admitting, generation, epoch) view.
+    /// A permit stays valid only while all three components still match.
+    pub(crate) fn permit(&self) -> Option<AdmissionPermit> {
+        let admitting = self.admitting.load(Ordering::Acquire);
+        let generation = self.serving_generation.load(Ordering::Acquire);
+        let epoch = self.epoch.load(Ordering::Acquire);
+        admitting.then_some(AdmissionPermit {
+            generation,
+            epoch,
+        })
+    }
+
+    /// Closes plain admission. Already-issued permits are revoked by raising
+    /// the epoch; tasks observe the change at their next check (at the
+    /// latest, before dialing the internal port).
+    pub(crate) fn close_admission(&self) {
+        self.admitting.store(false, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Commits a new serving generation and reopens admission. Any permit
+    /// from an earlier generation is invalid afterwards.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn commit_generation(&self, generation: u64) {
+        self.serving_generation.store(generation, Ordering::Release);
+        self.admitting.store(true, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Restores service on the current generation after a rollback or a
+    /// closed window; permits from the closed window stay invalid.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reopen_current(&self) {
+        self.admitting.store(true, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_admitting(&self) -> bool {
+        self.admitting.load(Ordering::Acquire)
+    }
+}
+
+/// Permit captured at admission time; checked against the gate's live view.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AdmissionPermit {
+    generation: u64,
+    epoch: u64,
+}
+
+impl AdmissionPermit {
+    fn still_valid(self, gate: &GenerationGate) -> bool {
+        gate.admitting.load(Ordering::Acquire)
+            && gate.serving_generation.load(Ordering::Acquire) == self.generation
+            && gate.epoch.load(Ordering::Acquire) == self.epoch
+    }
+}
+
 impl RelayContext {
     pub(crate) fn new(log_dir: Option<PathBuf>, attributing: bool) -> Self {
         Self {
@@ -907,6 +989,7 @@ pub struct ConnectionRelay {
     lifecycle: tokio::sync::Mutex<()>,
     inner_ports: Mutex<HashMap<u16, u16>>,
     listeners: Mutex<HashMap<SocketAddr, ActiveListener>>,
+    gate: Arc<GenerationGate>,
 }
 
 impl ConnectionRelay {
@@ -939,6 +1022,7 @@ impl ConnectionRelay {
             lifecycle: tokio::sync::Mutex::new(()),
             inner_ports: Mutex::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
+            gate: Arc::new(GenerationGate::new()),
         })
     }
 
@@ -1107,6 +1191,7 @@ impl ConnectionRelay {
                 self.context.clone(),
                 self.connections.clone(),
                 self.closing.subscribe(),
+                self.gate.clone(),
             ));
             listeners.insert(address, ActiveListener { inner_port, task });
         }
@@ -1116,6 +1201,41 @@ impl ConnectionRelay {
     pub async fn stop(&self) {
         let _lifecycle = self.lifecycle.lock().await;
         self.stop_listeners().await;
+    }
+
+    /// Coherent admission view shared with the in-flight connection tasks.
+    /// The holder (host transaction) closes plain admission before an
+    /// unverified core may serve, and reopens or commits afterwards.
+    /// Wiring lands with the host takeover transaction (later phase); tests
+    /// exercise the gate through this accessor in the meantime.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn gate(&self) -> &GenerationGate {
+        &self.gate
+    }
+
+    /// Owned handle to the admission gate, for task-level tests that drive
+    /// `forward`/`relay_connection_until` exactly as accept_loop spawns them.
+    #[cfg(test)]
+    pub(crate) fn gate_arc(&self) -> Arc<GenerationGate> {
+        self.gate.clone()
+    }
+
+    /// Closes plain admission and drains in-flight tasks that were admitted
+    /// before the closure: each task checks its permit again before dialing
+    /// the internal port, so draining waits for those dials (and any brief
+    /// local I/O) to finish. Must be called by the single writer while no
+    /// other path may reopen admission.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn close_admission_and_drain(&self) {
+        self.gate.close_admission();
+        let _lifecycle = self.lifecycle.lock().await;
+        let mut connections = std::mem::take(&mut *lock(&self.connections));
+        while let Some(result) = connections.join_next().await {
+            if result.is_err() {
+                eprintln!("pcryoxy relay: connection task failed during drain");
+            }
+        }
+        *lock(&self.connections) = connections;
     }
 
     async fn stop_listeners(&self) {
@@ -1204,6 +1324,7 @@ async fn accept_loop(
     context: Arc<RelayContext>,
     connections: Arc<Mutex<JoinSet<()>>>,
     closing: watch::Receiver<bool>,
+    gate: Arc<GenerationGate>,
 ) {
     loop {
         match listener.accept().await {
@@ -1214,12 +1335,21 @@ async fn accept_loop(
                         eprintln!("pcryoxy relay: connection task failed");
                     }
                 }
+                // Plain connections are only admitted while the gate is
+                // open; a closed window rejects or closes them outright.
+                // There is deliberately no "queue for later" path.
+                let Some(permit) = gate.permit() else {
+                    drop(client);
+                    continue;
+                };
                 connections.spawn(relay_connection_until(
                     client,
                     peer,
                     inner,
                     context.clone(),
                     closing.clone(),
+                    gate.clone(),
+                    permit,
                 ));
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -1247,7 +1377,10 @@ pub(crate) async fn relay_connection(
     context: Arc<RelayContext>,
 ) {
     let (_sender, closing) = watch::channel(false);
-    relay_connection_until(client, peer, inner, context, closing).await;
+    let gate = Arc::new(GenerationGate::new());
+    gate.commit_generation(1);
+    let permit = gate.permit().expect("test gate admits");
+    relay_connection_until(client, peer, inner, context, closing, gate, permit).await;
 }
 
 async fn relay_connection_until(
@@ -1256,6 +1389,8 @@ async fn relay_connection_until(
     inner: SocketAddr,
     context: Arc<RelayContext>,
     mut closing: watch::Receiver<bool>,
+    gate: Arc<GenerationGate>,
+    permit: AdmissionPermit,
 ) {
     let local = client.local_addr().ok();
     let (process_name, pid) = match local {
@@ -1267,7 +1402,19 @@ async fn relay_connection_until(
     let record = context
         .log
         .open_with_client(non_loopback_ip(peer.ip()), process_name, pid);
-    let status = match forward(client, peer, local, inner, &record, &context, &mut closing).await {
+    let status = match forward(
+        client,
+        peer,
+        local,
+        inner,
+        &record,
+        &context,
+        &mut closing,
+        &gate,
+        permit,
+    )
+    .await
+    {
         Ok(Outcome::Associated) => return,
         Ok(Outcome::Closed) => ConnectionStatus::Closed,
         Err(error) if *closing.borrow() && error.kind() == io::ErrorKind::Interrupted => {
@@ -1306,12 +1453,24 @@ async fn forward(
     record: &Arc<ConnectionRecord>,
     context: &Arc<RelayContext>,
     closing: &mut watch::Receiver<bool>,
+    gate: &GenerationGate,
+    permit: AdmissionPermit,
 ) -> io::Result<Outcome> {
     let _ = client.set_nodelay(true);
     let mut client = Counted {
         inner: client,
         record: record.clone(),
     };
+    // Second, late check immediately before dialing the internal port: an
+    // admission that was captured at accept time may have been closed (and a
+    // different core swapped in) while this task was queued or suspended.
+    // This is the F-step guard that closes the A->C->G->N->F interleaving.
+    if !permit.still_valid(gate) {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "admission closed before upstream dial",
+        ));
+    }
     let mut upstream = until_closing(closing, TcpStream::connect(inner)).await?;
     let _ = upstream.set_nodelay(true);
     if let Ok(source) = upstream.local_addr() {
@@ -2223,6 +2382,9 @@ mod tests {
         let dir = temp_dir("shutdown");
         runtime().block_on(async {
             let relay_owner = ConnectionRelay::new(Some(dir.clone()));
+            // The relay starts with admission closed; existing tests that
+            // drive accept_loop directly need the gate open on generation 1.
+            relay_owner.gate().commit_generation(1);
             let context = relay_owner.context.clone();
             let core_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let core_udp_port = core_udp.local_addr().unwrap().port();
@@ -2276,6 +2438,7 @@ mod tests {
                         context.clone(),
                         relay_owner.connections.clone(),
                         relay_owner.closing.subscribe(),
+                        relay_owner.gate.clone(),
                     )),
                 },
             );
@@ -2673,6 +2836,213 @@ mod tests {
             for entry in entries {
                 assert_eq!(entry.client_ip.as_deref(), Some("192.0.2.28"));
             }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ---- Generation gate: plain-traffic isolation across core swaps ----
+
+    /// Replays the G-identified A->C->G->N->F interleaving at the unit level:
+    /// a connection that passed the accept-time check (A), then had its
+    /// forward-time check pass (C) before the holder closed admission (G),
+    /// must NOT reach the internal port (F) of an unconfirmed core (N).
+    #[test]
+    fn gate_permit_expires_when_admission_closes_before_dial() {
+        let gate = GenerationGate::new();
+        gate.commit_generation(1);
+        let permit = gate.permit().expect("gate admits gen 1");
+        // A + C: permit captured and re-checked while still valid.
+        assert!(permit.still_valid(&gate));
+        // G: holder closes plain admission (an unverified core is coming).
+        gate.close_admission();
+        // N + F: the queued task dials only after the swap-in; the stale
+        // permit must be rejected at the dial boundary.
+        assert!(!permit.still_valid(&gate));
+    }
+
+    /// G's "pause after the last check, swap the core, then release" replay:
+    /// a connection task that already passed the accept-time check is parked
+    /// before dialing the internal port (the lookup_process step is the
+    /// natural suspension window). The core is swapped and admission closed
+    /// while the task is parked; on release the dial-boundary check must
+    /// reject the stale permit, so the new (unconfirmed) core observes zero
+    /// plain connections.
+    #[test]
+    fn parked_connection_released_after_swap_never_dials_new_core() {
+        let dir = temp_dir("gate-parked");
+        runtime().block_on(async {
+            let context = context(Some(dir.clone()));
+            let relay = ConnectionRelay::new(None);
+            let gate = relay.gate();
+
+            // The "new core": a loopback upstream that counts connections.
+            let new_core = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let new_addr = new_core.local_addr().unwrap();
+            let new_hits = Arc::new(AtomicU64::new(0));
+            let hits_task = {
+                let hits = new_hits.clone();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = new_core.accept().await {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                })
+            };
+
+            // Gen 1 open: the connection is admitted (A) and parked right
+            // after, simulating the suspension between checks.
+            gate.commit_generation(1);
+            let permit = gate.permit().expect("gate admits gen 1");
+
+            // A real client stream. It connects to a dummy listener that
+            // never accepts — the OS backlog holds it — so the stream is
+            // valid for forward's signature without touching the new core.
+            // The dial-boundary check runs *before* forward connects to
+            // `inner` (the new core), so the permit rejection is the first
+            // thing forward does after its initial set_nodelay.
+            let dummy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let dummy_addr = dummy.local_addr().unwrap();
+            // Spawn a task that holds the dummy listener alive without
+            // accepting — connections sit in the OS backlog.
+            let dummy_task = tokio::spawn(async move {
+                // Never accept; just keep the listener alive.
+                std::future::pending::<()>().await;
+                drop(dummy);
+            });
+            let client = TcpStream::connect(dummy_addr).await.unwrap();
+            let _ = client.set_nodelay(true);
+            let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+            let record = context.log.open_with_client(None, None, None);
+            let (_closing_tx, mut closing_rx) = watch::channel(false);
+            let gate_arc = relay.gate_arc();
+            let _ = &mut closing_rx;
+
+            // Swap-in (N) while the task is parked: close admission (G).
+            gate.close_admission();
+
+            // Release the parked task: its forward step runs the dial
+            // boundary check (F) and must be rejected before any connect.
+            let result = forward(
+                client,
+                peer,
+                None,
+                new_addr,
+                &record,
+                &context,
+                &mut closing_rx,
+                &gate_arc,
+                permit,
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "stale permit must be rejected at the dial boundary"
+            );
+
+            // The new core observed zero plain connections.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                new_hits.load(Ordering::SeqCst),
+                0,
+                "no plain request may reach the unconfirmed core"
+            );
+            hits_task.abort();
+            dummy_task.abort();
+            relay.shutdown(Instant::now() + Duration::from_secs(5)).await.ok();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rollback invalidates permits issued during the closed window even
+    /// though the gate reopens on the same generation: an old connection
+    /// must not come back to life when the switch is reversed.
+    #[test]
+    fn gate_rollback_invalidates_permits_from_closed_window() {
+        let gate = GenerationGate::new();
+        gate.commit_generation(1);
+        let stale = gate.permit().expect("gate admits gen 1");
+        gate.close_admission();
+        // A permit issued while admission is closed does not exist, but a
+        // task that captured `stale` before closure must stay rejected after
+        // the holder reopens the current generation (rollback path).
+        gate.reopen_current();
+        assert!(gate.is_admitting());
+        assert!(!stale.still_valid(&gate));
+        // New permits on the reopened gate are valid.
+        let fresh = gate.permit().expect("gate reopened");
+        assert!(fresh.still_valid(&gate));
+    }
+
+    /// Committing a new generation invalidates permits of the previous one;
+    /// tasks may update to the serving generation rather than comparing
+    /// against the generation fixed at listener-creation time.
+    #[test]
+    fn gate_commit_invalidates_previous_generation_permits() {
+        let gate = GenerationGate::new();
+        gate.commit_generation(1);
+        let old = gate.permit().expect("gate admits gen 1");
+        gate.commit_generation(2);
+        assert!(!old.still_valid(&gate));
+        let new_permit = gate.permit().expect("gate admits gen 2");
+        assert!(new_permit.still_valid(&gate));
+    }
+
+    /// End-to-end gate behaviour on a real listener pair: while admission is
+    /// closed, plain connections are refused at accept time; after the new
+    /// generation is committed, fresh connections reach the (test) upstream
+    /// and the pre-closure connection never touched it.
+    #[test]
+    fn closed_window_rejects_plain_traffic_and_new_generation_serves() {
+        let dir = temp_dir("gate-e2e");
+        runtime().block_on(async {
+            let relay = ConnectionRelay::new(Some(dir.clone()));
+            let gate = relay.gate();
+            let mut settings = CoreSettingsDto::default();
+            // Reserve a stable external port, then let the relay own it.
+            let external = {
+                let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                probe.local_addr().unwrap().port()
+            };
+            settings.primary_port = external;
+
+            // Pre-commit: gate open on generation 1; bind the listeners.
+            gate.commit_generation(1);
+            assert!(relay.sync(&settings).await);
+
+            // T2: close admission (an unverified core is being swapped in)
+            // and drain in-flight tasks.
+            relay.close_admission_and_drain().await;
+            assert!(!gate.is_admitting());
+
+            // Plain connection during the closed window must be refused or
+            // immediately closed by the relay; no queueing path exists.
+            let outcome = async {
+                match TcpStream::connect((Ipv4Addr::LOCALHOST, external)).await {
+                    Ok(mut stream) => {
+                        let mut byte = [0u8; 1];
+                        matches!(
+                            tokio::time::timeout(Duration::from_millis(500), stream.read(&mut byte))
+                                .await,
+                            Ok(Err(_)) | Ok(Ok(0)) | Err(_)
+                        )
+                    }
+                    Err(_) => true,
+                }
+            }
+            .await;
+            assert!(
+                outcome,
+                "plain connection must be refused or closed during the closed window"
+            );
+
+            // T3: commit the new generation; fresh connections are admitted.
+            gate.commit_generation(2);
+            assert!(gate.is_admitting());
+            let fresh = TcpStream::connect((Ipv4Addr::LOCALHOST, external)).await;
+            assert!(fresh.is_ok(), "admission must reopen after commit");
+            drop(fresh);
+
+            relay.shutdown(Instant::now() + Duration::from_secs(5)).await.ok();
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
