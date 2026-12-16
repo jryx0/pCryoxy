@@ -129,6 +129,7 @@ impl From<android::Android> for Platform {
 }
 impl Platform {
     fn backend(&self) -> &dyn Backend {
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         match &self.0 {
             #[cfg(windows)]
             PlatformKind::Windows(value) => value,
@@ -137,6 +138,10 @@ impl Platform {
             #[cfg(target_os = "android")]
             PlatformKind::Android(value) => value,
         }
+
+        // Only the empty enum itself is uninhabited. A reference still needs a match arm.
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        match self.0 {}
     }
 }
 
@@ -182,14 +187,28 @@ impl Vault {
     }
 
     pub fn reopen(backend: impl Into<Platform>, version: VaultVersion) -> Result<Self, StoreError> {
-        let backend = backend.into();
-        let committed = Self::read_authenticated_version(&backend, version)?;
-        Ok(Self {
-            backend,
-            committed,
-            staged: BTreeMap::new(),
-            unknown: None,
-        })
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        {
+            let backend = backend.into();
+            let committed = Self::read_authenticated_version(&backend, version)?;
+            Ok(Self {
+                backend,
+                committed,
+                staged: BTreeMap::new(),
+                unknown: None,
+            })
+        }
+
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        {
+            // Converting directly to the empty Platform makes the match itself unreachable.
+            fn into_never<T>(value: impl Into<T>, never: fn(T) -> !) -> ! {
+                never(value.into())
+            }
+
+            let _ = version;
+            into_never(backend, |Platform(kind)| match kind {})
+        }
     }
 
     /// Restores a previously published version after a failed coordinated transaction.
