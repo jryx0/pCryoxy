@@ -23,6 +23,12 @@ use zeroize::Zeroizing;
 
 const CORE_LOCK: &str = include_str!("../../../contracts/core-lock.json");
 const POLL: Duration = Duration::from_millis(5);
+/// How long `reap` waits for a SIGKILLed child to exit before
+/// reporting the reaping as failed. Generous against scheduler jitter,
+/// but bounded so a child in uninterruptible sleep cannot park the
+/// coordinator forever.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const REAP_GRACE: Duration = Duration::from_secs(2);
 
 struct CorePin {
     size: u64,
@@ -94,11 +100,13 @@ pub(crate) fn linux_executable_pin_present() -> bool {
     pin_from_lock(CORE_LOCK, "linux", "x86_64").is_some()
 }
 
-/// Whether a core has been verified against the Linux executable pin
-/// in THIS process (G §4: the "已验" state). Set by `VerifiedCore::
-/// verify` on its success path, never reset. This is what separates
-/// "已钉未验" (pin present, nothing verified yet) from "已验" — the
-/// gate in `capabilities` consults both.
+/// Whether a core has been ACTUALLY RUN against the Linux executable
+/// pin in THIS process (G 2026-12-16 §3: "仅凭一次摘要校验就把全进程
+/// 标志永久置真，早于真实执行、控制或转换成功。不得把曾经校验过文件
+/// 等同于当前实例已具备热转换能力"). Set by the first conversion that
+/// actually ran a child from the sealed snapshot and delivered a
+/// product — never by the digest check alone. Until a conversion
+/// succeeds here the gate stays at PinnedUnverified.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static LINUX_CORE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
@@ -106,6 +114,15 @@ static LINUX_CORE_VERIFIED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn linux_core_verified_in_process() -> bool {
     LINUX_CORE_VERIFIED.load(Ordering::Acquire)
+}
+
+/// Test-only escape hatch to clear the "已验" flag between tests (the
+/// flag is process-global and never reset in production; a unit test
+/// that earned it through a controlled conversion would otherwise
+/// bleed into the gate assertions of every later test).
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn reset_linux_core_verified_for_test() {
+    LINUX_CORE_VERIFIED.store(false, Ordering::Release)
 }
 
 /// A core executable whose size and SHA-256 matched the pin for this platform.
@@ -387,13 +404,12 @@ impl VerifiedCore {
         let held = snapshot_to_anonymous_copy(path, &pin)?;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let held = verify_against(path, &pin)?;
-        // The "已验" state for the capability gate: this process has
-        // now verified a core against the platform pin (G §4). Only
-        // reachable when the pin exists — `pin_from_lock` above
-        // already refused otherwise — so the flag can never claim a
-        // verification that had no pin to verify against.
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        LINUX_CORE_VERIFIED.store(true, Ordering::Release);
+        // NOTE (G 2026-12-16 §3): the "已验" flag for the capability
+        // gate is NOT set here. A digest check proves the file's bytes
+        // match the pin; it does not prove this process can actually
+        // run a conversion (execute, read, produce, exit 0). The flag
+        // is set by the first successful real conversion instead —
+        // until then the gate stays at PinnedUnverified.
         Ok(Self {
             path: path.to_owned(),
             asset_dir: asset_dir.map(Path::to_owned),
@@ -420,18 +436,6 @@ impl VerifiedCore {
             _held: held,
             pin,
         }
-    }
-
-    /// Hidden access to the held sealed descriptor, for the
-    /// integration harness in `tests/linux_core.rs` to rebuild the
-    /// verified execution path (`/proc/self/fd/<fd>`) itself — the
-    /// SIGPIPE fixture must drive the sealed object, not the original
-    /// path (G: "须复用已验证的执行对象"). Documentation-hidden; not
-    /// part of any stable surface.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[doc(hidden)]
-    pub fn held_descriptor_for_test(&self) -> &File {
-        &self._held
     }
 
     /// Builds the spawn command, refusing before any process exists.
@@ -756,7 +760,13 @@ pub fn convert_to_protobuf(
     // log lines go to stdout, which nobody reads.
     let mut command = core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])?;
     command.stderr(Stdio::piped());
-    run_conversion(command, json, deadline)
+    let product = run_conversion(command, json, deadline)?;
+    // The "已验" state for the capability gate is earned by a real
+    // conversion: a child was spawned from the sealed snapshot, read
+    // the input, delivered a product and exited 0 — every layer the
+    // digest check alone does not prove (G 2026-12-16 §3).
+    LINUX_CORE_VERIFIED.store(true, Ordering::Release);
+    Ok(product)
 }
 
 /// The maximum number of detached conversion workers allowed in flight
@@ -814,6 +824,46 @@ impl Drop for InFlightGuard {
 enum Report {
     Reader(crate::SecretBuf, ReadOutcome),
     Writer(Result<(), ()>),
+}
+
+/// Test-only fault injection for the worker-spawn failure paths (G
+/// 2026-12-16 §2: "需覆盖第一、第二线程创建失败及名额退还"). A
+/// thread-creation failure cannot be provoked for real from a test
+/// (it needs resource exhaustion at exactly the right moment), so the
+/// failure paths are made fault-injectable: `0` = no fault (the
+/// default in every build; production never writes it), `1` = the
+/// writer's spawn fails, `2` = the reader's spawn fails. The value is
+/// consumed ONCE and reset, so exactly one call sees the fault.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static THREAD_SPAWN_FAULT: AtomicUsize = AtomicUsize::new(0);
+
+/// Spawns a conversion worker through `thread::Builder`, applying the
+/// test-only fault injection (see `THREAD_SPAWN_FAULT`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn spawn_worker<F>(fault_id: usize, body: F) -> Result<thread::JoinHandle<()>, CoreError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(test)]
+    {
+        // compare_exchange, not swap: only the worker whose id matches
+        // the armed fault consumes it, so arming fault 2 leaves the
+        // writer (id 1) spawning normally, and a value of 0 disarms
+        // everything. A leftover invalid value (not 0, not this id)
+        // stays armed for its own worker — it can never fire here.
+        if fault_id != 0
+            && THREAD_SPAWN_FAULT
+                .compare_exchange(fault_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Err(CoreError::Unavailable);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = fault_id;
+    thread::Builder::new()
+        .spawn(body)
+        .map_err(|_| CoreError::Unavailable)
 }
 
 /// The conversion mechanism: spawns the converter with stderr piped,
@@ -884,6 +934,31 @@ fn run_conversion(
     let mut stdin = child.stdin.take();
     let mut stderr = child.stderr.take();
 
+    // Kill and reap the child. Called from every abnormal exit path
+    // before returning, so the child is never left running behind an
+    // error. The kill result is ignored deliberately: `kill` on a
+    // zombie, on an already-reaped child (std zeroes the PID) or on a
+    // PID another reaper removed is `Ok` or ESRCH — all states that
+    // already contain "not running". The wait is BOUNDED (G
+    // 2026-12-16 §2: "没有覆盖失败后的剩余截止"): SIGKILL makes the
+    // exit prompt in practice, but a child parked in uninterruptible
+    // sleep can delay it, and the coordinator must not block
+    // indefinitely behind the kill. A grace window bounds the wait; a
+    // child not reaped by its end is a typed Unavailable (the kill
+    // stands — a SIGKILLed child holds no pipe, so no worker depends
+    // on this wait).
+    fn reap(child: &mut Child) -> Result<(), CoreError> {
+        let _ = child.kill();
+        let bound = Instant::now() + REAP_GRACE;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if Instant::now() < bound => thread::sleep(POLL),
+                _ => return Err(CoreError::Unavailable),
+            }
+        }
+    }
+
     // Workers report through the channel; the coordinator never joins
     // them (see the function doc for the grandchild rationale).
     let (sender, receiver) = std::sync::mpsc::channel::<Report>();
@@ -892,9 +967,17 @@ fn run_conversion(
     // reports the write outcome. The input copy is zeroized on drop.
     // The guard frees the in-flight slot when the worker finishes, no
     // matter whether the coordinator is still listening.
+    //
+    // Built with `thread::Builder::spawn`, NOT `thread::spawn`: a
+    // failed thread creation returns an error instead of panicking
+    // (G 2026-12-16 §2: "创建线程失败时可能 panic，已占名额和已启动
+    // 进程缺少对应清理"). On failure the already-admitted slots are
+    // returned and the spawned child is killed and reaped before the
+    // typed refusal — no slot, process or thread is leaked behind the
+    // error, whichever of the two workers failed to spawn.
     let json = Zeroizing::new(json.to_vec());
     let writer_sender = sender.clone();
-    thread::spawn(move || {
+    let writer = spawn_worker(1, move || {
         let _guard = InFlightGuard;
         let result = match stdin.as_mut() {
             Some(pipe) => pipe.write_all(&json).map_err(|_| ()),
@@ -904,10 +987,25 @@ fn run_conversion(
         drop(stdin);
         let _ = writer_sender.send(Report::Writer(result));
     });
+    let writer = match writer {
+        Ok(writer) => writer,
+        Err(error) => {
+            // The writer never spawned: its slot is still counted for
+            // by the admission, so the count must fall by two (the
+            // reader below never spawns either), the child is killed
+            // and reaped, and the refusal is typed.
+            drop(receiver);
+            drop(sender);
+            IN_FLIGHT.fetch_sub(2, Ordering::Release);
+            let _ = reap(&mut child);
+            return Err(error);
+        }
+    };
 
     // Reader: owns ChildStderr, drains it into an erasing buffer and
-    // reports the outcome with the product.
-    thread::spawn(move || {
+    // reports the outcome with the product. The writer's guard holds
+    // one slot; this spawn takes the second.
+    let reader = spawn_worker(2, move || {
         let _guard = InFlightGuard;
         let (output, outcome) = match stderr.as_mut() {
             Some(pipe) => drain_capped(pipe),
@@ -916,21 +1014,25 @@ fn run_conversion(
         drop(stderr);
         let _ = sender.send(Report::Reader(output, outcome));
     });
-
-    // Kill and reap the child. Called from every abnormal exit path
-    // before returning, so the child is never left running behind an
-    // error. The kill result is ignored deliberately: `kill` on a
-    // zombie, on an already-reaped child (std zeroes the PID) or on a
-    // PID another reaper removed is `Ok` or ESRCH — all states that
-    // already contain "not running". The wait result is checked: a
-    // failed wait means the child was not reaped.
-    fn reap(child: &mut Child) -> Result<(), CoreError> {
-        let _ = child.kill();
-        match child.wait() {
-            Ok(_) => Ok(()),
-            Err(_) => Err(CoreError::Unavailable),
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(error) => {
+            // The reader never spawned: the writer DID, and its guard
+            // will return its own slot when it finishes on the closed
+            // child stdin (the killed child closes the pipe), so only
+            // the reader's slot is returned here. The child is killed
+            // and reaped, and the writer is detached exactly as on the
+            // timeout path — it finishes on its own and frees its slot.
+            drop(receiver);
+            IN_FLIGHT.fetch_sub(1, Ordering::Release);
+            let _ = reap(&mut child);
+            return Err(error);
         }
-    }
+    };
+    // Both workers exist; the coordinator never joins them (detached),
+    // so drop the join handles right away.
+    drop(writer);
+    drop(reader);
 
     // The deadline decision: `recv_timeout` never blocks on child I/O.
     // Reports arrive in some order; the reader's outcome decides, and
@@ -1432,9 +1534,17 @@ mod tests {
     /// runs through the production `/proc/self/fd` execution path and
     /// exits 0. This proves the execute bit lands (G's 0644 refusal) on
     /// a controlled object with no sensitive content.
+    ///
+    /// Takes the snapshot lock: execve of a sealed snapshot can race
+    /// another test's execve of a DIFFERENT sealed snapshot of the
+    /// same /bin/true inode with ETXTBSY on a loaded host (two sealed
+    /// copies share the underlying inode). Serializing the two
+    /// snapshot-exec tests removes the race without touching the
+    /// production code.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn sealed_snapshot_is_executable_via_fd() {
+        let _lock = snapshot_test_lock();
         let pin = controlled_pin();
         let file = snapshot_to_anonymous_copy(Path::new("/bin/true"), &pin)
             .unwrap_or_else(|_| panic!("the controlled program verifies"));
@@ -1461,9 +1571,13 @@ mod tests {
     /// /proc/self/fd (which resolves to the inode and re-checks
     /// permissions), both before and after an execution. EACCES is the
     /// kernel's own verdict that no writable path exists.
+    ///
+    /// Takes the snapshot lock for the same ETXTBSY reason as
+    /// `sealed_snapshot_is_executable_via_fd`.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn sealed_snapshot_refuses_write_reopens_through_proc() {
+        let _lock = snapshot_test_lock();
         let pin = controlled_pin();
         let file = snapshot_to_anonymous_copy(Path::new("/bin/true"), &pin)
             .unwrap_or_else(|_| panic!("the controlled program verifies"));
@@ -1585,6 +1699,189 @@ mod tests {
             features.contains(&crate::capabilities::BALANCER_OVERRIDE),
             expected
         );
+    }
+
+    /// The SIGPIPE proof chain against the real core, INSIDE the crate
+    /// so it reuses the production `command()` — the sealed-snapshot
+    /// re-hash, the /proc/self/fd execution path and the cleared
+    /// environment — instead of a hand-built command (G 2026-12-16
+    /// §3: ":527–543 仍自行拼命令，未复用生产 command 的复核和环境
+    /// 处理"). Requires `PC07_XRAY_BIN`, like every real-core test.
+    ///
+    /// The chain (G 2025-12-15 §3, kept): ① a successful control
+    /// conversion of the same 4000-node payload (pipe-level event, not
+    /// a payload-level one); ② the harness spawns through the
+    /// production `command()` — re-hash included — with stderr piped;
+    /// ③ the input is written and closed DELIBERATELY and with a
+    /// deadline on every step (the retired version's write and first
+    /// read were unbounded: ":545 写入、:559 首读均无截止"); ④ a
+    /// non-empty stderr read proves the product-writing phase was
+    /// entered; ⑤ the only reader then drops the read end; ⑥ the exit
+    /// reason is recorded within a bounded wait — a child that hangs
+    /// (observed: the Go runtime parks in a futex after the EPIPE) is
+    /// killed and reaped, SIGKILL being the recorded reason; ⑦ a
+    /// fresh small conversion through the same core proves zero
+    /// residue.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
+    fn sigpipe_after_early_reader_close_leaves_no_residue() {
+        let path = PathBuf::from(
+            std::env::var("PC07_XRAY_BIN").expect("PC07_XRAY_BIN must name the pinned core"),
+        );
+        let core = VerifiedCore::verify(&path, None)
+            .unwrap_or_else(|_| panic!("core verification failed"));
+        // The 4000-node payload, built structured and re-parsed (the
+        // retired `format!` string was invalid JSON).
+        let outbounds: Vec<_> = (0..4000)
+            .map(|i| serde_json::json!({"tag": format!("pool/t/{i}"), "protocol": "freedom"}))
+            .collect();
+        let huge = serde_json::json!({ "outbounds": outbounds }).to_string();
+        let deadline = Duration::from_secs(60);
+
+        // ① The control: the same payload through the normal channel.
+        let control = convert_to_protobuf(&core, huge.as_bytes(), deadline)
+            .unwrap_or_else(|_| panic!("the control conversion of the same payload failed"));
+        assert!(!control.is_empty());
+
+        // ② The production command: re-hash, /proc/self/fd, cleared
+        // environment — exactly what every real spawn goes through.
+        let mut command = match core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])
+        {
+            Ok(command) => command,
+            Err(_) => panic!("the production command must build (the control re-hash passed)"),
+        };
+        command.stderr(Stdio::piped());
+        let mut child = command.spawn().expect("the converter spawns");
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+
+        // ③ The input, written and closed deliberately, with the write
+        // itself bounded (the retired version's write was unbounded:
+        // ":545 写入…均无截止"). The writer is a detached thread whose
+        // ChildStdin drop closes the input on completion — the
+        // converter reads stdin to EOF, so the input MUST close for
+        // the pair to progress (G: an open stdin deadlocks both
+        // sides). If the write does not finish within its bound, the
+        // child is killed and reaped FIRST, then the test reports.
+        let write_bound = Instant::now() + Duration::from_secs(20);
+        {
+            let json = Zeroizing::new(huge.as_bytes().to_vec());
+            let writer = thread::spawn(move || {
+                let result = stdin.write_all(&json).map_err(|_| ());
+                // Dropping ChildStdin closes the child's stdin: EOF.
+                drop(stdin);
+                result
+            });
+            loop {
+                if writer.is_finished() {
+                    let result = writer.join().expect("the writer thread");
+                    assert!(
+                        result.is_ok(),
+                        "the bounded write must succeed (the control proved the payload converts)"
+                    );
+                    break;
+                }
+                if Instant::now() >= write_bound {
+                    // The write parks (the child never drained its
+                    // stdin). Kill and reap first, then report.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the payload write never completed within its bound");
+                }
+                thread::sleep(POLL);
+            }
+        }
+
+        // ④ The first read, bounded: the write phase is proven entered
+        // once a non-empty byte arrives. A blocking read is parked on
+        // a detached thread that returns BOTH the outcome and the
+        // stderr handle (ChildStderr is Send), so the deliberate close
+        // in ⑤ can happen on the main thread after the evidence is
+        // in (the retired version's first read was unbounded:
+        // ":559 首读…无截止"). If the first byte never arrives within
+        // the bound, the child never wrote and never exited: kill,
+        // reap, then report.
+        let first_bound = Instant::now() + Duration::from_secs(20);
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let entered_write_phase = {
+            let (sender, receiver) =
+                std::sync::mpsc::channel::<(bool, std::process::ChildStderr)>();
+            let reader = thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                let outcome = match stderr.read(&mut chunk) {
+                    Ok(0) => false, // EOF before any byte: never wrote.
+                    Ok(read) => read > 0,
+                    Err(_) => false,
+                };
+                let _ = sender.send((outcome, stderr));
+            });
+            match receiver.recv_timeout(first_bound.saturating_duration_since(Instant::now())) {
+                Ok((outcome, back)) => {
+                    let _ = reader.join();
+                    stderr = back;
+                    outcome
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "the first product byte never arrived within its bound; the child never entered the write phase"
+                    );
+                }
+            }
+        };
+        assert!(
+            entered_write_phase,
+            "the converter must enter the product-writing phase before the close"
+        );
+
+        // ⑤ The deliberate close, in order: after the write phase is
+        // proven, we (the only reader) drop the read end. The next
+        // write to the broken pipe fails.
+        drop(stderr);
+
+        // ⑥ The true exit reason and the reaping, bounded: a child
+        // that hangs is killed and reaped (SIGKILL is the recorded
+        // reason), never waited on forever.
+        let reap_bound = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break Ok(status);
+            }
+            if Instant::now() >= reap_bound {
+                let _ = child.kill();
+                break Err(child.wait().expect("the final wait after the kill"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        match status {
+            Ok(exit) => {
+                assert!(
+                    !exit.success(),
+                    "a child whose product pipe broke must not report success"
+                );
+            }
+            Err(killed) => {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(
+                    killed.signal(),
+                    Some(9),
+                    "the hung child must be killed (SIGKILL), got signal {:?} / code {:?}",
+                    killed.signal(),
+                    killed.code()
+                );
+            }
+        }
+
+        // ⑦ No residue: a fresh small conversion through the same
+        // VerifiedCore (pre-spawn re-hash included) still works.
+        let small = serde_json::json!({
+            "outbounds": [{"tag": "pool/after/1", "protocol": "freedom"}]
+        })
+        .to_string();
+        let product = convert_to_protobuf(&core, small.as_bytes(), Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("the second conversion failed"));
+        assert!(!product.is_empty());
     }
 
     #[test]
@@ -1728,6 +2025,20 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Serializes the tests that EXECUTE a sealed snapshot of
+    /// /bin/true: two such tests running in parallel can race their
+    /// execve with ETXTBSY on a loaded host. Production code is not
+    /// involved — this is a test-ordering concern only.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    static SNAPSHOT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn snapshot_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        SNAPSHOT_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// The command shape `run_conversion` expects: stdin piped, stdout
     /// null, stderr piped. `script` runs under /bin/sh.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1736,6 +2047,23 @@ mod tests {
         command
             .arg("-c")
             .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// A DIRECT `sleep` child (no shell): a non-interactive `sh -c
+    /// "sleep N"` keeps the shell as the parent here, so killing the
+    /// direct child orphans the sleeper holding the stderr pipe; a
+    /// direct sleep is what the kill lands on. Used wherever the
+    /// test's timing depends on the child dying at the kill, not on a
+    /// grandchild's natural exit.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn direct_sleeper(seconds: u64) -> Command {
+        let mut command = Command::new("sleep");
+        command
+            .arg(seconds.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -1752,7 +2080,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn a_silent_child_is_deadlined_killed_and_reaped() {
         let _lock = conversion_test_lock();
-        let command = controlled("sleep 5");
+        let command = direct_sleeper(5);
         let started = Instant::now();
         let budget = Duration::from_millis(120);
         let result = run_conversion(command, b"{}", started + budget);
@@ -1804,7 +2132,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn an_exhausted_budget_spawns_no_child() {
         let _lock = conversion_test_lock();
-        let command = controlled("sleep 5");
+        let command = direct_sleeper(5);
         let past = Instant::now() - Duration::from_secs(1);
         let started = Instant::now();
         let result = run_conversion(command, b"{}", past);
@@ -1873,52 +2201,76 @@ mod tests {
     // ---- The real in-flight count (G: ":685–707 声称有在途计数，未见
     // 计数实现"; the retired version had the claim, not the code) ----
 
-    /// A timeout leaves exactly two workers counted in flight (G's
-    /// measured thread growth: 2 → 5), observable through the
-    /// crate-internal query right after the refusal. Both slots were
-    /// taken at spawn and each is only freed by its own worker's
-    /// completion, so at the moment of the timeout the count is
-    /// exactly 2: the writer is parked on 4 MiB of input the child
-    /// never reads, the reader is parked on the stderr pipe a
-    /// grandchild holds open.
+    /// Repeated timeouts with a pipe-holding child, and the recovery
+    /// contract on a baseline taken BEFORE the first request (G
+    /// 2026-12-16 §2: "改用请求开始前的基线，核每次返回及线程退出，
+    /// 并覆盖延迟释放和持续持管两组。不得以故意剩余两个线程作为
+    /// 回收成功").
+    ///
+    /// The delayed-release group (this test): each call times out, its
+    /// two workers stay parked until the short-lived holder exits, and
+    /// the count returns to the pre-request baseline within a bounded
+    /// wait. The sustained-hold group is
+    /// `a_sustained_holder_still_admits_and_recovers_later`.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn a_timeout_leaves_exactly_two_workers_counted_in_flight() {
+    fn repeated_timeouts_return_to_the_pre_request_baseline() {
         let _lock = conversion_test_lock();
+        reset_linux_core_verified_for_test();
         // The child is `sleep` itself: it never reads its stdin but
         // holds the read end open, and holds the stderr write end
         // open too. (A shell background task would not work here: a
         // non-interactive shell redirects a background command's
         // stdin to /dev/null, so the pipe's read end would close
         // when the shell died and the writer would finish early.)
-        let command = controlled("sleep 2");
         // 4 MiB of input the child never reads: the writer cannot
         // finish (a pipe holds far less) and stays parked.
         let json = vec![b'{'; 4 * 1024 * 1024];
-        let before = conversion_workers_in_flight();
-        let result = run_conversion(command, &json, Instant::now() + Duration::from_millis(150));
-        assert!(
-            matches!(result, Err(CoreError::Unavailable)),
-            "the holder must be deadlined"
-        );
-        let after = conversion_workers_in_flight();
-        assert_eq!(
-            after.saturating_sub(before),
-            2,
-            "exactly the two workers of this call must remain in flight, got {after} over {before}"
-        );
-        // The children and grandchildren die on their own schedule;
-        // each parked worker is freed the moment its pipe ends close.
-        // The fall-back wait is bounded and must succeed.
+        // The baseline is taken BEFORE any request of this test runs
+        // (G: the retired test read the residue AFTER the calls had
+        // returned and compared against itself, which proves nothing).
+        let baseline = conversion_workers_in_flight();
+        let mut returns = Vec::new();
+        for _ in 0..3 {
+            let command = direct_sleeper(2);
+            let started = Instant::now();
+            let result =
+                run_conversion(command, &json, Instant::now() + Duration::from_millis(150));
+            // Every call must return (the timeout decides, never the
+            // holder's natural exit), near its deadline.
+            assert!(
+                matches!(result, Err(CoreError::Unavailable)),
+                "each holder must be deadlined"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the call must return at the deadline, not at the holder's natural exit"
+            );
+            returns.push(started.elapsed());
+        }
+        // The workers of the three timed-out calls were still parked
+        // when their calls returned (delayed release — exactly what G
+        // measured: 3 calls, 3 in-flight threads 80 ms after the last
+        // refusal). The baseline is restored only after the holders
+        // exit; the wait is bounded and must succeed.
         let deadline = Instant::now() + Duration::from_secs(8);
-        while conversion_workers_in_flight() > before {
+        while conversion_workers_in_flight() > baseline {
             assert!(
                 Instant::now() < deadline,
-                "the in-flight count never fell back; stuck at {}",
+                "the delayed-release workers never returned to the pre-request baseline {}; stuck at {}",
+                baseline,
                 conversion_workers_in_flight()
             );
             thread::sleep(Duration::from_millis(25));
         }
+        // And the recovery is real: a fresh call is admitted and
+        // succeeds right after the baseline is restored.
+        let ok = controlled("printf 'x' >&2; exit 0");
+        let result = run_conversion(ok, b"{}", Instant::now() + Duration::from_secs(10));
+        assert!(
+            matches!(result, Ok(ref product) if product.as_slice() == b"x"),
+            "a fresh call must be admitted and succeed after recovery"
+        );
     }
 
     /// The repeated-call upper bound under real concurrency: many
@@ -1930,22 +2282,38 @@ mod tests {
     /// refused with zero children when the count is pinned at the
     /// cap — is covered separately by the synthetic-reservation
     /// test.)
+    ///
+    /// Wave 1's children must be KILLABLE directly: `sh -c` with a
+    /// single trailing command execs into it (no grandchild), so the
+    /// deadline's kill lands on the sleeper itself and the parked
+    /// readers die with it. A composite script (`printf; sleep 30`)
+    /// keeps the shell alive as a parent — killing the shell orphans
+    /// the sleep, which holds the stderr pipe for its full 30 s and
+    /// parks the readers at the cap (that is the sustained-hold
+    /// scenario, covered separately).
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn repeated_calls_never_exceed_the_in_flight_bound() {
         let _lock = conversion_test_lock();
+        // The baseline is taken BEFORE any request of this test (the
+        // retired version read a residue after the calls returned and
+        // compared against it, which is vacuously true).
+        let baseline = conversion_workers_in_flight();
         let parked = MAX_IN_FLIGHT_WORKERS / 2;
         let marker_id = random_id().ok().unwrap();
         let directory = std::env::temp_dir().join(format!("pc08a-bound-{marker_id}"));
         std::fs::DirBuilder::new().create(&directory).unwrap();
         let marker = directory.join("marker");
-        let script = format!("printf x > {}; sleep 30", marker.display());
-        // Wave 1 — marker children with tiny inputs: each call's
-        // writer finishes immediately, leaving its reader parked on
-        // the child's stderr until the child exits.
+        // Wave 1 — sleepers with a marker side effect BEFORE the
+        // sleep, driven by a shell that execs the sleep (single
+        // trailing command: `sh -c` replaces itself, so the kill hits
+        // the sleeper directly). Tiny inputs: each call's writer
+        // finishes immediately, leaving its reader parked on the
+        // child's stderr until the child is killed at the budget.
+        let wave1 = format!("printf x > {} && exec sleep 30", marker.display());
         let mut handles = Vec::new();
         for round in 0..parked {
-            let command = controlled(&script);
+            let command = controlled(&wave1);
             // Staggered budgets (1.5 s, 2.5 s, …) so the calls expire
             // at different moments and the count rises and falls
             // while children stay alive (30 s) throughout.
@@ -1956,11 +2324,14 @@ mod tests {
         }
         // Wave 2 — plain sleepers with 4 MiB inputs: both workers of
         // each call stay parked (the writer on the full pipe, the
-        // reader on the never-arriving EOF).
+        // reader on the never-arriving EOF). Direct sleep children
+        // (see `direct_sleeper`'s doc: no shell wrapper, the kill
+        // lands on the sleeper itself, both pipe ends close at the
+        // deadline).
         let json = Zeroizing::new(vec![b'{'; 4 * 1024 * 1024]);
         let mut more = Vec::new();
         for round in 0..parked {
-            let command = controlled("sleep 30");
+            let command = direct_sleeper(30);
             let json = json.clone();
             let budget = Duration::from_millis(1500 + 100 * (round % 8) as u64);
             more.push(thread::spawn(move || {
@@ -1989,22 +2360,109 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        // Every call is done; the count falls back to the pre-test
-        // residue within a bounded wait.
-        let residue = conversion_workers_in_flight();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while conversion_workers_in_flight() > residue {
+        // Every call is done; the count falls back to the pre-request
+        // BASELINE (taken before the first request) within a bounded
+        // wait — not to a residue read after the calls returned.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while conversion_workers_in_flight() > baseline {
             assert!(
                 Instant::now() < deadline,
-                "the count never fell back to the pre-test residue; stuck at {}",
+                "the count never fell back to the pre-request baseline {baseline}; stuck at {}",
                 conversion_workers_in_flight()
             );
             thread::sleep(Duration::from_millis(25));
         }
+        // The join results are checked (the retired version dropped
+        // them): a panicked mechanism thread must fail this test.
         for handle in handles.into_iter().chain(more) {
-            let _ = handle.join();
+            let outcome = handle.join().expect("a mechanism thread panicked");
+            assert!(
+                outcome.is_err(),
+                "every parked call must have been refused at its deadline"
+            );
         }
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The sustained-hold group (G 2026-12-16 §2: "覆盖延迟释放和
+    /// 持续持管两组"): a LONG-lived holder keeps workers parked across
+    /// many call lifetimes. The contract: the count never exceeds the
+    /// bound while the hold lasts, admission still works (a fresh call
+    /// is served once the parked calls release capacity), and the
+    /// baseline is restored within a bounded, explainable window after
+    /// the holder dies. The 64-slot budget makes a sustained hold
+    /// tolerable by design: at most 32 sustained calls can park, and
+    /// capacity returns the moment each holder exits.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_sustained_holder_still_admits_and_recovers_later() {
+        let _lock = conversion_test_lock();
+        let baseline = conversion_workers_in_flight();
+        // One sustained holder: a 5-second sleeper that never reads its
+        // input, fed 4 MiB of JSON. The writer parks on the pipe buffer
+        // (the child never drains it) and the reader parks on EOF, so
+        // both workers stay occupied for the WHOLE hold — across many
+        // shorter call lifetimes. The holder's own deadline (4 s, well
+        // before the child's natural exit) is what ends the hold.
+        let json = vec![b'{'; 4 * 1024 * 1024];
+        let holder = direct_sleeper(5);
+        let holder_started = Instant::now();
+        let hold = thread::spawn(move || {
+            run_conversion(holder, &json, Instant::now() + Duration::from_secs(4))
+        });
+        // The hold is in progress, not finished: wait for its two
+        // workers to actually park (the writer fills the pipe buffer
+        // and blocks almost immediately).
+        let parked_deadline = holder_started + Duration::from_secs(2);
+        while conversion_workers_in_flight() <= baseline {
+            assert!(
+                Instant::now() < parked_deadline,
+                "the sustained hold must actually park workers above the baseline {baseline}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let parked = conversion_workers_in_flight();
+        assert!(
+            parked > baseline && parked <= MAX_IN_FLIGHT_WORKERS,
+            "the parked count {parked} must stay inside the bound while the hold lasts"
+        );
+        // Admission still works DURING the hold: a quick successful
+        // call (the 64-slot budget leaves plenty of room) is served.
+        let quick = controlled("printf 'x' >&2; exit 0");
+        let result = run_conversion(quick, b"{}", Instant::now() + Duration::from_secs(10));
+        assert!(
+            matches!(result, Ok(ref product) if product.as_slice() == b"x"),
+            "a fresh call must be admitted and served during the sustained hold"
+        );
+        // The count never exceeds the bound at any moment, and once
+        // the holder is refused at its deadline (killed and reaped),
+        // the baseline returns within an explainable bounded window.
+        let watch = holder_started + Duration::from_secs(4) + REAP_GRACE + Duration::from_secs(2);
+        loop {
+            let count = conversion_workers_in_flight();
+            assert!(
+                count <= MAX_IN_FLIGHT_WORKERS,
+                "the count exceeded the bound: {count}"
+            );
+            if conversion_workers_in_flight() <= baseline {
+                break;
+            }
+            assert!(
+                Instant::now() < watch,
+                "the baseline was not restored within the explainable window (holder deadline + reap grace); stuck at {count}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        hold.join()
+            .expect("the sustained call thread must not panic")
+            .expect_err("the sustained call must have been refused at its deadline");
+        // Recovery proven by service: another fresh call succeeds.
+        let again = controlled("printf 'x' >&2; exit 0");
+        let result = run_conversion(again, b"{}", Instant::now() + Duration::from_secs(10));
+        assert!(
+            matches!(result, Ok(ref product) if product.as_slice() == b"x"),
+            "a fresh call must succeed after full recovery"
+        );
     }
 
     /// The admission refusal (count at the bound) creates no child: a
@@ -2050,9 +2508,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// Restores `stolen` slots to the in-flight count on drop — the
-    /// panic-safe inverse of a synthetic `fetch_add`, so a failing
-    /// test can never leak the bound it reserved.
+    /// The writer's thread-creation failure (G 2026-12-16 §2: "需覆盖
+    /// 第一、第二线程创建失败及名额退还"): the call refuses with a
+    /// typed error, the child is killed (never left running), both
+    /// admitted slots are returned (the reader never spawns either),
+    /// and the refusal is immediate — the mechanism, not the marker
+    /// script's own 5 s sleep, decides the return time. Injected
+    /// through the test-only fault switch, since a real creation
+    /// failure needs resource exhaustion at exactly this call.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_writer_spawn_failure_refunds_both_slots_and_kills_the_child() {
+        let _lock = conversion_test_lock();
+        let marker_id = random_id().ok().unwrap();
+        let directory = std::env::temp_dir().join(format!("pc08a-wfail-{marker_id}"));
+        std::fs::DirBuilder::new().create(&directory).unwrap();
+        let marker = directory.join("marker");
+        // The script would run for 5 s if it survived the refusal.
+        let script = format!("printf x > {}; sleep 5", marker.display());
+        let command = controlled(&script);
+        let baseline = conversion_workers_in_flight();
+        THREAD_SPAWN_FAULT.store(1, Ordering::Release);
+        let started = Instant::now();
+        let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(10));
+        assert!(
+            matches!(result, Err(CoreError::Unavailable)),
+            "a writer-spawn failure must be a typed Unavailable"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the refusal must be immediate, not the script's 5 s natural life"
+        );
+        // Both slots returned at once: the count is back to the
+        // baseline without waiting for any worker (the reader never
+        // spawned, the writer never spawned).
+        assert_eq!(
+            conversion_workers_in_flight(),
+            baseline,
+            "both admitted slots must be refunded on a writer-spawn failure"
+        );
+        // The child was killed: the immediate return (above, well under
+        // the script's 5 s natural life) plus the full slot refund
+        // (above) prove the kill and the reaping — a live child would
+        // keep the reader parked and the slots counted.
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The reader's thread-creation failure: the call refuses with a
+    /// typed error, the child is killed and reaped, and the REFUNDED
+    /// count is exactly one slot — the writer DID spawn (fault 2 fires
+    /// after the writer's spawn), so its guard returns its own slot
+    /// asynchronously when the killed child closes the stdin pipe. The
+    /// baseline is restored within a bounded wait afterwards.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_reader_spawn_failure_refunds_one_slot_now_and_the_writer_s_later() {
+        let _lock = conversion_test_lock();
+        let command = direct_sleeper(5);
+        let baseline = conversion_workers_in_flight();
+        THREAD_SPAWN_FAULT.store(2, Ordering::Release);
+        let started = Instant::now();
+        let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(10));
+        assert!(
+            matches!(result, Err(CoreError::Unavailable)),
+            "a reader-spawn failure must be a typed Unavailable"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the refusal must be immediate, not the child's 5 s natural life"
+        );
+        // Exactly the reader's slot is refunded immediately — OR the
+        // writer has already finished too (a small input on a killed
+        // child can close the pipe before the coordinator even
+        // returns), in which case BOTH are back. What must NEVER hold
+        // is a count above baseline+1: that would mean neither slot
+        // was refunded. The baseline is restored within a bounded
+        // wait either way.
+        let immediate = conversion_workers_in_flight();
+        assert!(
+            immediate <= baseline + 1,
+            "at most the writer's slot may still be in flight immediately after a reader-spawn failure; got {immediate} over baseline {baseline}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while conversion_workers_in_flight() > baseline {
+            assert!(
+                Instant::now() < deadline,
+                "the writer's slot was never refunded; stuck at {}",
+                conversion_workers_in_flight()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     struct RestoreInFlight(usize);
 

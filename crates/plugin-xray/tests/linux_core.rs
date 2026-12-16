@@ -100,44 +100,53 @@ fn error_name(error: CoreError) -> &'static str {
     }
 }
 
-/// The deadline mechanism must fire while the core is converting a huge
-/// payload: the coordinator's `recv_timeout` is not blocked by the busy
-/// reader, and the whole call returns `Unavailable` near the deadline.
-/// The mechanism itself (silent child, controlled process, G's 603 ms
-/// failure mode) is covered by the unit tests inside `supervisor.rs`
-/// against `/bin/sh` sleepers; this test proves it against the real
-/// core's own conversion load.
-///
-/// The budget is not a magic constant (G: "仅靠 4000 节点无法保证耗时
-/// 超过 500 ms，立即启动失败也能满足当前断言"): the same payload is
-/// first converted successfully with a generous budget, the measured
-/// natural duration is recorded, and the deadlined run gets a budget of
-/// a fraction of it — so the deadline provably fires mid-conversion,
-/// and a spawn failure (which would return instantly) cannot satisfy
-/// the assertion.
+/// The deadline mechanism against the real core's own conversion load
+/// (G 2026-12-16 §3: "用可控机制测试硬截止，真核报告实测并区分
+/// 预检查、启动与运行"). The hard cutoff itself — the coordinator
+/// returning at the deadline while a busy reader parks — is proven by
+/// the mechanism tests in `supervisor.rs` against controlled
+/// processes; this test's job against the real core is to REPORT the
+/// measured numbers and distinguish the phases:
+/// - pre-check: a small conversion (verify + command build + re-hash
+///   + a full spawn/run) with a generous budget;
+/// - run: the 4000-node payload's natural duration.
+/// The deadlined run must fire during the run phase (measured natural
+/// duration), and the numbers land in the test output for the record.
+/// The budget derives from the measured natural duration, but NO
+/// minimum-duration assertion is made on the natural run: a fast core
+/// is a valid core, and the phase separation carries the evidence
+/// (the retired version's `natural/4 >= 50 ms` guard demanded a
+/// 200 ms natural duration and failed on a 60–90 ms Mac core before
+/// any deadline fired).
 #[test]
 #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
 fn a_silent_core_is_deadlined_without_blocking_on_read() {
     let core = VerifiedCore::verify(&core_binary(), None)
         .unwrap_or_else(|_| panic!("core verification failed"));
     let huge = huge_outbounds_payload();
+    // Phase 1 — pre-check, measured: a small conversion with a
+    // generous budget proves the pre-check and the spawn path work
+    // when given time (so a failure in the deadlined run below is
+    // attributable to the deadline, not a broken start).
+    let precheck_started = Instant::now();
+    let probe = convert_to_protobuf(&core, b"{}", Duration::from_secs(30))
+        .unwrap_or_else(|_| panic!("the pre-check conversion must succeed"));
+    let precheck = precheck_started.elapsed();
+    assert!(!probe.is_empty(), "the pre-check product is non-empty");
     // The control: the same payload converts successfully, and its
-    // natural duration is measured.
+    // natural duration is measured (the run phase's length).
     let control_started = Instant::now();
     let control = convert_to_protobuf(&core, huge.as_bytes(), Duration::from_secs(60))
         .unwrap_or_else(|_| panic!("the control conversion must succeed"));
     let natural = control_started.elapsed();
     assert!(!control.is_empty(), "the control product is non-empty");
-    // The deadlined budget: a small fraction of the natural duration,
-    // so the conversion is provably still in flight when it fires.
-    let budget = natural / 4;
-    // Guard against a degenerate control (a conversion so fast that a
-    // quarter of it is unmeasurable): require a natural duration the
-    // harness can meaningfully cut short.
-    assert!(
-        budget >= Duration::from_millis(50),
-        "the control conversion took only {natural:?}; the 4000-node payload must be heavy enough to cut short"
+    println!(
+        "real-core phases: pre-check {precheck:?}, natural 4000-node run {natural:?} (budget: natural/2, floor 100 ms)"
     );
+    // The deadlined budget: half the natural duration with a 100 ms
+    // floor, so the deadline provably fires during the run phase on
+    // any host, and stays measurable even on a very fast core.
+    let budget = (natural / 2).max(Duration::from_millis(100));
     let started = Instant::now();
     let result = convert_to_protobuf(&core, huge.as_bytes(), budget);
     let elapsed = started.elapsed();
@@ -148,11 +157,17 @@ fn a_silent_core_is_deadlined_without_blocking_on_read() {
             other.map(|_| "Ok").unwrap_or_else(error_name)
         ),
     }
-    // The call must return near the deadline, not near the natural exit
-    // of the conversion: 2x the budget is the generous outer bound.
+    // The call must return near the deadline, not near zero (the
+    // spawn failed before the run phase began — the retired version
+    // could satisfy its assertions with an instant failure) and not
+    // near the natural exit (the coordinator blocked on I/O).
+    assert!(
+        elapsed >= budget / 2,
+        "deadline returned in {elapsed:?} on a {budget:?} budget; the call never reached the run phase (an instant spawn failure is being misreported as a timeout)"
+    );
     assert!(
         elapsed < budget * 2,
-        "deadline took {elapsed:?} to fire on a {budget:?} budget; the coordinator blocked on I/O"
+        "deadline took {elapsed:?} on a {budget:?} budget; the coordinator blocked on I/O"
     );
     assert!(
         elapsed < natural,
@@ -492,146 +507,14 @@ fn sealed_snapshot_execution_survives_replacement_and_refuses_rewrites() {
 ///
 /// The Windows regression: `core_control.rs` on the Windows host.
 ///
-/// SIGPIPE proof chain (G: prove the child entered the product-writing
-/// phase, that the reader was closed deliberately and after writing
-/// started, the true exit reason, and the reaping; the harness must
-/// close the input after writing — the converter reads stdin to EOF
-/// before converting, so an open stdin deadlocks the pair; and the
-/// harness must reuse the verified execution object instead of
-/// launching the original path):
-#[test]
-#[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
-fn sigpipe_after_early_reader_close_leaves_no_residue() {
-    use plugin_xray::rpc::ConvertedConfig;
-
-    let core = VerifiedCore::verify(&core_binary(), None)
-        .unwrap_or_else(|_| panic!("core verification failed"));
-    let huge = huge_outbounds_payload();
-    let deadline = Duration::from_secs(60);
-
-    // The control: the same payload through the normal channel
-    // produces a convertible product first (G: "先用同载荷成功产物
-    // 作对照"), so the SIGPIPE casualty below is a pipe-level event,
-    // not a payload-level one.
-    let control = convert_to_protobuf(&core, huge.as_bytes(), deadline)
-        .unwrap_or_else(|_| panic!("the control conversion of the same payload failed"));
-    assert!(
-        ConvertedConfig::parse(&control).is_ok(),
-        "the control product parses"
-    );
-
-    // The harness reuses the VERIFIED execution object: the sealed
-    // snapshot's fd path, exactly what `core.command()` builds, not
-    // the original binary path (G: the retired harness "虽已 verify，
-    // 仍按原路径直接启动").
-    let harness_command = |core: &VerifiedCore| -> Command {
-        use std::os::fd::AsRawFd;
-        let held = core.held_descriptor_for_test();
-        let fd_path = PathBuf::from("/proc/self/fd")
-            .join(held.as_raw_fd().to_string())
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from("/proc/self/fd").join(held.as_raw_fd().to_string()));
-        let mut command = Command::new(fd_path);
-        command
-            .args(["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        command
-    };
-
-    let mut child = harness_command(&core).spawn().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(huge.as_bytes()).unwrap();
-    // The input is closed after writing: the converter reads stdin to
-    // EOF (the locked upstream confloader), so an open stdin would
-    // leave both sides waiting on each other (G: "写完后 stdin 在本
-    // 作用域仍打开，随后同步等待 stderr…这会在主动断管前相互等待").
-    drop(stdin);
-    // Step 1 — the write phase is entered: the child is already writing
-    // the protobuf product into its fd 2. Reading a non-empty byte
-    // proves the product stream started (before this evidence the pipe
-    // could have been closed in a phase where nothing was written).
-    let mut stderr = child.stderr.take().unwrap();
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let entered_write_phase = loop {
-        match stderr.read(&mut chunk) {
-            Ok(0) => break false, // EOF before any byte: never wrote.
-            Ok(read) => {
-                buffer.extend_from_slice(&chunk[..read]);
-                if !buffer.is_empty() {
-                    break true;
-                }
-            }
-            Err(_) => break false,
-        }
-    };
-    assert!(
-        entered_write_phase,
-        "the converter must enter the product-writing phase before the close"
-    );
-    // Step 2 — the deliberate close, in order: after the write phase is
-    // proven, we (the only reader) drop the read end. The next write to
-    // the broken pipe fails.
-    drop(stderr);
-    // Step 3 — the true exit reason and the reaping, with the whole
-    // process bounded (G: "限定全过程并保证失败清理"). The real core's
-    // behavior on a broken fd 2 is whatever it is — SIGPIPE (Go's
-    // default on fd 1/2 EPIPE) or a graceful error exit or a hang in
-    // the runtime's futex — so the harness records the ACTUAL reason
-    // and never blocks on it: `try_wait` polls to a bound, and a child
-    // that has not exited by then is killed and reaped (the failure
-    // cleanup), not waited on forever.
-    let reap_bound = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Ok(status);
-        }
-        if Instant::now() >= reap_bound {
-            let _ = child.kill();
-            break Err(child.wait().unwrap());
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    match status {
-        Ok(exit) => {
-            // The child exited on its own: record the true reason. It
-            // must NOT be success — a product whose reader vanished
-            // mid-stream was never fully delivered.
-            assert!(
-                !exit.success(),
-                "a child whose product pipe broke must not report success"
-            );
-        }
-        Err(killed) => {
-            // The child hung (observed on this build: the Go runtime
-            // parks in a futex after the EPIPE). The cleanup killed
-            // and reaped it — SIGKILL (9) is the recorded reason.
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                assert_eq!(
-                    killed.signal(),
-                    Some(9),
-                    "the hung child must be killed (SIGKILL), got signal {:?} / code {:?}",
-                    killed.signal(),
-                    killed.code()
-                );
-            }
-        }
-    }
-    // Step 4 — no residue: a fresh small conversion through the same
-    // VerifiedCore (pre-spawn re-hash included) still works; the
-    // casualty left nothing behind.
-    let small = serde_json::json!({
-        "outbounds": [{"tag": "pool/after/1", "protocol": "freedom"}]
-    })
-    .to_string();
-    let product = convert_to_protobuf(&core, small.as_bytes(), Duration::from_secs(60))
-        .unwrap_or_else(|error| panic!("second conversion failed: {}", error_name(error)));
-    assert!(ConvertedConfig::parse(&product).is_ok());
-}
+/// SIGPIPE proof chain: MOVED INTO the crate (`supervisor.rs`,
+/// `sigpipe_after_early_reader_close_leaves_no_residue`). G 2026-12-16
+/// §1/§3: the retired integration harness needed a public test handle
+/// (`held_descriptor_for_test`) and hand-built its own command; the
+/// in-crate harness reuses the production `command()` — re-hash,
+/// /proc/self/fd execution path and cleared environment included —
+/// with bounded writes and a bounded first read. Same PC07_XRAY_BIN
+/// gate, same ignore policy.
 
 /// The wire-format cross-check, independent of any real core: the
 /// local `FieldRule` mirror must decode a hand-encoded

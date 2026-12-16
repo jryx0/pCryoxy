@@ -41,31 +41,40 @@ pub const ROUTING_RELOAD: &str = "routing_reload";
 ///
 /// This constant describes the **platform implementation** only: which
 /// targets the conversion channel is compiled for. It is NOT the
-/// availability answer; see [`HotConversionGate`] for the three-state
-/// decision that separates "implemented here" from "approved and
-/// verified here".
+/// availability answer; the three-state decision that separates
+/// "implemented here" from "approved and verified here" is crate-
+/// internal.
 pub const HOT_CONVERSION: bool =
     cfg!(windows) || cfg!(all(target_os = "linux", target_arch = "x86_64"));
 
 /// The three states of the hot-conversion capability on Linux x86_64
 /// (G §4: "须区分平台实现与已验收可用性，覆盖无钉、已钉未验、已验
-/// 三种状态。未获批准前保持关闭").
+/// 三种状态。未获批准前保持关闭"). Crate-internal: the gate details
+/// stay inside the package and the public surface keeps its pre-card
+/// shape (G 2026-12-16 §1).
 ///
-/// - [`NoPin`]: the lock carries no Linux executable pin. Nothing is
+/// - NoPin: the lock carries no Linux executable pin. Nothing is
 ///   executable-verified on this platform, so the capability is off.
-/// - [`PinnedUnverified`]: the lock carries a pin, but this process has
+/// - PinnedUnverified: the lock carries a pin, but this process has
 ///   never successfully verified a core against it. A pin landing in
 ///   the lock does not by itself open the gate (G: "运行时只查钉值，
 ///   落钉就会开放" is exactly the bug this state closes); the
 ///   capability stays off until a verification actually succeeds here.
-/// - [`PinnedVerified`]: a core has been verified against the pin in
+/// - PinnedVerified: a core has been verified against the pin in
 ///   this process. The capability is on.
 ///
 /// Windows has no three-state lifecycle: the pin is part of the lock
 /// and verification is the same call, so availability is the platform
 /// arm. Targets without the channel report no capability at all.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum HotConversionGate {
+// Non-Linux-x64 targets compile the gate family but never call it (the
+// platform arm is false there and `hot_conversion_available` short-
+// circuits); the family is the Linux-channel API, kept for that arm.
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) enum HotConversionGate {
     NoPin,
     PinnedUnverified,
     PinnedVerified,
@@ -74,8 +83,13 @@ pub enum HotConversionGate {
 /// Decides the gate from its two inputs. A pure function, exhaustively
 /// unit-tested: the platform arm, whether the lock pins a Linux
 /// executable, and whether this process has verified a core against
-/// that pin.
-pub fn hot_conversion_gate(
+/// that pin. Crate-internal (G 2026-12-16 §1: the gate details stay
+/// inside the package).
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) fn hot_conversion_gate(
     platform_arm: bool,
     pin_present: bool,
     verified_in_process: bool,
@@ -95,7 +109,11 @@ pub fn hot_conversion_gate(
 
 impl HotConversionGate {
     /// Whether the hot-conversion features may be advertised.
-    pub fn open(self) -> bool {
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn open(self) -> bool {
         self == HotConversionGate::PinnedVerified
     }
 }
@@ -105,9 +123,9 @@ impl HotConversionGate {
 /// The platform arm (`HOT_CONVERSION`) is compiled in for Linux x86_64,
 /// but the capability stays **off at runtime** until a core has
 /// actually been verified against the lock's Linux executable pin in
-/// this process (see [`HotConversionGate`]): pin present but never
-/// verified keeps it off, and the supervisor's `verify` refusing means
-/// no verification can silently succeed either. The reported
+/// this process (three-state gate, crate-internal): pin present but
+/// never verified keeps it off, and the supervisor's `verify` refusing
+/// means no verification can silently succeed either. The reported
 /// capability therefore matches the verification gate at every state.
 fn hot_conversion_available() -> bool {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
