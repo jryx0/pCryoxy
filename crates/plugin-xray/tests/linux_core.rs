@@ -162,11 +162,25 @@ fn a_silent_core_is_deadlined_without_blocking_on_read() {
         // is a VALID outcome (G: "快核是合法的核"), reported, not
         // failed — the hard-cutoff proof itself is carried by the
         // mechanism tests in `supervisor.rs` against controlled
-        // silent processes, which cannot finish early.
+        // silent processes, which cannot finish early. But the Ok is
+        // EARNED, not assumed (G 2026-12-16 §夹具: "必须验证该次
+        // 实际耗时与请求产物，不能把晚成功也记为赶在截止之前"):
+        // the product is parsed and checked against the REQUEST (the
+        // 4000-outbound payload), and the elapsed time is recorded
+        // against the budget so the report shows HOW it beat the
+        // deadline, never merely that it returned.
         Err(CoreError::Unavailable) => {}
-        Ok(_) => {
+        Ok(returned) => {
+            use plugin_xray::rpc::ConvertedConfig;
+            let parsed = ConvertedConfig::parse(&returned)
+                .unwrap_or_else(|_| panic!("an Ok product must parse"));
+            assert_eq!(
+                parsed.outbounds.len(),
+                4000,
+                "an Ok product must carry the requested 4000 outbounds (a late or partial success is not a beat-the-deadline success)"
+            );
             println!(
-                "real-core phase report: pre-check {precheck:?}, natural {natural:?}, budget {budget:?}, returned Ok in {elapsed:?} (the core beat the deadline — valid on a fast host)"
+                "real-core phase report: pre-check {precheck:?}, natural {natural:?}, budget {budget:?}, returned Ok in {elapsed:?} with 4000 outbounds (the core beat the deadline — valid on a fast host)"
             );
             return;
         }

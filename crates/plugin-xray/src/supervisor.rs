@@ -2108,33 +2108,40 @@ mod tests {
         }
 
         // ④ The first read, bounded: the write phase is proven entered
-        // once a non-empty byte arrives. A blocking read is parked on
-        // a detached thread that returns BOTH the outcome and the
-        // stderr handle (ChildStderr is Send), so the deliberate close
-        // in ⑤ can happen on the main thread after the evidence is
-        // in (the retired version's first read was unbounded:
-        // ":559 首读…无截止"). If the first byte never arrives within
-        // the bound, the child never wrote and never exited: kill,
-        // reap, then report.
+        // once bytes arrive that are recognizable as THE EXPECTED
+        // PRODUCT's own prefix — not just "any non-empty stderr" (G
+        // 2026-12-16 §夹具: "任意首字节……仍接受"): the control
+        // conversion ① produced the real 4000-outbound Config, and
+        // the converter under test is deterministic on the same
+        // input, so the first chunk must match the control product's
+        // leading bytes (protobuf field 2, the outbounds, begins
+        // there; any notice or log line would NOT match). A blocking
+        // read is parked on a detached thread that returns BOTH the
+        // read bytes and the stderr handle (ChildStderr is Send), so
+        // the deliberate close in ⑤ can happen on the main thread
+        // after the evidence is in. If nothing arrives within the
+        // bound, the child never wrote and never exited: kill, reap,
+        // then report.
         let first_bound = Instant::now() + Duration::from_secs(20);
         let mut stderr = child.stderr.take().expect("stderr is piped");
-        let entered_write_phase = {
+        let (entered_write_phase, first_chunk) = {
             let (sender, receiver) =
-                std::sync::mpsc::channel::<(bool, std::process::ChildStderr)>();
+                std::sync::mpsc::channel::<(Vec<u8>, std::process::ChildStderr)>();
             let reader = thread::spawn(move || {
                 let mut chunk = [0u8; 4096];
-                let outcome = match stderr.read(&mut chunk) {
-                    Ok(0) => false, // EOF before any byte: never wrote.
-                    Ok(read) => read > 0,
-                    Err(_) => false,
+                let read = match stderr.read(&mut chunk) {
+                    // EOF before any byte: never wrote.
+                    Ok(0) => 0usize,
+                    Ok(read) => read,
+                    Err(_) => 0usize,
                 };
-                let _ = sender.send((outcome, stderr));
+                let _ = sender.send((chunk[..read].to_vec(), stderr));
             });
             match receiver.recv_timeout(first_bound.saturating_duration_since(Instant::now())) {
-                Ok((outcome, back)) => {
+                Ok((bytes, back)) => {
                     let _ = reader.join();
                     stderr = back;
-                    outcome
+                    (!bytes.is_empty(), bytes)
                 }
                 Err(_) => {
                     let _ = child.kill();
@@ -2149,6 +2156,23 @@ mod tests {
             entered_write_phase,
             "the converter must enter the product-writing phase before the close"
         );
+        // THE prefix judgment: the first bytes read are the leading
+        // bytes of the control product (the expected 4000-outbound
+        // protobuf). A minimum length guards the comparison (shorter
+        // reads race the writer), and the compared prefix is the
+        // shorter of the chunk and a 64-byte window.
+        let compare_len = first_chunk.len().min(64).min(control.len());
+        assert!(
+            first_chunk.len() >= 2,
+            "a single-byte first read cannot be judged; got {:?}",
+            first_chunk
+        );
+        assert!(
+            first_chunk[..compare_len] == control[..compare_len],
+            "the first product bytes must be the expected product's prefix (protobuf field 2 outbounds), got {:?} vs {:?}",
+            &first_chunk[..compare_len],
+            &control[..compare_len]
+        );
 
         // ⑤ The deliberate close, in order: after the write phase is
         // proven, we (the only reader) drop the read end. The next
@@ -2157,7 +2181,12 @@ mod tests {
 
         // ⑥ The true exit reason and the reaping, bounded: a child
         // that hangs is killed and reaped (SIGKILL is the recorded
-        // reason), never waited on forever.
+        // reason), never waited on forever. The THREE failure classes
+        // are reported separately (G 2026-12-16 §夹具: "断管、其他
+        // 失败、强杀分别报告"): a SIGPIPE death (signal 13) is the
+        // expected pipe-broken behavior; any OTHER non-zero exit is
+        // its own report (not silently accepted as "some failure");
+        // the strong-kill branch asserts the kill actually fired.
         let reap_bound = Instant::now() + Duration::from_secs(5);
         let status = loop {
             if let Some(status) = child.try_wait().expect("try_wait") {
@@ -2170,12 +2199,37 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         };
         match status {
+            // The child exited on its own after the pipe broke. Two
+            // sub-classes, separately reported:
             Ok(exit) => {
-                assert!(
-                    !exit.success(),
-                    "a child whose product pipe broke must not report success"
-                );
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = exit.signal() {
+                    // A signal death. SIGPIPE (13) is the expected
+                    // converter death on a broken product pipe; any
+                    // other signal is reported as its own failure.
+                    assert_eq!(
+                        signal, 13,
+                        "a signal death other than SIGPIPE is a distinct failure: signal {signal}"
+                    );
+                } else {
+                    let code = exit.code().unwrap_or(-1);
+                    assert_ne!(
+                        code, 0,
+                        "a child whose product pipe broke must not report success (exit code {code})"
+                    );
+                    // A non-signal, non-zero exit after EPIPE is the
+                    // Go runtime's own EPIPE handling (observed: the
+                    // runtime parks in a futex or exits nonzero) —
+                    // reported for the record, distinct from a signal
+                    // death and from the strong kill.
+                    println!(
+                        "sigpipe test: converter exited by code {code} after the pipe broke (non-signal class)"
+                    );
+                }
             }
+            // The strong kill fired (the child hung past the reap
+            // bound): the kill is the recorded reason, asserted as
+            // such — never conflated with the child's own exit.
             Err(killed) => {
                 use std::os::unix::process::ExitStatusExt;
                 assert_eq!(
@@ -2184,6 +2238,9 @@ mod tests {
                     "the hung child must be killed (SIGKILL), got signal {:?} / code {:?}",
                     killed.signal(),
                     killed.code()
+                );
+                println!(
+                    "sigpipe test: converter hung after the pipe broke and was SIGKILLed (strong-kill class)"
                 );
             }
         }
