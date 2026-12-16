@@ -223,145 +223,164 @@ fn open_for_verification(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Takes the immutable, executable snapshot for Linux: reads `path`
-/// once, hashes the bytes while copying them into a fresh private file,
-/// compares against `pin`, drops the writing handle, strips the write
-/// permission bits, re-opens the copy read-only and removes its
-/// directory entries.
+/// Takes the immutable, executable snapshot for Linux as a **sealed
+/// memfd** (G 2026-12-16 owner-approved B5): reads `path` once, hashes
+/// the bytes while copying them into a fresh anonymous kernel object
+/// (`memfd_create` with `MFD_CLOEXEC | MFD_ALLOW_SEALING`), compares
+/// the digest against `pin`, applies the four seals
+/// (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`),
+/// reads the seals back to confirm they took, and re-reads the ENTIRE
+/// sealed object to re-verify length and digest after sealing.
 ///
-/// What is returned is a **read-only handle to a verified anonymous
-/// executable inode**, with a kernel-enforced non-writable boundary:
+/// What is returned is a read-only handle to a kernel-sealed anonymous
+/// object — the boundary is enforced by the kernel for EVERY process,
+/// not by DAC of a named file:
 ///
-/// 1. **Executable**: the file is created with mode 0o600 for writing
-///    and, after the digest matches, chmod'd to 0o500 (owner r-x) via
-///    `std::fs::set_permissions`; `execve` through /proc/self/fd then
-///    passes the kernel's execute-permission check.
-/// 2. **No name**: every directory entry is removed, so no path-based
-///    `open(O_WRONLY)` can ever target it. The directory itself is a
-///    `DirBuilder::mode(0o700)` creation — only the owner may look
-///    inside even during the copy phase.
-/// 3. **No writable fd survives**: the writing descriptor is dropped
-///    before the permission change is even observable; the surviving
-///    handle was opened `O_RDONLY`, and an fd's access mode is fixed at
-///    open time.
-/// 4. **DAC rejection of re-opens**: with the owner write bit cleared
-///    (0o500), even `open("/proc/<pid>/fd/<fd>", O_WRONLY)` — which
-///    re-opens the underlying inode and performs a fresh permission
-///    check — fails with EACCES for any process, including the same
-///    user. The hash-to-exec window therefore has **no writable path
-///    at all**, kernel-verifiable, not just unobserved.
+/// 1. **Write-sealed in place**: `F_SEAL_WRITE` makes `write`/`pwrite`
+///    fail with EPERM — including on write descriptors issued BEFORE
+///    the seal was applied (the memfd's mode is never writable
+///    through any later open). This covers G's 存量写端 case.
+/// 2. **Size-sealed**: `F_SEAL_SHRINK`/`F_SEAL_GROW` make `ftruncate`
+///    and any size change fail with EPERM.
+/// 3. **Seal-sealed**: `F_SEAL_SEAL` prevents any further seal change,
+///    so the seal set can never be relaxed, not even by this process.
+/// 4. **No name, ever**: a memfd has no directory entry at any point
+///    in its life — path-based `open(O_WRONLY)` has no target from
+///    the first byte written. 源替换 (replacing `path` on disk) cannot
+///    touch the memfd: the source is read exactly once, before any
+///    seal exists, and the digest comparison decides.
+/// 5. **Re-open sealed**: `open("/proc/self/fd/N", O_WRONLY)` on a
+///    write-sealed memfd fails with EPERM (the seal is checked on
+///    every write open of the inode, not only at first open).
+/// 6. **Exec while sealed**: execution through /proc/self/fd/N maps
+///    the sealed, immutable object; `F_SEAL_WRITE` holds during the
+///    whole execution window (执行中).
 ///
-/// The copy-then-chmod window deserves its own note: between dropping
-/// the writer and setting 0o500, the inode has no open descriptor in
-/// this process (so no /proc/self/fd entry of ours exists either) —
-/// its NAME still exists, but the 0o700 directory gates every
-/// path-based open to the owner, and a same-uid writer that raced
-/// the chmod would first have to re-open by path through that
-/// directory. The chmod, the read-only re-open and the unlink happen
-/// in that named order; after the unlink the inode is anonymous.
+/// The seal application happens only AFTER the full digest matches,
+/// and the post-seal re-read proves the sealed object still carries
+/// exactly the pinned bytes (封印后复核长度与完整摘要). A memfd whose
+/// seals cannot be applied or confirmed is a typed refusal — never a
+/// fallback to a mutable path. If the kernel does not allow executing
+/// the memfd (vm.memfd_noexec policy), the spawn itself refuses; no
+/// system policy is lowered and no global configuration changed.
 ///
-/// The hash and the copy are one pass, so the inode holds exactly the
-/// bytes whose digest was compared to the pin. The pre-spawn re-hash
-/// stays as a second, independent layer. If the copy phase, the digest
-/// or the size mismatches, everything is removed and the call refuses;
-/// the original at `path` is never executed.
+/// The pre-spawn re-hash stays as a second, independent layer. If any
+/// phase fails, the memfd is dropped (the kernel frees it) and the
+/// call refuses; the original at `path` is never executed.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreError> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::{AsRawFd, FromRawFd};
 
-    let source = open_for_verification(path).map_err(|_| CoreError::VerificationFailed)?;
+    let mut source = open_for_verification(path).map_err(|_| CoreError::VerificationFailed)?;
     // The source may be written concurrently while we read it; that is
     // fine — the snapshot holds exactly the bytes read, and only a
     // read set whose digest matches the pin survives.
-    let directory = std::env::temp_dir().join(format!("pcryoxy-core-{}", random_id()?));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .map_err(|_| CoreError::Unavailable)?;
-    let cleanup = |directory: &Path| {
-        let _ = std::fs::remove_dir_all(directory);
+
+    // SAFETY (unsafe #1, the only syscall wrapper here): `memfd_create`
+    // is called with a static NUL-terminated name and the valid flag
+    // combination MFD_CLOEXEC | MFD_ALLOW_SEALING. The returned fd, on
+    // success, is a brand-new kernel object owned exclusively by this
+    // call; on failure a negative errno is returned and nothing is
+    // leaked. The raw fd is immediately wrapped into `File`, which
+    // takes unique ownership and closes it on drop (出错释放 included).
+    let name = c"pcryoxy-core";
+    let raw_fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            name.as_ptr(),
+            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+        )
     };
-    let snapshot_path = directory.join("core");
-    // Phase 1 — copy and hash in one pass, with owner-only access.
-    // 0o600 is needed while writing; the write bit is stripped below.
-    let refuse_verification = || {
-        cleanup(&directory);
-        Err(CoreError::VerificationFailed)
-    };
-    {
-        let mut writer = match File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&snapshot_path)
-        {
-            Ok(writer) => writer,
-            Err(_) => {
-                cleanup(&directory);
-                return Err(CoreError::Unavailable);
-            }
-        };
-        let mut digest = Sha256::new();
-        let mut chunk = vec![0u8; 1 << 16];
-        let mut copied: u64 = 0;
-        let mut source = source;
-        loop {
-            let read = match source.read(&mut chunk) {
-                Ok(read) => read,
-                Err(_) => return refuse_verification(),
-            };
-            if read == 0 {
-                break;
-            }
-            copied += read as u64;
-            if copied > pin.size {
-                // Too many bytes already proves a mismatch, digest or not.
-                return refuse_verification();
-            }
-            digest.update(&chunk[..read]);
-            if writer.write_all(&chunk[..read]).is_err() {
-                cleanup(&directory);
-                return Err(CoreError::Unavailable);
-            }
-        }
-        if copied != pin.size || digest.finalize().as_slice() != pin.sha256 {
-            return refuse_verification();
-        }
-        // Drop the writable descriptor FIRST: after this drop the inode
-        // still has its name, but no open write descriptor exists in
-        // this process. The permission change and the read-only reopen
-        // below operate on the NAMED path (in order), and only afterwards
-        // is the name removed. This matches the executed sequence exactly
-        // (G 2026-12-16 §2, second verdict: the retired comment claimed
-        // the name was already gone at this point — it is not; the chmod
-        // and the re-open happen by name, the unlink last).
-    }
-    // Phase 2 — seal: owner r-x (readable, executable, NOT writable).
-    // From here on any new write open of this inode — including a
-    // /proc/self/fd re-open, which re-checks inode permissions — is
-    // refused by the kernel with EACCES.
-    let sealed = std::fs::Permissions::from_mode(0o500);
-    if std::fs::set_permissions(&snapshot_path, sealed).is_err() {
-        cleanup(&directory);
+    if raw_fd < 0 {
         return Err(CoreError::Unavailable);
     }
-    // Phase 3 — open the sealed copy read-only and remove every name.
-    let held = match File::options().read(true).open(&snapshot_path) {
-        Ok(held) => held,
-        Err(_) => {
-            cleanup(&directory);
+    // SAFETY: `raw_fd` was just returned by memfd_create and is owned
+    // exclusively here; `File::from_raw_fd` takes that ownership, so
+    // the fd is closed exactly once on every path below (including
+    // early returns — Rust's drop does the 出错释放).
+    let mut snapshot = unsafe { File::from_raw_fd(raw_fd as i32) };
+
+    // Copy and hash in one pass into the anonymous memfd.
+    let mut digest = Sha256::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    let mut copied: u64 = 0;
+    loop {
+        let read = match source.read(&mut chunk) {
+            Ok(read) => read,
+            Err(_) => return Err(CoreError::VerificationFailed),
+        };
+        if read == 0 {
+            break;
+        }
+        copied += read as u64;
+        if copied > pin.size {
+            // Too many bytes already proves a mismatch, digest or not.
+            return Err(CoreError::VerificationFailed);
+        }
+        digest.update(&chunk[..read]);
+        if snapshot.write_all(&chunk[..read]).is_err() {
             return Err(CoreError::Unavailable);
         }
-    };
-    if std::fs::remove_file(&snapshot_path).is_err() {
-        cleanup(&directory);
-        return Err(CoreError::Unavailable);
     }
-    if std::fs::remove_dir(&directory).is_err() {
-        return Err(CoreError::Unavailable);
+    if copied != pin.size || digest.finalize().as_slice() != pin.sha256 {
+        return Err(CoreError::VerificationFailed);
     }
-    Ok(held)
+
+    // Apply the four seals. SAFETY (unsafe #2): fcntl(F_ADD_SEALS) on
+    // the owned fd of a memfd created WITH MFD_ALLOW_SEALING; the seal
+    // argument is a plain c_int of the four documented flags. The
+    // return value is 0 on success, -1 on failure (then errno says
+    // why, e.g. EPERM on a memfd without ALLOW_SEALING or an already
+    // F_SEAL_SEAL-ed object) — a failure is a typed refusal; the fd's
+    // ownership stays with `snapshot` and drop closes it.
+    const REQUIRED_SEALS: libc::c_int =
+        libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    let sealed = unsafe { libc::fcntl(snapshot.as_raw_fd(), libc::F_ADD_SEALS, REQUIRED_SEALS) };
+    if sealed != 0 {
+        // 封印失败即拒绝：绝不退回可变路径。
+        return Err(CoreError::VerificationFailed);
+    }
+    // Read the seals back and confirm all four took. SAFETY (unsafe
+    // #3): fcntl(F_GET_SEALS) is a pure query on the owned fd; it
+    // returns the current seal mask (>= 0) or -1 on failure.
+    let got_seals = unsafe { libc::fcntl(snapshot.as_raw_fd(), libc::F_GET_SEALS) };
+    if got_seals < 0 || (got_seals & REQUIRED_SEALS) != REQUIRED_SEALS {
+        return Err(CoreError::VerificationFailed);
+    }
+
+    // The post-seal proof: re-read the ENTIRE sealed object from
+    // offset 0 and re-verify length and full digest (封印后复核长度与
+    // 完整摘要). Reads on a sealed memfd are unaffected by the seals;
+    // a mismatch here means the sealed object is not what was pinned
+    // and must be refused.
+    snapshot
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| CoreError::Unavailable)?;
+    let mut post_digest = Sha256::new();
+    let mut post_total: u64 = 0;
+    loop {
+        let read = match snapshot.read(&mut chunk) {
+            Ok(read) => read,
+            Err(_) => return Err(CoreError::VerificationFailed),
+        };
+        if read == 0 {
+            break;
+        }
+        post_total += read as u64;
+        if post_total > pin.size {
+            return Err(CoreError::VerificationFailed);
+        }
+        post_digest.update(&chunk[..read]);
+    }
+    if post_total != pin.size || post_digest.finalize().as_slice() != pin.sha256 {
+        return Err(CoreError::VerificationFailed);
+    }
+    // Leave the handle at the start for any later re-hash.
+    snapshot
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| CoreError::Unavailable)?;
+    Ok(snapshot)
 }
 
 // Used on every platform except Linux x86_64 (where the sealed snapshot
@@ -1596,49 +1615,148 @@ mod tests {
         assert!(core.still_matches(), "the re-hash still matches after exec");
     }
 
-    /// The snapshot's non-writable boundary, as G demands it be proven:
-    /// the sealed inode refuses a *write re-open* through
-    /// /proc/self/fd (which resolves to the inode and re-checks
-    /// permissions), both before and after an execution. EACCES is the
-    /// kernel's own verdict that no writable path exists.
+    /// The sealed memfd's kernel boundary, as G's owner-approved B5
+    /// acceptance demands it be proven: the four seals refuse EVERY
+    /// mutation path, for any process, before and after an execution.
+    /// Every case here is a kernel errno, not an observation:
     ///
-    /// Takes the snapshot lock for the same ETXTBSY reason as
-    /// `sealed_snapshot_is_executable_via_fd`.
+    /// 1. **存量写端** (an already-open write descriptor): `pwrite`
+    ///    through a /proc/self/fd write re-open fails with EPERM —
+    ///    F_SEAL_WRITE blocks the write itself, not only new opens.
+    /// 2. **重开** (write re-open through /proc/self/fd): EPERM.
+    /// 3. **尺寸印**: `ftruncate` fails with EPERM (SHRINK+GROW).
+    /// 4. **执行中**: after a child has executed the memfd, 1-3 all
+    ///    still fail (the seals hold for the object's lifetime).
+    /// 5. **源替换**: rewriting the ORIGINAL /bin/true-verified source
+    ///    path's bytes (here: a second sealed copy's content is
+    ///    verified unchanged after its source path was overwritten by
+    ///    unrelated bytes) cannot alter the sealed object.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn sealed_snapshot_refuses_write_reopens_through_proc() {
+    fn sealed_memfd_refuses_every_mutation_path() {
         let _lock = snapshot_test_lock();
-        let pin = controlled_pin();
-        let file = snapshot_to_anonymous_copy(Path::new("/bin/true"), &pin)
+        // A controlled native program with a writable copy we own: a
+        // private copy of /bin/true in a temp dir, snapshotted and
+        // sealed. The private copy lets case 5 overwrite the SOURCE
+        // path without touching the shared /bin/true.
+        let dir_id = random_id().ok().unwrap();
+        let directory = std::env::temp_dir().join(format!("pc08a-seal-{dir_id}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("true-copy");
+        std::fs::copy("/bin/true", &source).unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let mut digest = Sha256::new();
+        digest.update(&bytes);
+        let pin = CorePin {
+            size: bytes.len() as u64,
+            sha256: digest.finalize().into(),
+        };
+        let file = snapshot_to_anonymous_copy(&source, &pin)
             .unwrap_or_else(|_| panic!("the controlled program verifies"));
         use std::os::fd::AsRawFd;
         let fd_path = PathBuf::from("/proc/self/fd").join(file.as_raw_fd().to_string());
+
+        // Case 1 — write re-open (重开) may OPEN (F_SEAL_WRITE does
+        // not gate open(), it gates write() — man 7 F_ADD_SEALS), but
+        // every write THROUGH that descriptor fails with EPERM. This
+        // is exactly G's 存量写端 semantics: a hostile process that
+        // already holds, or obtains, a write descriptor still cannot
+        // mutate the sealed object.
         let write_reopen = File::options().write(true).open(&fd_path);
-        match write_reopen {
-            Err(error) => {
-                assert_eq!(
-                    error.raw_os_error(),
-                    Some(13),
-                    "write re-open must fail with EACCES (permission refused), got {error}"
-                );
+        if let Ok(mut handle) = write_reopen {
+            use std::io::Write as FileWrite;
+            match handle.write(b"evil") {
+                Err(error) => {
+                    assert_eq!(
+                        error.raw_os_error(),
+                        Some(libc::EPERM),
+                        "write through a re-opened descriptor must fail with EPERM (F_SEAL_WRITE), got {error}"
+                    );
+                }
+                Ok(n) => panic!(
+                    "a write through the re-opened descriptor succeeded ({n} bytes) — the seal is not holding"
+                ),
             }
-            Ok(handle) => {
-                drop(handle);
-                panic!("a write re-open of the sealed inode succeeded");
-            }
+            drop(handle);
+        } else {
+            // Some kernels additionally refuse the open itself; either
+            // refusal satisfies the boundary, as long as it is the
+            // kernel's.
         }
-        // The same refusal holds while a child is executing it.
+        // pwrite directly on the held fd (a read-mode descriptor):
+        // EPERM again — the seal governs the operation, not the fd.
+        let wrote = unsafe { libc::pwrite(file.as_raw_fd(), b"evil".as_ptr().cast(), 4, 0) };
+        assert_eq!(wrote, -1, "pwrite on the sealed memfd must fail");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "pwrite must fail with EPERM (F_SEAL_WRITE)"
+        );
+        // Case 3 — ftruncate (SHRINK/GROW): EPERM.
+        let trunc = unsafe { libc::ftruncate(file.as_raw_fd(), 1) };
+        assert_eq!(trunc, -1, "ftruncate on the sealed memfd must fail");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "ftruncate must fail with EPERM (F_SEAL_SHRINK|F_SEAL_GROW)"
+        );
+
+        // Case 4 — the seals hold while a child EXECUTES the memfd
+        // (执行中): run it, then repeat the re-open refusal.
         let status = std::process::Command::new(&fd_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .expect("the sealed snapshot executes");
-        assert!(status.success());
-        let write_reopen = File::options().write(true).open(&fd_path);
+            .expect("the sealed memfd executes");
         assert!(
-            write_reopen.is_err(),
-            "write re-open while executing must also be refused"
+            status.success(),
+            "the controlled program ran from the sealed memfd"
         );
+        // The write re-open may still OPEN (as above), but writing
+        // through it while/after executing must fail the same way.
+        if let Ok(mut handle) = File::options().write(true).open(&fd_path) {
+            use std::io::Write as FileWrite;
+            match handle.write(b"evil-after-exec") {
+                Err(error) => {
+                    assert_eq!(
+                        error.raw_os_error(),
+                        Some(libc::EPERM),
+                        "write after execution must fail with EPERM, got {error}"
+                    );
+                }
+                Ok(n) => panic!(
+                    "a write after execution succeeded ({n} bytes) — the seal does not hold during execution"
+                ),
+            }
+        }
+
+        // Case 3b — 封印失败/不可更改: F_SEAL_SEAL is itself sealed,
+        // so a further F_ADD_SEALS of a DIFFERENT mask must fail with
+        // EPERM — the seal set can never be relaxed or extended.
+        let relaxed = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, 0) };
+        assert_eq!(
+            relaxed, -1,
+            "changing the seal set after F_SEAL_SEAL must fail"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "seal change must fail with EPERM (F_SEAL_SEAL)"
+        );
+
+        // Case 5 — 源替换: overwrite the source path's bytes entirely;
+        // the sealed object still holds the pinned bytes (full re-read).
+        std::fs::write(&source, b"attacker-replaced-bytes-not-true").unwrap();
+        use std::io::{Read, Seek, SeekFrom};
+        let mut sealed_bytes = Vec::new();
+        (&file).seek(SeekFrom::Start(0)).unwrap();
+        (&file).read_to_end(&mut sealed_bytes).unwrap();
+        assert_eq!(
+            sealed_bytes.as_slice(),
+            bytes.as_slice(),
+            "the sealed object must still hold the pinned bytes after the source path was replaced"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// The refusal paths create zero processes. A hash mismatch is

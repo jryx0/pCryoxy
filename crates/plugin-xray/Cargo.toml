@@ -22,3 +22,10 @@ zeroize = "=1.8.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+# B5 kernel-sealing snapshot (G 2026-12-16 owner-approved, this card only):
+# libc is pinned to the workspace-locked version and referenced ONLY for the
+# Linux x86_64 target's memfd_create/fcntl-seals wrappers below. No other
+# package, version, or checksum is added or changed.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "=0.2.191"
