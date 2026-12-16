@@ -35,12 +35,33 @@ use crate::rpc::{
     is_managed_tag,
 };
 use crate::supervisor::{
-    Supervised, VerifiedCore, check_config, convert_to_protobuf, free_loopback_port, random_id,
-    spawn_core,
+    Supervised, VerifiedCore, check_config, free_loopback_port, random_id, spawn_core,
 };
+// The conversion entry points are target-specific: the Linux x86_64
+// channel parses the product ONCE inside the call and hands the parsed
+// structure back (G 2026-12-16 §6: "消除重复解析"); the Windows arm
+// keeps the bytes-only signature, with `reconcile` parsing its single
+// product. Both keep their pre-card public shapes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::supervisor::convert_parsed;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+use crate::supervisor::convert_to_protobuf;
 
 const READY_POLL: Duration = Duration::from_millis(25);
 const READY_PROBE: Duration = Duration::from_millis(500);
+
+/// Invalidates the recorded Linux conversion success on instance
+/// teardown or generation change (G 2026-12-16 §6: "失败、换核、停止、
+/// 重放和并发迟到均需定义失效"). A no-op on targets without the
+/// identity-scoped gate (Windows has no three-state lifecycle and the
+/// other targets have no conversion channel at all).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn invalidate_conversion_record() {
+    supervisor::invalidate_linux_conversion();
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn invalidate_conversion_record() {}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct OutboundTrafficCounter {
@@ -618,6 +639,10 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
 
     /// Destroys the instance of a core that exited on its own, so its
     /// identity is never reported again. Returns whether a replay is due.
+    /// The recorded conversion success for that core's identity is
+    /// invalidated with the instance (G 2026-12-16 §6: "停止……均需
+    /// 定义失效"): a later global query must not advertise the dead
+    /// instance's history.
     fn reap_exited(&mut self) -> bool {
         let exited = self
             .instance
@@ -626,6 +651,7 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
         if exited {
             self.instance = None;
             self.replay_due = true;
+            invalidate_conversion_record();
         }
         self.replay_due
     }
@@ -833,7 +859,15 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
     /// Starts a new core instance from the desired state: a safe base whose
     /// first outbound rejects, then the desired outbounds, rules and overrides.
     async fn launch(&mut self, built: Built) -> Result<VersionStamp, CoreError> {
+        // A launch is a generation change (new instance_id, epoch
+        // bump, possibly a new core path): the previous instance's
+        // recorded conversion success is invalidated so the new
+        // generation starts at PinnedUnverified (G 2026-12-16 §6:
+        // "换核、停止、重放和并发迟到均需定义失效"). Replaying after
+        // an own-exit (replay_due) funnels through here too, so the
+        // replay path resets the judgment the same way.
         self.instance = None;
+        invalidate_conversion_record();
         let Built { mut config, view } = built;
         let api_port = match self.options.api_port {
             Some(port) => port,
@@ -987,11 +1021,28 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
         } else {
             let document = request.serialize()?;
             let core = Arc::clone(&instance.core);
-            let protobuf =
-                spawn_blocking(move || convert_to_protobuf(&core, &document, convert_deadline))
+            // Single-pass conversion (G 2026-12-16 §6: "lib.rs:991–1010
+            // 又解析一次" — 消除重复解析): the Linux channel parses the
+            // product ONCE inside the conversion call and hands the
+            // parsed structure back together with the bytes; the
+            // request-level content checks below (this request's
+            // outbound tags, this request's router) consume that same
+            // parse, and a missing item both refuses THIS request and
+            // invalidates the recorded success (see below).
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let (_protobuf, converted) =
+                spawn_blocking(move || convert_parsed(&core, &document, convert_deadline))
                     .await
                     .map_err(|_| CoreError::Unavailable)??;
-            ConvertedConfig::parse(&protobuf)?
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let converted = {
+                let protobuf =
+                    spawn_blocking(move || convert_to_protobuf(&core, &document, convert_deadline))
+                        .await
+                        .map_err(|_| CoreError::Unavailable)??;
+                ConvertedConfig::parse(&protobuf)?
+            };
+            converted
         };
         drop(request);
 
@@ -1000,11 +1051,28 @@ impl<S: SecretStore> XrayCoreAdapter<S> {
                 .outbounds
                 .iter()
                 .find(|outbound| outbound.tag() == tag)
-                .ok_or(CoreError::InvalidConfig)?;
+                // A decodable product missing THIS request's outbound
+                // is a request-level refusal AND a capability
+                // invalidation (G 2026-12-16 §6: "可解码缺项……不得
+                // 计能力"): the conversion channel could not deliver
+                // what this request needed, so the recorded success
+                // stops counting until a conversion proves itself
+                // again.
+                .ok_or_else(|| {
+                    invalidate_conversion_record();
+                    CoreError::InvalidConfig
+                })?;
             instance.add(outbound).await?;
         }
         if !matches!(step, RoutingStep::Keep) {
-            let router = converted.router.as_ref().ok_or(CoreError::InvalidConfig)?;
+            let router = converted.router.as_ref().ok_or_else(|| {
+                // The same request-level semantics for the router: a
+                // decodable product with no router configuration cannot
+                // serve a routing request (G: "仅出站、仅路由、全量" —
+                // the request decides what must be present).
+                invalidate_conversion_record();
+                CoreError::InvalidConfig
+            })?;
             let expected = instance.ledger.expected_rule_tags(&view, &step);
             let append = matches!(step, RoutingStep::Append { .. });
             instance.route(router, append, &expected).await?;
@@ -1101,6 +1169,10 @@ impl<S: SecretStore + Send> ProxyCorePlugin for XrayCoreAdapter<S> {
     async fn stop(&mut self) -> Result<(), CoreError> {
         self.instance = None;
         self.replay_due = false;
+        // Stopping the instance invalidates the recorded conversion
+        // success (G 2026-12-16 §6: "停止……均需定义失效"): no later
+        // query may count the stopped instance's history.
+        invalidate_conversion_record();
         Ok(())
     }
 

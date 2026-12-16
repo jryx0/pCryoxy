@@ -722,6 +722,44 @@ mod tests {
         assert!(ConvertedConfig::parse(&truncated).is_err());
     }
 
+    /// G 2026-12-16 §6's isolated repro: a decodable-looking child
+    /// that consumed the input, exited 0 and wrote non-empty INVALID
+    /// bytes. The parse is the judgment between "transported" and
+    /// "convertible": arbitrary junk (not a valid field header, a
+    /// field that overruns the buffer, an unknown-length mess) is
+    /// refused here, so the conversion layer's `InvalidConfig` on a
+    /// junk product is THIS refusal, not a guess. Complements the
+    /// supervisor-layer junk test (which pins the typed error and the
+    /// unrecorded state end-to-end).
+    #[test]
+    fn converted_config_rejects_arbitrary_junk_bytes() {
+        // Not a valid protobuf start: 0xff keeps the varint key going
+        // past the buffer end.
+        assert!(ConvertedConfig::parse(&[0xff, 0xff]).is_err());
+        // A length-delimited field whose length overruns the buffer.
+        assert!(ConvertedConfig::parse(&[0x12, 0x10, 0x01]).is_err());
+        // Printable ASCII junk ("not-a-protobuf"): 'n' = 0x6e is a
+        // field 13, wire type 6 — reserved, refused.
+        assert!(ConvertedConfig::parse(b"not-a-protobuf").is_err());
+    }
+
+    /// The same parser ACCEPTS a well-formed message it does not know
+    /// (an unknown field is skipped, G: "无需求的空配置可以合法"): an
+    /// empty-content product decodes to zero outbounds and no router.
+    /// The content judgment stays with the caller's per-request
+    /// checks — the parse only proves decodability.
+    #[test]
+    fn converted_config_accepts_unknown_fields_and_empty_content() {
+        // Field 15, varint value 1: unknown to the parser, skipped.
+        let parsed = ConvertedConfig::parse(&[0x78, 0x01]).unwrap();
+        assert!(parsed.outbounds.is_empty());
+        assert!(parsed.router.is_none());
+        // The completely empty message: a legal empty configuration.
+        let empty = ConvertedConfig::parse(&[]).unwrap();
+        assert!(empty.outbounds.is_empty());
+        assert!(empty.router.is_none());
+    }
+
     #[test]
     fn frames_carry_one_uncompressed_message() {
         let framed = frame(&RemoveOutboundRequest {

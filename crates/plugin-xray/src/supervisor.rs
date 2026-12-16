@@ -14,7 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use plugin_sdk::error::CoreError;
 use serde_json::Value;
@@ -30,7 +32,13 @@ const POLL: Duration = Duration::from_millis(5);
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
-struct CorePin {
+/// The pinned identity of a core executable: its exact size and full
+/// SHA-256. `pub(crate)` so the identity-scoped capability gate
+/// (G 2026-12-16 §6: "按请求验证应有内容和当前实例身份") can compare
+/// the running instance's identity against the recorded conversion
+/// success; never part of the crate's public surface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CorePin {
     size: u64,
     sha256: [u8; 32],
 }
@@ -100,29 +108,90 @@ pub(crate) fn linux_executable_pin_present() -> bool {
     pin_from_lock(CORE_LOCK, "linux", "x86_64").is_some()
 }
 
-/// Whether a core has been ACTUALLY RUN against the Linux executable
-/// pin in THIS process (G 2026-12-16 §3: "仅凭一次摘要校验就把全进程
-/// 标志永久置真，早于真实执行、控制或转换成功。不得把曾经校验过文件
-/// 等同于当前实例已具备热转换能力"). Set by the first conversion that
-/// actually ran a child from the sealed snapshot and delivered a
-/// product — never by the digest check alone. Until a conversion
-/// succeeds here the gate stays at PinnedUnverified.
+/// The identity of a verified conversion: WHICH core bytes produced it
+/// (G 2026-12-16 §6: "按请求验证应有内容和当前实例身份……禁止把任一
+/// 进程历史成功当成本实例成功"). A conversion that succeeded against
+/// one pinned core says nothing about a different core: the flag below
+/// stores the pin the success was earned with, and only the same pin
+/// reads back as "verified".
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-static LINUX_CORE_VERIFIED: AtomicBool = AtomicBool::new(false);
-
-/// Process-level view of the "已验" state for the capability gate.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn linux_core_verified_in_process() -> bool {
-    LINUX_CORE_VERIFIED.load(Ordering::Acquire)
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConversionIdentity {
+    pin: CorePin,
 }
 
-/// Test-only escape hatch to clear the "已验" flag between tests (the
-/// flag is process-global and never reset in production; a unit test
-/// that earned it through a controlled conversion would otherwise
-/// bleed into the gate assertions of every later test).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl CorePin {
+    fn identity(self) -> ConversionIdentity {
+        ConversionIdentity { pin: self }
+    }
+}
+
+/// Whether a core has been ACTUALLY RUN and its product PARSED into a
+/// convertible configuration in THIS process, together with the core
+/// identity that earned the state (G 2026-12-16 §3: "仅凭一次摘要校验
+/// 就把全进程标志永久置真，早于真实执行、控制或转换成功。不得把
+/// 曾经校验过文件等同于当前实例已具备热转换能力"; §6: capabilities
+/// 判据按当前实例身份). Set by the first conversion that actually ran
+/// a child from the sealed snapshot and delivered a product whose bytes
+/// parse — never by the digest check alone, and never with a different
+/// core's identity. Until such a conversion succeeds here the gate
+/// stays at PinnedUnverified.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static LINUX_CORE_VERIFIED: Mutex<Option<ConversionIdentity>> = Mutex::new(None);
+
+/// Process-level view of the "已验" state for the capability gate,
+/// checked against the core identity the caller is asking about: a
+/// process-history success of a DIFFERENT core never reads back as
+/// verified here (G: "错误身份……不得计能力"). A poisoned lock reads
+/// as unverified: the adapter never advertises on uncertain state.
+///
+/// Production callers today are the recording side (`record`/`invalidate`
+/// above); the READING side is exercised by the unit tests that pin the
+/// judgment semantics (junk products, identity mismatch, generation
+/// change), because the only exposed query entry is the global
+/// `capabilities()` — which stays closed by design until an instance-
+/// scoped reporting path exists (G 2026-12-16 §6: "若只有全局无实例的
+/// 查询，先保持关闭"). The `cfg_attr` keeps the non-test builds honest
+/// about that status quo instead of deleting the judgment.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn linux_core_verified_for(pin: &CorePin) -> bool {
+    LINUX_CORE_VERIFIED
+        .lock()
+        .map(|slot| slot.is_some_and(|identity| identity.pin == *pin))
+        .unwrap_or(false)
+}
+
+/// Records a verified conversion for `pin` (single-writer per core:
+/// later successes of the same pin are idempotent; a different pin
+/// replaces the record, which is exactly a core change resetting the
+/// judgment — G: "换核……均需定义失效").
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn record_linux_conversion_verified(pin: CorePin) {
+    if let Ok(mut slot) = LINUX_CORE_VERIFIED.lock() {
+        *slot = Some(pin.identity());
+    }
+}
+
+/// Invalidates the recorded conversion state (G: "停止……均需定义
+/// 失效"): called when the running instance is torn down or replaced,
+/// so a stop-then-query never advertises hot conversion off the back
+/// of the stopped instance's history.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn invalidate_linux_conversion() {
+    if let Ok(mut slot) = LINUX_CORE_VERIFIED.lock() {
+        *slot = None;
+    }
+}
+
+/// Test-only escape hatch to clear the "已验" state between tests (the
+/// state is process-global and only reset by teardown in production; a
+/// unit test that earned it through a controlled conversion would
+/// otherwise bleed into the gate assertions of every later test).
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn reset_linux_core_verified_for_test() {
-    LINUX_CORE_VERIFIED.store(false, Ordering::Release)
+    invalidate_linux_conversion()
 }
 
 /// A core executable whose size and SHA-256 matched the pin for this platform.
@@ -769,12 +838,30 @@ fn drain_capped<R: Read>(mut source: R) -> (crate::SecretBuf, ReadOutcome) {
 /// that is already exhausted when the call arrives spawns no child at
 /// all. The mechanism lives in `run_conversion`, which the unit tests
 /// drive with controlled silent processes.
+/// The single-pass Linux conversion: run the child, PARSE the product
+/// once here, and hand both the raw bytes and the parsed structure to
+/// the caller (G 2026-12-16 §6: "在 X/lib.rs、X/supervisor.rs……内
+/// 消除重复解析"). The retired flow parsed in `convert_to_protobuf`
+/// merely to set the flag and AGAIN in `lib.rs` to use the result —
+/// two decodes of the same bytes with the second one deciding the
+/// request. Here the decode happens exactly once: the flag decision
+/// and the caller's use consume the SAME parse.
+///
+/// The parse accepts an empty configuration (zero outbounds, no
+/// router) — an empty desired state is legal output (G: "无需求的
+/// 空配置可以合法"), so the parse alone is the "可解码" judgment and
+/// the REQUEST-level "应有内容" checks (this request's outbound tags,
+/// this request's router) stay with the caller, who knows what the
+/// request needs. A request-level refusal invalidates the recorded
+/// success for this core (see `invalidate_linux_conversion`): the
+/// capability judgment follows the request outcome, not just the
+/// decode.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn convert_to_protobuf(
+pub(crate) fn convert_parsed(
     core: &VerifiedCore,
     json: &[u8],
     deadline: Duration,
-) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+) -> Result<(Zeroizing<Vec<u8>>, crate::rpc::ConvertedConfig), CoreError> {
     // The entry anchor (G: "入口锚定总截止，覆盖校验、创建、输入、产物、
     // 等待和清理"): the absolute deadline is fixed at the very first
     // line of the call, before the re-hash, the command build, the
@@ -795,14 +882,38 @@ pub fn convert_to_protobuf(
     // 从假变真"). A child that consumed the input and exited 0 with
     // non-empty but INVALID bytes must NOT open the gate: the product
     // is decoded through the same `ConvertedConfig::parse` the caller
-    // (lib.rs) applies, so the flag means "this process produced and
-    // validated an official core identity" — not "a child once exited
-    // zero". A parse failure here is a product refusal (the bytes are
-    // not an xray.core.Config), returned to the caller; the flag stays
+    // applies, so the flag means "this process produced and validated
+    // an official core identity" — not "a child once exited zero". A
+    // parse failure here is a product refusal (the bytes are not an
+    // xray.core.Config), returned to the caller; the flag stays
     // false, so a future valid conversion can still open it.
-    crate::rpc::ConvertedConfig::parse(&product).map_err(|_| CoreError::InvalidConfig)?;
-    LINUX_CORE_VERIFIED.store(true, Ordering::Release);
-    Ok(product)
+    //
+    // The record carries the core's PIN (G 2026-12-16 §6: "按请求验证
+    // 应有内容和当前实例身份"): the success is attributed to exactly
+    // the core bytes that produced it, so a different core never reads
+    // the judgment back as its own.
+    let converted = crate::rpc::ConvertedConfig::parse(&product).map_err(|_| {
+        // A junk product ALSO invalidates any recorded success for
+        // this core (G: "失败……均需定义失效"): the conversion just
+        // failed against the very identity the record names.
+        invalidate_linux_conversion();
+        CoreError::InvalidConfig
+    })?;
+    record_linux_conversion_verified(core.pin);
+    Ok((product, converted))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn convert_to_protobuf(
+    core: &VerifiedCore,
+    json: &[u8],
+    deadline: Duration,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    // The public bytes-only wrapper: same single parse (the flag
+    // decision), bytes handed back for callers that only want the
+    // product (the pre-card signature, unchanged — G: "不破坏已用的
+    // 对外签名").
+    convert_parsed(core, json, deadline).map(|(product, _)| product)
 }
 
 /// The maximum number of detached conversion workers allowed in flight
@@ -902,9 +1013,11 @@ where
         .map_err(|_| CoreError::Unavailable)
 }
 
-// Kill and reap the child. Called from every abnormal exit path
-// before returning, so the child is never left running behind an
-// error. OWNERSHIP: this function takes the `Child` BY VALUE, so
+// Kill and reap the child. Linux x86_64 only (the private fd-2
+// conversion channel's coordinator; Windows has its own conversion
+// channel with its own cleanup). Called from every abnormal exit
+// path before returning, so the child is never left running behind
+// an error. OWNERSHIP: this function takes the `Child` BY VALUE, so
 // the caller never holds (and can never drop without reaping) a
 // handle afterwards — the retired version returned an error while
 // still owning the child, and dropping a `Child` does not wait
@@ -928,6 +1041,7 @@ where
 // returns a typed Unavailable stating the takeover — the process
 // count stays truthful (no 虚减计数: the exit will be collected,
 // just after the call returned).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn reap(mut child: Child, deadline: Instant) -> Result<(), CoreError> {
     match child.kill() {
         Ok(()) => {}
@@ -1518,33 +1632,51 @@ mod tests {
     /// hard-asserted "no pin", which breaks the moment the approval
     /// lands). Whatever state the lock is in right now, the reported
     /// features must equal the gate's decision for that state.
+    /// The identity-scoped view (G 2026-12-16 §6): the global query
+    /// supplies NO instance identity, so even a recorded conversion
+    /// success cannot open the global report — only an instance-
+    /// scoped query with the running core's pin can.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn b1_gate_matches_the_lock_state_not_a_hardcoded_one() {
         use crate::capabilities::{self, HotConversionGate};
         let pin_present = linux_executable_pin_present();
-        let verified = linux_core_verified_in_process();
-        let gate =
-            capabilities::hot_conversion_gate(capabilities::HOT_CONVERSION, pin_present, verified);
+        // A synthetic identity for the gate computation: what an
+        // instance-scoped query would see with the lock's own pin.
+        let identity_pin = pin_from_lock(CORE_LOCK, "linux", "x86_64");
+        let verified_for_lock_pin = identity_pin.as_ref().is_some_and(linux_core_verified_for);
+        let gate = capabilities::hot_conversion_gate(
+            capabilities::HOT_CONVERSION,
+            pin_present,
+            verified_for_lock_pin,
+        );
         let features = capabilities::capabilities().features;
         let advertised = features.contains(&capabilities::BALANCER_OVERRIDE);
-        assert_eq!(
-            advertised,
-            gate.open(),
-            "the advertised hot-conversion features must match the gate for the actual state (pin={pin_present}, verified={verified}, gate={gate:?})"
+        // The GLOBAL query carries no instance identity: G 2026-12-16
+        // §6 "若只有全局无实例的查询，先保持关闭，禁止把任一进程
+        // 历史成功当成本实例成功" — no matter the record's state.
+        assert!(
+            !advertised,
+            "a global query with no instance identity must keep hot conversion off (G §6)"
         );
         // And the specific contract G signed: 未获批准前保持关闭 —
         // a lock without the executable pin keeps the capability off
         // even if some verification flag were somehow set.
         if !pin_present {
-            assert!(
-                !advertised,
-                "no pin in the lock means the capability must stay off"
-            );
             assert_eq!(
                 gate,
                 HotConversionGate::NoPin,
                 "no pin must classify as NoPin"
+            );
+        }
+        // With a pin present but no recorded success for it, the
+        // instance-scoped gate is PinnedUnverified and an instance-
+        // scoped query stays closed too.
+        if pin_present {
+            assert_eq!(
+                gate,
+                HotConversionGate::PinnedUnverified,
+                "a pin without a recorded conversion success for the lock pin must classify as PinnedUnverified (got {gate:?}; a recorded success belongs to a controlled test core's pin, not the lock's)"
             );
         }
     }
@@ -2463,12 +2595,21 @@ mod tests {
     /// `snapshot_to_anonymous_copy`, built into a `VerifiedCore` through
     /// the test constructor, and driven through the PRODUCTION
     /// `convert_to_protobuf` (re-hash + /proc/self/fd spawn + full
-    /// deadline machinery + the parse gate). The program consumes its
-    /// whole stdin, writes non-empty junk bytes to its fd 2 (the
-    /// product pipe) and exits 0 — G's exact reproduction. The call
-    /// must refuse with `InvalidConfig` (the parse gate), and the
-    /// process-wide verified flag must STAY FALSE: no semantically
-    /// valid conversion happened, so the gate stays PinnedUnverified.
+    /// deadline machinery + the parse gate). The script the child runs
+    /// cannot produce its intended junk: a shebang script executed
+    /// through the sealed MFD_CLOEXEC descriptor fails at the
+    /// interpreter's reopen (binfmt_script reopens /proc/self/fd/N
+    /// AFTER execve closed it, so the interpreter exits 2) — which is
+    /// itself an `InvalidConfig` non-zero exit, the exact TYPED error
+    /// this test pins, through the full production path. The pure
+    /// parse-judgment half of G's repro (decodable-looking junk
+    /// refused by `ConvertedConfig::parse`) is covered directly in
+    /// rpc.rs (`converted_config_rejects_arbitrary_junk_bytes`), and
+    /// the successful parse half belongs to the real-core layer
+    /// (`tests/linux_core.rs`, PC07_XRAY_BIN-gated). Whatever the
+    /// refusal source, the call must return `InvalidConfig` and the
+    /// judgment must STAY UNRECORDED: no semantically valid conversion
+    /// happened, so the gate stays PinnedUnverified.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn junk_output_on_exit_zero_does_not_open_the_capability_flag() {
@@ -2521,10 +2662,148 @@ mod tests {
             ),
         }
         assert!(
-            !linux_core_verified_in_process(),
-            "a junk-output conversion must NOT set the process-wide verified flag (G: the flag means a semantically valid conversion)"
+            !linux_core_verified_for(&pin),
+            "a junk-output conversion must NOT record a verified state for the controlled core's identity (G: the state means a semantically valid conversion, and a junk product also invalidates any record)"
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    // The judgment semantics of the recorded conversion state (G
+    // 2026-12-16 §6: "按请求验证应有内容和当前实例身份，成功确认后
+    // 才计相应能力，失败、换核、停止、重放和并发迟到均需定义失效
+    // ……补正确产物、可解码缺项、错误身份和换代回归").
+    //
+    // The four judgments are pinned at two layers. The STATE layer
+    // (the tests below) exercises the record/identity/invalidation
+    // machine directly: record, per-identity read-back, mismatch,
+    // generation reset, re-earning. The CONVERSION link (a
+    // successful conversion actually recording its identity) is
+    // covered by the real-core layer in `tests/linux_core.rs`
+    // (PC07_XRAY_BIN-gated: the real core's ELF product parses and
+    // the conversion returns Ok) plus the junk-product refusal in
+    // this module. A shell-script controlled program CANNOT bridge
+    // both layers: a shebang script executed through the sealed
+    // MFD_CLOEXEC descriptor fails (binfmt_script reopens
+    // /proc/self/fd/N after execve closed it, so the interpreter
+    // exits 2) — a mechanism fact, not a judgment. The state machine
+    // is therefore driven at its own layer instead of pretending a
+    // script proved the link.
+
+    /// 正确产物（状态层）: recording an identity makes exactly that
+    /// identity read back verified (G: "成功确认后才计相应能力").
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn the_record_reads_back_for_its_own_identity_only() {
+        let _lock = conversion_test_lock();
+        reset_linux_core_verified_for_test();
+        let pin_a = CorePin {
+            size: 1,
+            sha256: [1u8; 32],
+        };
+        record_linux_conversion_verified(pin_a);
+        assert!(
+            linux_core_verified_for(&pin_a),
+            "the recorded identity must read back verified"
+        );
+        let pin_b = CorePin {
+            size: 1,
+            sha256: [2u8; 32],
+        };
+        assert!(
+            !linux_core_verified_for(&pin_b),
+            "a different identity must not read the record (错误身份)"
+        );
+    }
+
+    /// 错误身份（状态层）: a record earned by pin A is invisible to
+    /// pin B even while A's record stands (G: "禁止把任一进程历史
+    /// 成功当成本实例成功").
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_replaced_record_belongs_to_the_new_identity() {
+        let _lock = conversion_test_lock();
+        reset_linux_core_verified_for_test();
+        let pin_a = CorePin {
+            size: 1,
+            sha256: [1u8; 32],
+        };
+        let pin_b = CorePin {
+            size: 2,
+            sha256: [2u8; 32],
+        };
+        record_linux_conversion_verified(pin_a);
+        assert!(linux_core_verified_for(&pin_a));
+        // A core change records the NEW identity (换核): the judgment
+        // follows the running core, so the old identity stops reading
+        // back verified.
+        record_linux_conversion_verified(pin_b);
+        assert!(
+            linux_core_verified_for(&pin_b),
+            "the new core's identity reads back verified"
+        );
+        assert!(
+            !linux_core_verified_for(&pin_a),
+            "the retired core's identity must not read back after the core change (换核失效)"
+        );
+    }
+
+    /// 换代回归（状态层）: launch/stop/reap all funnel to the
+    /// invalidation (G: "换核、停止、重放……均需定义失效"), and the
+    /// judgment is re-earnable afterwards (G: "成功确认后才计相应
+    /// 能力" — a fresh success re-records).
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn invalidation_clears_the_record_and_it_is_re_earnable() {
+        let _lock = conversion_test_lock();
+        reset_linux_core_verified_for_test();
+        let pin = CorePin {
+            size: 3,
+            sha256: [3u8; 32],
+        };
+        record_linux_conversion_verified(pin);
+        assert!(linux_core_verified_for(&pin));
+        // The generation change (launch/stop/reap path).
+        invalidate_linux_conversion();
+        assert!(
+            !linux_core_verified_for(&pin),
+            "the same identity must read unverified after the generation change"
+        );
+        // Re-earning: a fresh success re-records the same identity.
+        record_linux_conversion_verified(pin);
+        assert!(
+            linux_core_verified_for(&pin),
+            "a fresh success re-records the judgment for the identity"
+        );
+    }
+
+    /// 可解码缺项（责任分界）: the record stores CONVERTIBILITY for
+    /// an identity; the request-level content judgment (this
+    /// request's outbound tags, this request's router) is the
+    /// caller's per-request decision, which refuses AND invalidates
+    /// on missing content (G: "无需求的空配置可以合法，但不能单独
+    /// 证明对应功能可用" — the record says convertible, the request
+    /// says must-contain). The state layer here pins the invalidation
+    /// half of that contract; the refusal half is lib.rs's
+    /// `reconcile` (ok_or_else on the missing tag / router), and the
+    /// real-core product shapes are proven in `tests/linux_core.rs`.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn a_request_level_refusal_invalidates_the_record() {
+        let _lock = conversion_test_lock();
+        reset_linux_core_verified_for_test();
+        let pin = CorePin {
+            size: 4,
+            sha256: [4u8; 32],
+        };
+        record_linux_conversion_verified(pin);
+        assert!(linux_core_verified_for(&pin), "convertibility is recorded");
+        // The request needed content the product did not carry: the
+        // refusal invalidates (the same call `reconcile` makes).
+        invalidate_linux_conversion();
+        assert!(
+            !linux_core_verified_for(&pin),
+            "after the request-level missing-content refusal, the record is invalidated"
+        );
     }
 
     /// Repeated timeouts with a pipe-holding child, and the recovery

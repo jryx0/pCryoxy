@@ -125,15 +125,31 @@ impl HotConversionGate {
 /// actually been verified against the lock's Linux executable pin in
 /// this process (three-state gate, crate-internal): pin present but
 /// never verified keeps it off, and the supervisor's `verify` refusing
-/// means no verification can silently succeed either. The reported
-/// capability therefore matches the verification gate at every state.
+/// means no verification can silently succeed either.
+///
+/// G 2026-12-16 §6 tightened the query side: "按请求验证应有内容和当前
+/// 实例身份……若只有全局无实例的查询，先保持关闭，禁止把任一进程
+/// 历史成功当成本实例成功". This module exposes exactly one query
+/// entry — the GLOBAL one — so on the Linux arm the gate is computed
+/// with NO instance identity: the verified input is absent (false),
+/// which can never reach PinnedVerified, only NoPin or
+/// PinnedUnverified — both closed. The identity-scoped judgment itself
+/// lives in the supervisor (`LINUX_CORE_VERIFIED`, keyed by the
+/// converting core's pin, invalidated on failure, core change, stop,
+/// replay and request-level missing content); when an instance-scoped
+/// reporting path is added later, it will consult that state through
+/// the RUNNING instance's pin — never through this global entry.
 fn hot_conversion_available() -> bool {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        // A global query supplies no instance identity, so "verified
+        // for the current instance" is unanswerable — the strongest
+        // reachable state is PinnedUnverified, which stays closed
+        // (G §6: "禁止把任一进程历史成功当成本实例成功").
         hot_conversion_gate(
             HOT_CONVERSION,
             crate::supervisor::linux_executable_pin_present(),
-            crate::supervisor::linux_core_verified_in_process(),
+            false,
         )
         .open()
     }
