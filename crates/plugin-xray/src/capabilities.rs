@@ -127,18 +127,12 @@ impl HotConversionGate {
 /// never verified keeps it off, and the supervisor's `verify` refusing
 /// means no verification can silently succeed either.
 ///
-/// G 2026-12-16 §6 tightened the query side: "按请求验证应有内容和当前
-/// 实例身份……若只有全局无实例的查询，先保持关闭，禁止把任一进程
-/// 历史成功当成本实例成功". This module exposes exactly one query
-/// entry — the GLOBAL one — so on the Linux arm the gate is computed
-/// with NO instance identity: the verified input is absent (false),
-/// which can never reach PinnedVerified, only NoPin or
-/// PinnedUnverified — both closed. The identity-scoped judgment itself
-/// lives in the supervisor (`LINUX_CORE_VERIFIED`, keyed by the
-/// converting core's pin, invalidated on failure, core change, stop,
-/// replay and request-level missing content); when an instance-scoped
-/// reporting path is added later, it will consult that state through
-/// the RUNNING instance's pin — never through this global entry.
+/// G 2026-12-16 §6/§08 tightened the query side: the unused global
+/// conversion record (`LINUX_CORE_VERIFIED`) has been removed, and this
+/// module exposes only the global `capabilities()` entry with NO instance
+/// identity, so on the Linux arm the gate evaluates with `verified = false`
+/// and remains closed (`NoPin` or `PinnedUnverified`) until an explicit
+/// instance-scoped reporting path is designed and approved.
 fn hot_conversion_available() -> bool {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {

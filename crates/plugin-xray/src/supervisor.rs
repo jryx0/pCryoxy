@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::Mutex;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use plugin_sdk::error::CoreError;
 use serde_json::Value;
@@ -26,19 +26,16 @@ use zeroize::Zeroizing;
 const CORE_LOCK: &str = include_str!("../../../contracts/core-lock.json");
 const POLL: Duration = Duration::from_millis(5);
 /// How long `reap` waits for a SIGKILLed child to exit before
-/// reporting the reaping as failed. Generous against scheduler jitter,
-/// but bounded so a child in uninterruptible sleep cannot park the
-/// coordinator forever.
+/// handing the `Child` to `PENDING_REAPS` / background reaper.
+/// Bounded by the call's absolute deadline so cleanup never extends
+/// the caller's budget.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
 /// The pinned identity of a core executable: its exact size and full
-/// SHA-256. `pub(crate)` so the identity-scoped capability gate
-/// (G 2026-12-16 §6: "按请求验证应有内容和当前实例身份") can compare
-/// the running instance's identity against the recorded conversion
-/// success; never part of the crate's public surface.
+/// SHA-256.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CorePin {
+struct CorePin {
     size: u64,
     sha256: [u8; 32],
 }
@@ -106,92 +103,6 @@ pub fn pinned_upstream() -> Option<(String, String)> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn linux_executable_pin_present() -> bool {
     pin_from_lock(CORE_LOCK, "linux", "x86_64").is_some()
-}
-
-/// The identity of a verified conversion: WHICH core bytes produced it
-/// (G 2026-12-16 §6: "按请求验证应有内容和当前实例身份……禁止把任一
-/// 进程历史成功当成本实例成功"). A conversion that succeeded against
-/// one pinned core says nothing about a different core: the flag below
-/// stores the pin the success was earned with, and only the same pin
-/// reads back as "verified".
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ConversionIdentity {
-    pin: CorePin,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl CorePin {
-    fn identity(self) -> ConversionIdentity {
-        ConversionIdentity { pin: self }
-    }
-}
-
-/// Whether a core has been ACTUALLY RUN and its product PARSED into a
-/// convertible configuration in THIS process, together with the core
-/// identity that earned the state (G 2026-12-16 §3: "仅凭一次摘要校验
-/// 就把全进程标志永久置真，早于真实执行、控制或转换成功。不得把
-/// 曾经校验过文件等同于当前实例已具备热转换能力"; §6: capabilities
-/// 判据按当前实例身份). Set by the first conversion that actually ran
-/// a child from the sealed snapshot and delivered a product whose bytes
-/// parse — never by the digest check alone, and never with a different
-/// core's identity. Until such a conversion succeeds here the gate
-/// stays at PinnedUnverified.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-static LINUX_CORE_VERIFIED: Mutex<Option<ConversionIdentity>> = Mutex::new(None);
-
-/// Process-level view of the "已验" state for the capability gate,
-/// checked against the core identity the caller is asking about: a
-/// process-history success of a DIFFERENT core never reads back as
-/// verified here (G: "错误身份……不得计能力"). A poisoned lock reads
-/// as unverified: the adapter never advertises on uncertain state.
-///
-/// Production callers today are the recording side (`record`/`invalidate`
-/// above); the READING side is exercised by the unit tests that pin the
-/// judgment semantics (junk products, identity mismatch, generation
-/// change), because the only exposed query entry is the global
-/// `capabilities()` — which stays closed by design until an instance-
-/// scoped reporting path exists (G 2026-12-16 §6: "若只有全局无实例的
-/// 查询，先保持关闭"). The `cfg_attr` keeps the non-test builds honest
-/// about that status quo instead of deleting the judgment.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn linux_core_verified_for(pin: &CorePin) -> bool {
-    LINUX_CORE_VERIFIED
-        .lock()
-        .map(|slot| slot.is_some_and(|identity| identity.pin == *pin))
-        .unwrap_or(false)
-}
-
-/// Records a verified conversion for `pin` (single-writer per core:
-/// later successes of the same pin are idempotent; a different pin
-/// replaces the record, which is exactly a core change resetting the
-/// judgment — G: "换核……均需定义失效").
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn record_linux_conversion_verified(pin: CorePin) {
-    if let Ok(mut slot) = LINUX_CORE_VERIFIED.lock() {
-        *slot = Some(pin.identity());
-    }
-}
-
-/// Invalidates the recorded conversion state (G: "停止……均需定义
-/// 失效"): called when the running instance is torn down or replaced,
-/// so a stop-then-query never advertises hot conversion off the back
-/// of the stopped instance's history.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn invalidate_linux_conversion() {
-    if let Ok(mut slot) = LINUX_CORE_VERIFIED.lock() {
-        *slot = None;
-    }
-}
-
-/// Test-only escape hatch to clear the "已验" state between tests (the
-/// state is process-global and only reset by teardown in production; a
-/// unit test that earned it through a controlled conversion would
-/// otherwise bleed into the gate assertions of every later test).
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-fn reset_linux_core_verified_for_test() {
-    invalidate_linux_conversion()
 }
 
 /// A core executable whose size and SHA-256 matched the pin for this platform.
@@ -336,39 +247,75 @@ fn open_for_verification(path: &Path) -> std::io::Result<File> {
 /// The pre-spawn re-hash stays as a second, independent layer. If any
 /// phase fails, the memfd is dropped (the kernel frees it) and the
 /// call refuses; the original at `path` is never executed.
+/// Minimal private wrapper isolating the audited B5 Linux x86_64
+/// `memfd_create` + `fcntl` seal syscalls. No other module or test may
+/// introduce `unsafe` for memfd operations.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreError> {
-    use std::io::{Seek, SeekFrom};
+mod sealed_memfd {
+    use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd};
 
-    let mut source = open_for_verification(path).map_err(|_| CoreError::VerificationFailed)?;
-    // The source may be written concurrently while we read it; that is
-    // fine — the snapshot holds exactly the bytes read, and only a
-    // read set whose digest matches the pin survives.
+    pub(super) const REQUIRED_SEALS: libc::c_int =
+        libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
 
-    // SAFETY (unsafe #1, the only syscall wrapper here): `memfd_create`
-    // is called with a static NUL-terminated name and the valid flag
-    // combination MFD_CLOEXEC | MFD_ALLOW_SEALING. The returned fd, on
-    // success, is a brand-new kernel object owned exclusively by this
-    // call; on failure a negative errno is returned and nothing is
-    // leaked. The raw fd is immediately wrapped into `File`, which
-    // takes unique ownership and closes it on drop (出错释放 included).
-    let name = c"pcryoxy-core";
-    let raw_fd = unsafe {
-        libc::syscall(
-            libc::SYS_memfd_create,
-            name.as_ptr(),
-            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(CoreError::Unavailable);
+    pub(super) fn create_memfd(flags: libc::c_uint) -> std::io::Result<File> {
+        let name = c"pcryoxy-core";
+        // SAFETY (B5 unsafe #1): `memfd_create` receives a static
+        // NUL-terminated name and caller-provided flags. On success it
+        // returns a brand-new kernel fd owned exclusively by this call;
+        // on failure it returns -1 with errno set and no fd is leaked.
+        let raw_fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags) };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY (B5 unsafe #2): `raw_fd` was just returned by
+        // `memfd_create` and is owned exclusively here; `File::from_raw_fd`
+        // takes unique ownership so every return/unwind closes it once.
+        Ok(unsafe { File::from_raw_fd(raw_fd as i32) })
     }
-    // SAFETY: `raw_fd` was just returned by memfd_create and is owned
-    // exclusively here; `File::from_raw_fd` takes that ownership, so
-    // the fd is closed exactly once on every path below (including
-    // early returns — Rust's drop does the 出错释放).
-    let mut snapshot = unsafe { File::from_raw_fd(raw_fd as i32) };
+
+    pub(super) fn add_seals(file: &File, seals: libc::c_int) -> std::io::Result<()> {
+        // SAFETY (B5 unsafe #3): `file` is an open owned fd; `fcntl`
+        // with `F_ADD_SEALS` takes a plain `c_int` mask and returns 0
+        // on success or -1 with errno on failure without closing `file`.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_seals(file: &File) -> std::io::Result<libc::c_int> {
+        // SAFETY (B5 unsafe #4): `file` is an open owned fd; `fcntl`
+        // with `F_GET_SEALS` is a pure query returning the seal mask
+        // (>= 0) or -1 with errno on failure.
+        let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(seals)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreError> {
+    snapshot_to_anonymous_copy_with_flags(
+        path,
+        pin,
+        (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+    )
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn snapshot_to_anonymous_copy_with_flags(
+    path: &Path,
+    pin: &CorePin,
+    memfd_flags: libc::c_uint,
+) -> Result<File, CoreError> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut source = open_for_verification(path).map_err(|_| CoreError::VerificationFailed)?;
+    let mut snapshot =
+        sealed_memfd::create_memfd(memfd_flags).map_err(|_| CoreError::Unavailable)?;
 
     // Copy and hash in one pass into the anonymous memfd.
     let mut digest = Sha256::new();
@@ -384,7 +331,6 @@ fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreEr
         }
         copied += read as u64;
         if copied > pin.size {
-            // Too many bytes already proves a mismatch, digest or not.
             return Err(CoreError::VerificationFailed);
         }
         digest.update(&chunk[..read]);
@@ -396,33 +342,19 @@ fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreEr
         return Err(CoreError::VerificationFailed);
     }
 
-    // Apply the four seals. SAFETY (unsafe #2): fcntl(F_ADD_SEALS) on
-    // the owned fd of a memfd created WITH MFD_ALLOW_SEALING; the seal
-    // argument is a plain c_int of the four documented flags. The
-    // return value is 0 on success, -1 on failure (then errno says
-    // why, e.g. EPERM on a memfd without ALLOW_SEALING or an already
-    // F_SEAL_SEAL-ed object) — a failure is a typed refusal; the fd's
-    // ownership stays with `snapshot` and drop closes it.
-    const REQUIRED_SEALS: libc::c_int =
-        libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-    let sealed = unsafe { libc::fcntl(snapshot.as_raw_fd(), libc::F_ADD_SEALS, REQUIRED_SEALS) };
-    if sealed != 0 {
-        // 封印失败即拒绝：绝不退回可变路径。
+    // Apply the four seals and read them back; any failure is a typed
+    // refusal with no mutable fallback.
+    if sealed_memfd::add_seals(&snapshot, sealed_memfd::REQUIRED_SEALS).is_err() {
         return Err(CoreError::VerificationFailed);
     }
-    // Read the seals back and confirm all four took. SAFETY (unsafe
-    // #3): fcntl(F_GET_SEALS) is a pure query on the owned fd; it
-    // returns the current seal mask (>= 0) or -1 on failure.
-    let got_seals = unsafe { libc::fcntl(snapshot.as_raw_fd(), libc::F_GET_SEALS) };
-    if got_seals < 0 || (got_seals & REQUIRED_SEALS) != REQUIRED_SEALS {
+    let got_seals =
+        sealed_memfd::get_seals(&snapshot).map_err(|_| CoreError::VerificationFailed)?;
+    if (got_seals & sealed_memfd::REQUIRED_SEALS) != sealed_memfd::REQUIRED_SEALS {
         return Err(CoreError::VerificationFailed);
     }
 
-    // The post-seal proof: re-read the ENTIRE sealed object from
-    // offset 0 and re-verify length and full digest (封印后复核长度与
-    // 完整摘要). Reads on a sealed memfd are unaffected by the seals;
-    // a mismatch here means the sealed object is not what was pinned
-    // and must be refused.
+    // Post-seal proof: re-read the ENTIRE sealed object from offset 0
+    // and re-verify length and full digest.
     snapshot
         .seek(SeekFrom::Start(0))
         .map_err(|_| CoreError::Unavailable)?;
@@ -445,7 +377,6 @@ fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreEr
     if post_total != pin.size || post_digest.finalize().as_slice() != pin.sha256 {
         return Err(CoreError::VerificationFailed);
     }
-    // Leave the handle at the start for any later re-hash.
     snapshot
         .seek(SeekFrom::Start(0))
         .map_err(|_| CoreError::Unavailable)?;
@@ -774,27 +705,48 @@ pub fn convert_to_protobuf(
     }
 }
 
-/// How the reader thread's drain of the converter's stdout ended.
+/// How the reader thread's drain of the converter's stderr ended.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 enum ReadOutcome {
     /// EOF reached; the buffer holds the whole conversion.
     Done,
     /// The output crossed MAX_OUTPUT before EOF.
     OverLimit,
+    /// The coordinator's deadline/cancellation ended the read.
+    TimedOut,
     /// Reading the pipe failed.
     Failed,
+}
+
+/// How the writer thread's stdin write ended.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+enum WriteOutcome {
+    /// All bytes written and `ChildStdin` dropped (EOF sent).
+    Done,
+    /// The child closed stdin or failed to read it.
+    BrokenPipe,
+    /// The coordinator's deadline/cancellation ended the write.
+    Stopped,
 }
 
 /// The most a conversion may return; the same bound as the Windows channel.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn append_capped(output: &mut crate::SecretBuf, chunk: &[u8]) -> bool {
+    if output.len() + chunk.len() > MAX_OUTPUT {
+        return false;
+    }
+    output.extend(chunk);
+    true
+}
+
 /// Drains `source` into an erasing buffer, enforcing the output bound.
 ///
-/// Extracted from the reader thread so the bound itself (at the limit, and
-/// one byte past it) is unit-testable without a core that produces a
-/// 256 MiB conversion.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Extracted so the bound itself (at the limit, and one byte past it)
+/// is unit-testable without a core that produces a 256 MiB conversion.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn drain_capped<R: Read>(mut source: R) -> (crate::SecretBuf, ReadOutcome) {
     let mut output = crate::SecretBuf::with_capacity(1 << 16);
     let mut chunk = Zeroizing::new([0u8; 1 << 14]);
@@ -802,10 +754,9 @@ fn drain_capped<R: Read>(mut source: R) -> (crate::SecretBuf, ReadOutcome) {
         match source.read(&mut chunk[..]) {
             Ok(0) => break ReadOutcome::Done,
             Ok(read) => {
-                if output.len() + read > MAX_OUTPUT {
+                if !append_capped(&mut output, &chunk[..read]) {
                     break ReadOutcome::OverLimit;
                 }
-                output.extend(&chunk[..read]);
             }
             Err(_) => break ReadOutcome::Failed,
         }
@@ -813,93 +764,25 @@ fn drain_capped<R: Read>(mut source: R) -> (crate::SecretBuf, ReadOutcome) {
     (output, outcome)
 }
 
-/// Converts a JSON configuration to an official `xray.core.Config` protobuf
-/// with the verified core's own builder, through a private pipe.
-///
-/// The JSON goes in through stdin. The protobuf comes back through the
-/// child's **stderr**: `-o /proc/self/fd/2` makes the core write the
-/// protobuf to its own stderr descriptor, which is our private pipe. The
-/// core's usage notice and config-reading log lines go to stdout instead,
-/// so they can never mix into the product; stdout is discarded. Nothing
-/// touches the disk. The exit status stays the gate: exit 0 means the
-/// stderr bytes are the conversion, exit != 0 means they are the core's
-/// own error text and the call is refused.
-///
-/// The coordinator thread never blocks on reading or writing: both
-/// directions are owned by dedicated scoped threads, and the deadline is
-/// enforced by a non-blocking `recv_timeout`, so a silent child, a blocked
-/// writer or a missing EOF all still end in a kill, a wait and
-/// `Unavailable`. Every abnormal exit path from the coordinator — the
-/// timeout itself, an over-limit or failed read, a non-zero exit or a
-/// failed write — kills and reaps the child before returning; the child
-/// is never left running behind an error. The writer's outcome is checked
-/// at both layers: a panicking writer thread is `Unavailable`, a failed
-/// `write_all` (child gone, pipe broken) is `InvalidConfig`. A budget
-/// that is already exhausted when the call arrives spawns no child at
-/// all. The mechanism lives in `run_conversion`, which the unit tests
-/// drive with controlled silent processes.
-/// The single-pass Linux conversion: run the child, PARSE the product
-/// once here, and hand both the raw bytes and the parsed structure to
-/// the caller (G 2026-12-16 §6: "在 X/lib.rs、X/supervisor.rs……内
-/// 消除重复解析"). The retired flow parsed in `convert_to_protobuf`
-/// merely to set the flag and AGAIN in `lib.rs` to use the result —
-/// two decodes of the same bytes with the second one deciding the
-/// request. Here the decode happens exactly once: the flag decision
-/// and the caller's use consume the SAME parse.
-///
-/// The parse accepts an empty configuration (zero outbounds, no
-/// router) — an empty desired state is legal output (G: "无需求的
-/// 空配置可以合法"), so the parse alone is the "可解码" judgment and
-/// the REQUEST-level "应有内容" checks (this request's outbound tags,
-/// this request's router) stay with the caller, who knows what the
-/// request needs. A request-level refusal invalidates the recorded
-/// success for this core (see `invalidate_linux_conversion`): the
-/// capability judgment follows the request outcome, not just the
-/// decode.
+/// Single-pass Linux conversion: runs the verified child, parses the
+/// protobuf once, and returns both bytes and parsed structure without
+/// mutating any global capability state (G 2026-12-16 §08: remove
+/// unused global record; global `capabilities()` remains closed).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn convert_parsed(
     core: &VerifiedCore,
     json: &[u8],
     deadline: Duration,
 ) -> Result<(Zeroizing<Vec<u8>>, crate::rpc::ConvertedConfig), CoreError> {
-    // The entry anchor (G: "入口锚定总截止，覆盖校验、创建、输入、产物、
-    // 等待和清理"): the absolute deadline is fixed at the very first
-    // line of the call, before the re-hash, the command build, the
-    // spawn and everything else the budget must cover.
     let deadline = Instant::now() + deadline;
-    // An already-exhausted budget must not even start the re-hash.
     if Instant::now() >= deadline {
         return Err(CoreError::Unavailable);
     }
-    // The converter writes the protobuf to its own fd 2; its notices and
-    // log lines go to stdout, which nobody reads.
     let mut command = core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])?;
     command.stderr(Stdio::piped());
     let product = run_conversion(command, json, deadline)?;
-    // The "已验" state for the capability gate is earned ONLY by a
-    // semantically valid conversion (G 2026-12-16 §4: "隔离试验让受控
-    // 进程消耗输入、输出非空无效字节并正常退出，实际解析拒绝，标志
-    // 从假变真"). A child that consumed the input and exited 0 with
-    // non-empty but INVALID bytes must NOT open the gate: the product
-    // is decoded through the same `ConvertedConfig::parse` the caller
-    // applies, so the flag means "this process produced and validated
-    // an official core identity" — not "a child once exited zero". A
-    // parse failure here is a product refusal (the bytes are not an
-    // xray.core.Config), returned to the caller; the flag stays
-    // false, so a future valid conversion can still open it.
-    //
-    // The record carries the core's PIN (G 2026-12-16 §6: "按请求验证
-    // 应有内容和当前实例身份"): the success is attributed to exactly
-    // the core bytes that produced it, so a different core never reads
-    // the judgment back as its own.
-    let converted = crate::rpc::ConvertedConfig::parse(&product).map_err(|_| {
-        // A junk product ALSO invalidates any recorded success for
-        // this core (G: "失败……均需定义失效"): the conversion just
-        // failed against the very identity the record names.
-        invalidate_linux_conversion();
-        CoreError::InvalidConfig
-    })?;
-    record_linux_conversion_verified(core.pin);
+    let converted =
+        crate::rpc::ConvertedConfig::parse(&product).map_err(|_| CoreError::InvalidConfig)?;
     Ok((product, converted))
 }
 
@@ -909,51 +792,23 @@ pub fn convert_to_protobuf(
     json: &[u8],
     deadline: Duration,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    // The public bytes-only wrapper: same single parse (the flag
-    // decision), bytes handed back for callers that only want the
-    // product (the pre-card signature, unchanged — G: "不破坏已用的
-    // 对外签名").
     convert_parsed(core, json, deadline).map(|(product, _)| product)
 }
 
-/// The maximum number of detached conversion workers allowed in flight
-/// across the whole process at once (G: "重复调用上界"). The workers
-/// are counted process-wide: each `run_conversion` adds two (a writer
-/// and a reader) and each report subtracts one; a call that would push
-/// the count past this bound is refused before spawning anything. A
-/// bounded count is what makes the "never join blocked workers" design
-/// leak-free in the aggregate: at most this many worker threads can
-/// ever be parked on a pipe at once, and every parked worker is freed
-/// as soon as the last write end closes (a killed child closes its
-/// ends; a holder exits eventually).
+/// The maximum number of conversion workers allowed in flight
+/// across the whole process at once.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MAX_IN_FLIGHT_WORKERS: usize = 64;
 
-/// Conversion workers (writers and readers) currently in flight across
-/// the whole process (G: ":685–707 声称有在途计数" — this is the real
-/// implementation the retired version lacked). Rises by one when a
-/// worker spawns, falls by one when the worker reports. Workers never
-/// panic (every path sends a value), so a thread's exit always returns
-/// its slot, whatever the child does with the pipe.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// The number of detached conversion workers currently in flight
-/// process-wide (crate-internal visibility for tests and, later, for
-/// a supervisor status surface). Never panics, never blocks.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn conversion_workers_in_flight() -> usize {
     IN_FLIGHT.load(Ordering::Acquire)
 }
 
-/// RAII slot in the process-wide in-flight count. The count is
-/// process-wide and workers may outlive their coordinator, so a
-/// coordinator must never decrement on its own exit — only the
-/// worker's own completion frees the slot. Guard leakage is therefore
-/// impossible as long as the worker body itself cannot be skipped,
-/// which `thread::spawn` guarantees: the closure runs or the process
-/// aborts.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct InFlightGuard;
 
@@ -964,28 +819,15 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// What a detached conversion worker reports through the channel: the
-/// reader's drain outcome (with the product) or the writer's write
-/// outcome.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 enum Report {
     Reader(crate::SecretBuf, ReadOutcome),
-    Writer(Result<(), ()>),
+    Writer(WriteOutcome),
 }
 
-/// Test-only fault injection for the worker-spawn failure paths (G
-/// 2026-12-16 §2: "需覆盖第一、第二线程创建失败及名额退还"). A
-/// thread-creation failure cannot be provoked for real from a test
-/// (it needs resource exhaustion at exactly the right moment), so the
-/// failure paths are made fault-injectable: `0` = no fault (the
-/// default in every build; production never writes it), `1` = the
-/// writer's spawn fails, `2` = the reader's spawn fails. The value is
-/// consumed ONCE and reset, so exactly one call sees the fault.
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static THREAD_SPAWN_FAULT: AtomicUsize = AtomicUsize::new(0);
 
-/// Spawns a conversion worker through `thread::Builder`, applying the
-/// test-only fault injection (see `THREAD_SPAWN_FAULT`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn spawn_worker<F>(fault_id: usize, body: F) -> Result<thread::JoinHandle<()>, CoreError>
 where
@@ -993,11 +835,6 @@ where
 {
     #[cfg(test)]
     {
-        // compare_exchange, not swap: only the worker whose id matches
-        // the armed fault consumes it, so arming fault 2 leaves the
-        // writer (id 1) spawning normally, and a value of 0 disarms
-        // everything. A leftover invalid value (not 0, not this id)
-        // stays armed for its own worker — it can never fire here.
         if fault_id != 0
             && THREAD_SPAWN_FAULT
                 .compare_exchange(fault_id, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -1013,126 +850,392 @@ where
         .map_err(|_| CoreError::Unavailable)
 }
 
-// Kill and reap the child. Linux x86_64 only (the private fd-2
-// conversion channel's coordinator; Windows has its own conversion
-// channel with its own cleanup). Called from every abnormal exit
-// path before returning, so the child is never left running behind
-// an error. OWNERSHIP: this function takes the `Child` BY VALUE, so
-// the caller never holds (and can never drop without reaping) a
-// handle afterwards — the retired version returned an error while
-// still owning the child, and dropping a `Child` does not wait
-// (std::process::Child: "the caller is responsible for reaping"),
-// which is how G's isolated repro could only collect 5/5 exits by
-// waiting OUTSIDE the call. Here there is no outside: either the
-// exit status is taken inside the call, or an explicit takeover
-// thread owns the handle and reaps it (到期未取回的接管).
-//
-// The kill result is CHECKED (G: "忽略 kill 结果"): `Ok` and ESRCH
-// (zombie, already-reaped, another reaper) both mean "not running
-// anymore"; any other error is a typed Unavailable — the caller
-// learns the kill itself failed, which the retired `let _` hid.
-//
-// The cleanup is part of the call's ABSOLUTE deadline (G: "清理
-// 计入绝对总截止"): the wait is bounded by min(REAP_GRACE,
-// deadline), so the kill-and-reap phase can never extend the call
-// past its own budget. A child not confirmed dead by that bound is
-// NOT abandoned: the handle moves to a takeover thread that kills
-// again and waits (off the call's critical path), and the call
-// returns a typed Unavailable stating the takeover — the process
-// count stays truthful (no 虚减计数: the exit will be collected,
-// just after the call returned).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn reap(mut child: Child, deadline: Instant) -> Result<(), CoreError> {
-    match child.kill() {
-        Ok(()) => {}
-        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
-            // Not running anymore: fall through and take the exit
-            // status (a zombie still needs one wait).
-        }
-        Err(_) => return Err(CoreError::Unavailable),
+enum WaitPoll {
+    Ready(std::io::Result<()>),
+    Stopped,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn wait_pipe_ready<F, Fut>(
+    io_deadline: Instant,
+    cancelled: &AtomicBool,
+    cancel: &tokio::sync::Notify,
+    op: F,
+) -> WaitPoll
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    use std::future::Future;
+    use std::task::Poll;
+
+    if cancelled.load(Ordering::Acquire) {
+        return WaitPoll::Stopped;
     }
-    let bound = (Instant::now() + REAP_GRACE).min(deadline);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) if Instant::now() < bound => thread::sleep(POLL),
-            // The exit was not confirmed within the absolute
-            // deadline. Take over: the handle moves to a dedicated
-            // reaper thread so nothing is lost, and the caller
-            // learns the state as a typed error.
-            Ok(None) => {
-                let _ = thread::Builder::new()
-                    .name("pcryoxy-reaper".into())
-                    .spawn(move || {
-                        // The kill stands (already sent above); a
-                        // second one is harmless and covers a
-                        // racing pre-kill exit. The wait is
-                        // unbounded HERE (off the call's path) but
-                        // the process is SIGKILLed: it dies as soon
-                        // as the kernel schedules it.
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    });
-                return Err(CoreError::Unavailable);
+    let remaining = io_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return WaitPoll::Stopped;
+    }
+    let mut notified = std::pin::pin!(cancel.notified());
+    let mut sleep = std::pin::pin!(tokio::time::sleep(remaining));
+    let mut ready = std::pin::pin!(op());
+
+    std::future::poll_fn(|cx| {
+        if cancelled.load(Ordering::Acquire) {
+            return Poll::Ready(WaitPoll::Stopped);
+        }
+        if notified.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(WaitPoll::Stopped);
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(WaitPoll::Stopped);
+        }
+        match ready.as_mut().poll(cx) {
+            Poll::Ready(res) => Poll::Ready(WaitPoll::Ready(res)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_pipe_bounded(
+    stdin: Option<std::process::ChildStdin>,
+    json: &[u8],
+    io_deadline: Instant,
+    cancelled: &AtomicBool,
+    cancel: &tokio::sync::Notify,
+) -> WriteOutcome {
+    let Some(pipe) = stdin else {
+        return WriteOutcome::BrokenPipe;
+    };
+    if json.is_empty() {
+        drop(pipe);
+        return WriteOutcome::Done;
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    else {
+        drop(pipe);
+        return WriteOutcome::Stopped;
+    };
+    rt.block_on(async move {
+        let fd: std::os::fd::OwnedFd = pipe.into();
+        let Ok(tx) = tokio::net::unix::pipe::Sender::from_owned_fd(fd) else {
+            return WriteOutcome::BrokenPipe;
+        };
+        let mut written = 0usize;
+        while written < json.len() {
+            match wait_pipe_ready(io_deadline, cancelled, cancel, || tx.writable()).await {
+                WaitPoll::Stopped => return WriteOutcome::Stopped,
+                WaitPoll::Ready(Err(_)) => return WriteOutcome::BrokenPipe,
+                WaitPoll::Ready(Ok(())) => loop {
+                    match tx.try_write(&json[written..]) {
+                        Ok(0) => return WriteOutcome::BrokenPipe,
+                        Ok(n) => {
+                            written += n;
+                            if written >= json.len() {
+                                return WriteOutcome::Done;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return WriteOutcome::BrokenPipe,
+                    }
+                },
             }
-            Err(_) => return Err(CoreError::Unavailable),
+        }
+        WriteOutcome::Done
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn read_pipe_bounded(
+    stderr: Option<std::process::ChildStderr>,
+    io_deadline: Instant,
+    cancelled: &AtomicBool,
+    cancel: &tokio::sync::Notify,
+) -> (crate::SecretBuf, ReadOutcome) {
+    let Some(pipe) = stderr else {
+        return (crate::SecretBuf::with_capacity(0), ReadOutcome::Failed);
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    else {
+        drop(pipe);
+        return (crate::SecretBuf::with_capacity(0), ReadOutcome::Failed);
+    };
+    rt.block_on(async move {
+        let fd: std::os::fd::OwnedFd = pipe.into();
+        let Ok(rx) = tokio::net::unix::pipe::Receiver::from_owned_fd(fd) else {
+            return (crate::SecretBuf::with_capacity(0), ReadOutcome::Failed);
+        };
+        let mut output = crate::SecretBuf::with_capacity(1 << 16);
+        let mut chunk = Zeroizing::new([0u8; 1 << 14]);
+        loop {
+            match wait_pipe_ready(io_deadline, cancelled, cancel, || rx.readable()).await {
+                WaitPoll::Stopped => return (output, ReadOutcome::TimedOut),
+                WaitPoll::Ready(Err(_)) => return (output, ReadOutcome::Failed),
+                WaitPoll::Ready(Ok(())) => loop {
+                    match rx.try_read(&mut chunk[..]) {
+                        Ok(0) => return (output, ReadOutcome::Done),
+                        Ok(n) => {
+                            if !append_capped(&mut output, &chunk[..n]) {
+                                return (output, ReadOutcome::OverLimit);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return (output, ReadOutcome::Failed),
+                    }
+                },
+            }
+        }
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static PENDING_REAPS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static REAPER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAP_KILL_FAULT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAP_TRY_WAIT_FAULT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAPER_SPAWN_FAULT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAP_WAIT_FAULT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn kill_child(child: &mut Child) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REAP_KILL_FAULT.load(Ordering::Acquire) {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    child.kill()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn try_wait_child(child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(test)]
+    if REAP_TRY_WAIT_FAULT.load(Ordering::Acquire) {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    child.try_wait()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn wait_child(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(test)]
+    if REAP_WAIT_FAULT.load(Ordering::Acquire) {
+        return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+    }
+    child.wait()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn spawn_reaper_thread<F>(body: F) -> std::io::Result<thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(test)]
+    if REAPER_SPAWN_FAULT.load(Ordering::Acquire) {
+        return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    thread::Builder::new()
+        .name("pcryoxy-reaper".into())
+        .spawn(body)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn ensure_reaper_running() {
+    if REAPER_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if spawn_reaper_thread(reaper_loop).is_err() {
+        REAPER_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn park_for_reap(child: Child) {
+    {
+        let mut pending = PENDING_REAPS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.push(child);
+    }
+    ensure_reaper_running();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn reaper_loop() {
+    struct ActiveGuard;
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            REAPER_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    let _guard = ActiveGuard;
+
+    loop {
+        let next = {
+            let mut pending = PENDING_REAPS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.pop()
+        };
+        let Some(mut child) = next else {
+            break;
+        };
+        match kill_child(&mut child) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(_) => {
+                let mut pending = PENDING_REAPS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.push(child);
+                break;
+            }
+        }
+        match wait_child(&mut child) {
+            Ok(_) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
+            Err(_) => {
+                let mut pending = PENDING_REAPS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.push(child);
+                break;
+            }
         }
     }
 }
 
-/// The conversion mechanism: spawns the converter with stderr piped,
-/// drives the writer/reader threads and enforces the deadline. Split out
-/// from `convert_to_protobuf` so the mechanism itself (every abnormal
-/// exit kills and reaps the child, both writer-result layers are
-/// checked, a silent child is deadlined, an exhausted budget spawns
-/// nothing) is unit-testable against a controlled process instead of a
-/// core (G: "计时另用可控的静默进程").
-///
-/// Threading model (G: "启动后每个异常出口都先使阻塞 I/O 可结束，再回收
-/// 子进程和线程……记录退出、回收及剩余在途数"):
-/// - The writer and reader are **detached** worker threads, not scoped
-///   ones. A grandchild that inherits the pipe's write end (e.g. a
-///   `sh -c "sleep …"` harness, or a hostile core that forks a holder)
-///   keeps the reader blocked on EOF even after the direct child is
-///   killed; joining that reader inside the coordinator would block
-///   past the deadline exactly the way G measured (603 ms on a 40 ms
-///   budget). Instead the workers report through the channel and the
-///   coordinator never joins them: the timeout path kills and reaps the
-///   child and returns at the deadline, while a still-blocked worker
-///   finishes on its own whenever the last write end closes.
-/// - On the success path the reader has already reported (the outcome
-///   arrived through the channel), the child's exit proves both its
-///   pipe ends are closed, so the writer has either finished or failed
-///   on the broken pipe — both layers of its report are checked via the
-///   channel with the same deadline.
-/// - A static counter of workers still in flight ("剩余在途数") is
-///   maintained for real: it rises when a worker spawns and falls when
-///   the worker reports through its RAII guard; the timeout path can
-///   state how many workers were left running at refusal time. The
-///   process-wide total is capped (`MAX_IN_FLIGHT_WORKERS`), so
-///   repeated calls cannot accumulate workers without bound.
-/// - `reap` takes the `Child` by value and returns a `Result`: the
-///   kill result is CHECKED (only `Ok` and ESRCH — zombie,
-///   already-reaped, another reaper — mean "not running anymore";
-///   anything else is a typed `Unavailable`), the confirm-wait is
-///   bounded by the call's absolute deadline, and a child not
-///   confirmed by that bound moves to a takeover thread that owns the
-///   handle and reaps it off the critical path — no exit status and
-///   no handle is ever lost (G: ":754–757 忽略 kill 和 wait 结果",
-///   "到期未取回的接管").
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn drain_pending_reaps() {
+    let batch = {
+        let mut pending = PENDING_REAPS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *pending)
+    };
+    let mut still_pending = Vec::new();
+    for mut child in batch {
+        match kill_child(&mut child) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(_) => {
+                still_pending.push(child);
+                continue;
+            }
+        }
+        match try_wait_child(&mut child) {
+            Ok(Some(_)) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
+            Ok(None) | Err(_) => still_pending.push(child),
+        }
+    }
+    if !still_pending.is_empty() {
+        let mut pending = PENDING_REAPS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.extend(still_pending);
+        drop(pending);
+        ensure_reaper_running();
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn pending_reaps_len() -> usize {
+    PENDING_REAPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+/// Kill and reap `child` within `deadline`. Every non-confirmed path
+/// transfers ownership of `Child` into `PENDING_REAPS` (never dropping
+/// an unreaped `Child`) and returns `Err(CoreError::Unavailable)`
+/// without extending `deadline`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn reap(mut child: Child, deadline: Instant) -> Result<(), CoreError> {
+    match kill_child(&mut child) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+        Err(_) => {
+            park_for_reap(child);
+            return Err(CoreError::Unavailable);
+        }
+    }
+    let bound = (Instant::now() + REAP_GRACE).min(deadline);
+    loop {
+        match try_wait_child(&mut child) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if Instant::now() < bound => {
+                let remaining = bound.saturating_duration_since(Instant::now());
+                thread::sleep(POLL.min(remaining));
+            }
+            Ok(None) | Err(_) => {
+                park_for_reap(child);
+                return Err(CoreError::Unavailable);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn cancel_io(cancelled: &AtomicBool, cancel: &tokio::sync::Notify) {
+    cancelled.store(true, Ordering::Release);
+    cancel.notify_waiters();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn join_worker_bounded(handle: thread::JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(Duration::from_millis(1).min(remaining));
+    }
+    if !handle.is_finished() {
+        thread::yield_now();
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_conversion(
     mut command: Command,
     json: &[u8],
     deadline: Instant,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    // An already-exhausted budget must not even spawn the child.
-    if Instant::now() >= deadline {
+    use std::sync::Arc;
+
+    drain_pending_reaps();
+    let now = Instant::now();
+    if now >= deadline {
         return Err(CoreError::Unavailable);
     }
-    // The in-flight admission check comes before the spawn: a call
-    // that would push the process past the worker bound refuses
-    // without creating a child (G: "重复调用上界").
+    let remaining = deadline.saturating_duration_since(now);
+    let cleanup_reserve = Duration::from_millis(15).min(remaining / 4);
+    let io_deadline = deadline.checked_sub(cleanup_reserve).unwrap_or(deadline);
+
     let admitted = IN_FLIGHT
         .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
             (count + 2 <= MAX_IN_FLIGHT_WORKERS).then_some(count + 2)
@@ -1148,48 +1251,26 @@ fn run_conversion(
             return Err(CoreError::Unavailable);
         }
     };
-    let mut stdin = child.stdin.take();
-    let mut stderr = child.stderr.take();
+    let stdin = child.stdin.take();
+    let stderr = child.stderr.take();
 
-    // Workers report through the channel; the coordinator never joins
-    // them (see the function doc for the grandchild rationale).
     let (sender, receiver) = std::sync::mpsc::channel::<Report>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(tokio::sync::Notify::new());
 
-    // Writer: owns ChildStdin, writes the JSON once, drops it (EOF) and
-    // reports the write outcome. The input copy is zeroized on drop.
-    // The guard frees the in-flight slot when the worker finishes, no
-    // matter whether the coordinator is still listening.
-    //
-    // Built with `thread::Builder::spawn`, NOT `thread::spawn`: a
-    // failed thread creation returns an error instead of panicking
-    // (G 2026-12-16 §2: "创建线程失败时可能 panic，已占名额和已启动
-    // 进程缺少对应清理"). On failure the already-admitted slots are
-    // returned and the spawned child is killed and reaped before the
-    // typed refusal — no slot, process or thread is leaked behind the
-    // error, whichever of the two workers failed to spawn.
     let json = Zeroizing::new(json.to_vec());
     let writer_sender = sender.clone();
+    let writer_cancelled = Arc::clone(&cancelled);
+    let writer_cancel = Arc::clone(&cancel);
     let writer = spawn_worker(1, move || {
         let _guard = InFlightGuard;
-        let result = match stdin.as_mut() {
-            Some(pipe) => pipe.write_all(&json).map_err(|_| ()),
-            None => Err(()),
-        };
-        // Dropping ChildStdin closes the child's stdin either way.
-        drop(stdin);
-        let _ = writer_sender.send(Report::Writer(result));
+        let outcome =
+            write_pipe_bounded(stdin, &json, io_deadline, &writer_cancelled, &writer_cancel);
+        let _ = writer_sender.send(Report::Writer(outcome));
     });
     let writer = match writer {
         Ok(writer) => writer,
         Err(error) => {
-            // The writer never spawned: its slot is still counted for
-            // by the admission, so the count must fall by two (the
-            // reader below never spawns either), the child is killed
-            // and reaped, and the refusal is typed. The reap result is
-            // CHECKED (G 2026-12-16 §2, second verdict: "创建失败路径
-            // 未核回收结果"): a child that could not be reaped is an
-            // Unavailable, returned in preference to the spawn error
-            // — the caller learns the process is still out there.
             drop(receiver);
             drop(sender);
             IN_FLIGHT.fetch_sub(2, Ordering::Release);
@@ -1198,120 +1279,109 @@ fn run_conversion(
         }
     };
 
-    // Reader: owns ChildStderr, drains it into an erasing buffer and
-    // reports the outcome with the product. The writer's guard holds
-    // one slot; this spawn takes the second.
+    let reader_cancelled = Arc::clone(&cancelled);
+    let reader_cancel = Arc::clone(&cancel);
     let reader = spawn_worker(2, move || {
         let _guard = InFlightGuard;
-        let (output, outcome) = match stderr.as_mut() {
-            Some(pipe) => drain_capped(pipe),
-            None => (crate::SecretBuf::with_capacity(0), ReadOutcome::Failed),
-        };
-        drop(stderr);
+        let (output, outcome) =
+            read_pipe_bounded(stderr, io_deadline, &reader_cancelled, &reader_cancel);
         let _ = sender.send(Report::Reader(output, outcome));
     });
     let reader = match reader {
         Ok(reader) => reader,
         Err(error) => {
-            // The reader never spawned: the writer DID, and its guard
-            // will return its own slot when it finishes on the closed
-            // child stdin (the killed child closes the pipe), so only
-            // the reader's slot is returned here. The child is killed
-            // and reaped, and the writer is detached exactly as on the
-            // timeout path — it finishes on its own and frees its slot.
-            // The reap result is CHECKED, as on the writer-failure
-            // path above (G: "创建失败路径未核回收结果").
+            cancel_io(&cancelled, &cancel);
             drop(receiver);
             IN_FLIGHT.fetch_sub(1, Ordering::Release);
-            reap(child, deadline)?;
+            let reap_res = reap(child, deadline);
+            join_worker_bounded(writer, deadline);
+            reap_res?;
             return Err(error);
         }
     };
-    // Both workers exist; the coordinator never joins them (detached),
-    // so drop the join handles right away.
-    drop(writer);
-    drop(reader);
 
-    // The deadline decision: `recv_timeout` never blocks on child I/O.
-    // Reports arrive in some order; the reader's outcome decides, and
-    // the writer's report is remembered for the later two-layer check.
     let mut reader_output: Option<crate::SecretBuf> = None;
     let mut reader_outcome: Option<ReadOutcome> = None;
-    let mut writer_outcome: Option<Result<(), ()>> = None;
+    let mut writer_outcome: Option<WriteOutcome> = None;
     let refusal = loop {
-        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        match receiver.recv_timeout(io_deadline.saturating_duration_since(Instant::now())) {
             Ok(Report::Reader(output, outcome)) => {
                 reader_output = Some(output);
                 reader_outcome = Some(outcome);
                 break None;
             }
-            Ok(Report::Writer(result)) => {
-                writer_outcome = Some(result);
-                // The writer finishing early does not end the wait: the
-                // reader's EOF still depends on the child exiting, so
-                // keep waiting until the reader reports or the deadline
-                // (enforced by recv_timeout) refuses.
+            Ok(Report::Writer(outcome)) => {
+                writer_outcome = Some(outcome);
             }
             Err(_) => break Some(CoreError::Unavailable),
         }
     };
     if let Some(error) = refusal {
-        // The wait result is part of the refusal evidence: a child that
-        // could not even be reaped is Unavailable, not the timeout's
-        // Unavailable-by-accident.
-        reap(child, deadline)?;
+        cancel_io(&cancelled, &cancel);
+        let reap_res = reap(child, deadline);
+        join_worker_bounded(writer, deadline);
+        join_worker_bounded(reader, deadline);
+        reap_res?;
         return Err(error);
     }
     match reader_outcome {
         Some(ReadOutcome::Done) => {}
-        // Reading stopped early; the child may still be blocked writing
-        // into a pipe nobody drains, so kill and reap it first.
         Some(ReadOutcome::OverLimit) => {
-            reap(child, deadline)?;
+            cancel_io(&cancelled, &cancel);
+            let reap_res = reap(child, deadline);
+            join_worker_bounded(writer, deadline);
+            join_worker_bounded(reader, deadline);
+            reap_res?;
             return Err(CoreError::InvalidConfig);
         }
-        Some(ReadOutcome::Failed) => {
-            reap(child, deadline)?;
+        Some(ReadOutcome::TimedOut | ReadOutcome::Failed) => {
+            cancel_io(&cancelled, &cancel);
+            let reap_res = reap(child, deadline);
+            join_worker_bounded(writer, deadline);
+            join_worker_bounded(reader, deadline);
+            reap_res?;
             return Err(CoreError::Unavailable);
         }
         None => unreachable!("the reader outcome decided the loop"),
     }
-    // The reader saw EOF on the product pipe. The child exiting (and
-    // thus closing its pipe ends) is what produced that EOF, but the
-    // exit status still has to be collected with the same deadline
-    // before trusting the bytes.
+
     match wait_with_deadline(&mut child, deadline) {
         Some(status) if status.success() => {}
         Some(_) => {
-            reap(child, deadline)?;
+            cancel_io(&cancelled, &cancel);
+            join_worker_bounded(writer, deadline);
+            join_worker_bounded(reader, deadline);
             return Err(CoreError::InvalidConfig);
         }
         None => {
-            reap(child, deadline)?;
+            cancel_io(&cancelled, &cancel);
+            let reap_res = reap(child, deadline);
+            join_worker_bounded(writer, deadline);
+            join_worker_bounded(reader, deadline);
+            reap_res?;
             return Err(CoreError::Unavailable);
         }
     }
-    // The child is gone, so its pipe ends are closed; the writer has
-    // either finished long ago or failed on the broken pipe. Its report
-    // may still be in flight, so take it from the channel with the
-    // deadline. Both layers are checked: the worker thread never panics
-    // (every path reports a value), and a failed `write_all` (child
-    // gone, pipe broken) is `InvalidConfig`.
+
     let writer_result = match writer_outcome {
-        Some(result) => result,
+        Some(outcome) => outcome,
         None => match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Report::Writer(result)) => result,
+            Ok(Report::Writer(outcome)) => outcome,
             Ok(Report::Reader(..)) => unreachable!("the reader already reported"),
             Err(_) => {
-                // The writer is still in flight at the deadline; refuse
-                // rather than block.
+                cancel_io(&cancelled, &cancel);
+                join_worker_bounded(writer, deadline);
+                join_worker_bounded(reader, deadline);
                 return Err(CoreError::Unavailable);
             }
         },
     };
+    join_worker_bounded(writer, deadline);
+    join_worker_bounded(reader, deadline);
     match writer_result {
-        Ok(()) => {}
-        Err(()) => return Err(CoreError::InvalidConfig),
+        WriteOutcome::Done => {}
+        WriteOutcome::BrokenPipe => return Err(CoreError::InvalidConfig),
+        WriteOutcome::Stopped => return Err(CoreError::Unavailable),
     }
     let output = reader_output.expect("the reader reported");
     if output.len() > 0 {
@@ -1328,7 +1398,10 @@ fn wait_with_deadline(child: &mut Child, deadline: Instant) -> Option<std::proce
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            Ok(None) if Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(POLL.min(remaining));
+            }
             _ => return None,
         }
     }
@@ -1641,42 +1714,25 @@ mod tests {
     fn b1_gate_matches_the_lock_state_not_a_hardcoded_one() {
         use crate::capabilities::{self, HotConversionGate};
         let pin_present = linux_executable_pin_present();
-        // A synthetic identity for the gate computation: what an
-        // instance-scoped query would see with the lock's own pin.
-        let identity_pin = pin_from_lock(CORE_LOCK, "linux", "x86_64");
-        let verified_for_lock_pin = identity_pin.as_ref().is_some_and(linux_core_verified_for);
-        let gate = capabilities::hot_conversion_gate(
-            capabilities::HOT_CONVERSION,
-            pin_present,
-            verified_for_lock_pin,
-        );
+        let gate =
+            capabilities::hot_conversion_gate(capabilities::HOT_CONVERSION, pin_present, false);
         let features = capabilities::capabilities().features;
         let advertised = features.contains(&capabilities::BALANCER_OVERRIDE);
-        // The GLOBAL query carries no instance identity: G 2026-12-16
-        // §6 "若只有全局无实例的查询，先保持关闭，禁止把任一进程
-        // 历史成功当成本实例成功" — no matter the record's state.
         assert!(
             !advertised,
             "a global query with no instance identity must keep hot conversion off (G §6)"
         );
-        // And the specific contract G signed: 未获批准前保持关闭 —
-        // a lock without the executable pin keeps the capability off
-        // even if some verification flag were somehow set.
         if !pin_present {
             assert_eq!(
                 gate,
                 HotConversionGate::NoPin,
                 "no pin must classify as NoPin"
             );
-        }
-        // With a pin present but no recorded success for it, the
-        // instance-scoped gate is PinnedUnverified and an instance-
-        // scoped query stays closed too.
-        if pin_present {
+        } else {
             assert_eq!(
                 gate,
                 HotConversionGate::PinnedUnverified,
-                "a pin without a recorded conversion success for the lock pin must classify as PinnedUnverified (got {gate:?}; a recorded success belongs to a controlled test core's pin, not the lock's)"
+                "a pin without instance verification must classify as PinnedUnverified"
             );
         }
     }
@@ -1821,14 +1877,11 @@ mod tests {
         let file = snapshot_to_anonymous_copy(&source, &pin)
             .unwrap_or_else(|_| panic!("the controlled program verifies"));
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
         let fd_path = PathBuf::from("/proc/self/fd").join(file.as_raw_fd().to_string());
 
-        // Case 1 — write re-open (重开) may OPEN (F_SEAL_WRITE does
-        // not gate open(), it gates write() — man 7 F_ADD_SEALS), but
-        // every write THROUGH that descriptor fails with EPERM. This
-        // is exactly G's 存量写端 semantics: a hostile process that
-        // already holds, or obtains, a write descriptor still cannot
-        // mutate the sealed object.
+        // Case 1 — write re-open (重开): writing through a re-opened
+        // descriptor must fail with EPERM (or open itself refused).
         let write_reopen = File::options().write(true).open(&fd_path);
         if let Ok(mut handle) = write_reopen {
             use std::io::Write as FileWrite;
@@ -1845,27 +1898,32 @@ mod tests {
                 ),
             }
             drop(handle);
-        } else {
-            // Some kernels additionally refuse the open itself; either
-            // refusal satisfies the boundary, as long as it is the
-            // kernel's.
         }
-        // pwrite directly on the held fd (a read-mode descriptor):
-        // EPERM again — the seal governs the operation, not the fd.
-        let wrote = unsafe { libc::pwrite(file.as_raw_fd(), b"evil".as_ptr().cast(), 4, 0) };
-        assert_eq!(wrote, -1, "pwrite on the sealed memfd must fail");
+        // Safe positional write directly on the held fd: EPERM.
+        let write_err = file
+            .write_at(b"evil", 0)
+            .expect_err("write_at on sealed memfd must fail");
         assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
+            write_err.raw_os_error(),
             Some(libc::EPERM),
-            "pwrite must fail with EPERM (F_SEAL_WRITE)"
+            "write_at must fail with EPERM (F_SEAL_WRITE)"
         );
-        // Case 3 — ftruncate (SHRINK/GROW): EPERM.
-        let trunc = unsafe { libc::ftruncate(file.as_raw_fd(), 1) };
-        assert_eq!(trunc, -1, "ftruncate on the sealed memfd must fail");
+        // Case 3 — safe set_len (SHRINK/GROW): EPERM.
+        let shrink_err = file
+            .set_len(1)
+            .expect_err("set_len shrink on sealed memfd must fail");
         assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
+            shrink_err.raw_os_error(),
             Some(libc::EPERM),
-            "ftruncate must fail with EPERM (F_SEAL_SHRINK|F_SEAL_GROW)"
+            "set_len shrink must fail with EPERM (F_SEAL_SHRINK)"
+        );
+        let grow_err = file
+            .set_len(bytes.len() as u64 + 64)
+            .expect_err("set_len grow on sealed memfd must fail");
+        assert_eq!(
+            grow_err.raw_os_error(),
+            Some(libc::EPERM),
+            "set_len grow must fail with EPERM (F_SEAL_GROW)"
         );
 
         // Case 4 — the seals hold while a child EXECUTES the memfd
@@ -1879,8 +1937,6 @@ mod tests {
             status.success(),
             "the controlled program ran from the sealed memfd"
         );
-        // The write re-open may still OPEN (as above), but writing
-        // through it while/after executing must fail the same way.
         if let Ok(mut handle) = File::options().write(true).open(&fd_path) {
             use std::io::Write as FileWrite;
             match handle.write(b"evil-after-exec") {
@@ -1898,15 +1954,11 @@ mod tests {
         }
 
         // Case 3b — 封印失败/不可更改: F_SEAL_SEAL is itself sealed,
-        // so a further F_ADD_SEALS of a DIFFERENT mask must fail with
-        // EPERM — the seal set can never be relaxed or extended.
-        let relaxed = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, 0) };
+        // so a further F_ADD_SEALS fails with EPERM.
+        let seal_err = sealed_memfd::add_seals(&file, 0)
+            .expect_err("changing the seal set after F_SEAL_SEAL must fail");
         assert_eq!(
-            relaxed, -1,
-            "changing the seal set after F_SEAL_SEAL must fail"
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
+            seal_err.raw_os_error(),
             Some(libc::EPERM),
             "seal change must fail with EPERM (F_SEAL_SEAL)"
         );
@@ -1924,6 +1976,169 @@ mod tests {
             "the sealed object must still hold the pinned bytes after the source path was replaced"
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn sealed_elf_refuses_write_and_truncate_while_executing() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+
+        let _lock = snapshot_test_lock();
+        let bytes = std::fs::read("/bin/sleep").expect("/bin/sleep is readable");
+        let mut digest = Sha256::new();
+        digest.update(&bytes);
+        let pin = CorePin {
+            size: bytes.len() as u64,
+            sha256: digest.finalize().into(),
+        };
+        let file = snapshot_to_anonymous_copy(Path::new("/bin/sleep"), &pin)
+            .unwrap_or_else(|_| panic!("controlled ELF sleep verifies"));
+        let fd_path = PathBuf::from("/proc/self/fd").join(file.as_raw_fd().to_string());
+        let child = std::process::Command::new(&fd_path)
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sealed ELF sleep spawns via /proc/self/fd");
+        let mut guard = ChildCleanupGuard::new(child);
+        thread::sleep(Duration::from_millis(30));
+        let pid = guard.pid().expect("child is live");
+        assert!(
+            guard
+                .child_mut()
+                .expect("child present")
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "sealed ELF sleep must still be running during mutation checks"
+        );
+        assert!(
+            Path::new(&format!("/proc/{pid}/exe")).exists(),
+            "running child must have /proc/{pid}/exe"
+        );
+
+        let write_err = file
+            .write_at(b"evil", 0)
+            .expect_err("write_at while ELF executing must fail");
+        assert_eq!(write_err.raw_os_error(), Some(libc::EPERM));
+        let shrink_err = file
+            .set_len(1)
+            .expect_err("set_len shrink while ELF executing must fail");
+        assert_eq!(shrink_err.raw_os_error(), Some(libc::EPERM));
+        let grow_err = file
+            .set_len(bytes.len() as u64 + 64)
+            .expect_err("set_len grow while ELF executing must fail");
+        assert_eq!(grow_err.raw_os_error(), Some(libc::EPERM));
+        if let Ok(mut reopen) = File::options().write(true).open(&fd_path) {
+            use std::io::Write as FileWrite;
+            let err = reopen
+                .write(b"evil")
+                .expect_err("write via reopen while ELF executing must fail");
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+            let trunc_err = reopen
+                .set_len(1)
+                .expect_err("set_len via reopen while ELF executing must fail");
+            assert_eq!(trunc_err.raw_os_error(), Some(libc::EPERM));
+        }
+        let seal_err = sealed_memfd::add_seals(&file, 0)
+            .expect_err("F_ADD_SEALS while ELF executing must fail");
+        assert_eq!(seal_err.raw_os_error(), Some(libc::EPERM));
+
+        assert!(
+            guard
+                .child_mut()
+                .expect("child present")
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "child must still be alive after all refused mutations"
+        );
+        guard.cleanup_now();
+        let core = VerifiedCore::from_parts_for_test(Path::new("/bin/sleep"), None, file, pin);
+        assert!(core.still_matches());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn snapshot_refuses_on_seal_failure_without_fallback() {
+        let _lock = snapshot_test_lock();
+        let pin = controlled_pin();
+        // Omitting MFD_ALLOW_SEALING causes F_ADD_SEALS to fail with EPERM;
+        // snapshot_to_anonymous_copy_with_flags must refuse with VerificationFailed
+        // and never fall back to a mutable path.
+        let seal_fail = snapshot_to_anonymous_copy_with_flags(
+            Path::new("/bin/true"),
+            &pin,
+            libc::MFD_CLOEXEC as libc::c_uint,
+        );
+        assert!(
+            matches!(seal_fail, Err(CoreError::VerificationFailed)),
+            "seal failure without MFD_ALLOW_SEALING must refuse with VerificationFailed"
+        );
+
+        // Invalid memfd_create flags must refuse with Unavailable, no fallback.
+        let create_fail =
+            snapshot_to_anonymous_copy_with_flags(Path::new("/bin/true"), &pin, u32::MAX);
+        assert!(
+            matches!(create_fail, Err(CoreError::Unavailable)),
+            "invalid memfd_create flags must refuse with Unavailable"
+        );
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn noexec_memfd_policy_refuses_execution_without_changing_sysctl() {
+        let _lock = snapshot_test_lock();
+        let _conv_lock = conversion_test_lock();
+        let baseline = conversion_workers_in_flight();
+        let bytes = std::fs::read("/bin/sleep").expect("/bin/sleep is readable");
+        let mut digest = Sha256::new();
+        digest.update(&bytes);
+        let pin = CorePin {
+            size: bytes.len() as u64,
+            sha256: digest.finalize().into(),
+        };
+        // MFD_NOEXEC_SEAL (0x0008, Linux >= 6.3) marks this memfd non-executable
+        // (same kernel EACCES refusal as vm.memfd_noexec=2 without touching sysctl).
+        let file = match snapshot_to_anonymous_copy_with_flags(
+            Path::new("/bin/sleep"),
+            &pin,
+            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | libc::MFD_NOEXEC_SEAL) as libc::c_uint,
+        ) {
+            Ok(file) => file,
+            Err(CoreError::Unavailable) => {
+                // Older kernels without MFD_NOEXEC_SEAL reject memfd_create with EINVAL.
+                return;
+            }
+            Err(_) => panic!("unexpected error creating MFD_NOEXEC_SEAL memfd"),
+        };
+        let core = VerifiedCore::from_parts_for_test(Path::new("/bin/sleep"), None, file, pin);
+        let mut cmd = core
+            .command(&["1"])
+            .unwrap_or_else(|_| panic!("command builds before spawn"));
+        let spawn_err = cmd
+            .spawn()
+            .expect_err("executing MFD_NOEXEC_SEAL memfd must fail");
+        assert_eq!(
+            spawn_err.raw_os_error(),
+            Some(libc::EACCES),
+            "noexec memfd policy must refuse exec with EACCES"
+        );
+        assert!(matches!(
+            spawn_core(&core, b"{}"),
+            Err(CoreError::Unavailable)
+        ));
+        let mut conv_cmd = core
+            .command(&["1"])
+            .unwrap_or_else(|_| panic!("command builds for conversion"));
+        conv_cmd.stderr(Stdio::piped());
+        assert!(matches!(
+            run_conversion(conv_cmd, b"{}", Instant::now() + Duration::from_secs(2)),
+            Err(CoreError::Unavailable)
+        ));
+        assert_eq!(conversion_workers_in_flight(), baseline);
     }
 
     /// The refusal paths create zero processes. A hash mismatch is
@@ -2016,27 +2231,149 @@ mod tests {
         );
     }
 
-    /// The SIGPIPE proof chain against the real core, INSIDE the crate
-    /// so it reuses the production `command()` — the sealed-snapshot
-    /// re-hash, the /proc/self/fd execution path and the cleared
-    /// environment — instead of a hand-built command (G 2026-12-16
-    /// §3: ":527–543 仍自行拼命令，未复用生产 command 的复核和环境
-    /// 处理"). Requires `PC07_XRAY_BIN`, like every real-core test.
-    ///
-    /// The chain (G 2025-12-15 §3, kept): ① a successful control
-    /// conversion of the same 4000-node payload (pipe-level event, not
-    /// a payload-level one); ② the harness spawns through the
-    /// production `command()` — re-hash included — with stderr piped;
-    /// ③ the input is written and closed DELIBERATELY and with a
-    /// deadline on every step (the retired version's write and first
-    /// read were unbounded: ":545 写入、:559 首读均无截止"); ④ a
-    /// non-empty stderr read proves the product-writing phase was
-    /// entered; ⑤ the only reader then drops the read end; ⑥ the exit
-    /// reason is recorded within a bounded wait — a child that hangs
-    /// (observed: the Go runtime parks in a futex after the EPIPE) is
-    /// killed and reaped, SIGKILL being the recorded reason; ⑦ a
-    /// fresh small conversion through the same core proves zero
-    /// residue.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    struct ChildCleanupGuard(Option<Child>);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    impl ChildCleanupGuard {
+        fn new(child: Child) -> Self {
+            Self(Some(child))
+        }
+
+        fn pid(&self) -> Option<u32> {
+            self.0.as_ref().map(Child::id)
+        }
+
+        fn child_mut(&mut self) -> Option<&mut Child> {
+            self.0.as_mut()
+        }
+
+        fn take(&mut self) -> Option<Child> {
+            self.0.take()
+        }
+
+        fn cleanup_now(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let pid = child.id();
+                let _ = child.kill();
+                let _ = child.wait();
+                assert!(
+                    !Path::new(&format!("/proc/{pid}")).exists(),
+                    "cleaned-up child {pid} must be gone from /proc"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    impl Drop for ChildCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[derive(Debug, PartialEq, Eq)]
+    enum BrokenPipeExit {
+        Sigpipe,
+        OtherSignal(i32),
+        NonSignalExit(i32),
+        TimedOutKilled(Option<i32>),
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn wait_and_classify_broken_pipe(
+        guard: &mut ChildCleanupGuard,
+        wait_bound: Duration,
+    ) -> BrokenPipeExit {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = guard.take().expect("child must be owned by guard");
+        let pid = child.id();
+        let reap_bound = Instant::now() + wait_bound;
+        let outcome = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                if let Some(signal) = status.signal() {
+                    if signal == 13 {
+                        break BrokenPipeExit::Sigpipe;
+                    }
+                    break BrokenPipeExit::OtherSignal(signal);
+                }
+                break BrokenPipeExit::NonSignalExit(status.code().unwrap_or(-1));
+            }
+            if Instant::now() >= reap_bound {
+                let _ = child.kill();
+                let killed = child.wait().expect("final wait after kill");
+                break BrokenPipeExit::TimedOutKilled(killed.signal());
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} must be reaped before asserting broken-pipe behavior"
+        );
+        outcome
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn assert_expected_broken_pipe(exit: BrokenPipeExit) {
+        match exit {
+            BrokenPipeExit::Sigpipe => {}
+            BrokenPipeExit::OtherSignal(signal) => {
+                panic!("broken-pipe death by unexpected signal {signal} (expected SIGPIPE=13)")
+            }
+            BrokenPipeExit::NonSignalExit(code) => {
+                panic!("non-signal exit (code {code}) is not SIGPIPE broken-pipe behavior")
+            }
+            BrokenPipeExit::TimedOutKilled(signal) => {
+                panic!("child hung and was force-killed (signal {signal:?}), not SIGPIPE")
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn broken_pipe_fixture_cleans_up_before_assert_and_rejects_generic_exit_or_kill() {
+        // 1. Expected SIGPIPE passes.
+        assert_expected_broken_pipe(BrokenPipeExit::Sigpipe);
+
+        // 2. Generic non-zero exit (code 1) is reaped before assertion AND rejected.
+        let nonzero = controlled("exit 1").spawn().expect("spawns");
+        let nonzero_pid = nonzero.id();
+        let mut nonzero_guard = ChildCleanupGuard::new(nonzero);
+        let class = wait_and_classify_broken_pipe(&mut nonzero_guard, Duration::from_secs(2));
+        assert!(!Path::new(&format!("/proc/{nonzero_pid}")).exists());
+        assert_eq!(class, BrokenPipeExit::NonSignalExit(1));
+        let rejected = std::panic::catch_unwind(|| assert_expected_broken_pipe(class));
+        assert!(rejected.is_err(), "generic non-zero exit must be rejected");
+
+        // 3. Hung child ignoring SIGPIPE is killed & reaped before assertion AND rejected.
+        let hung = direct_sleeper(10).spawn().expect("spawns");
+        let hung_pid = hung.id();
+        let mut hung_guard = ChildCleanupGuard::new(hung);
+        let class = wait_and_classify_broken_pipe(&mut hung_guard, Duration::from_millis(50));
+        assert!(!Path::new(&format!("/proc/{hung_pid}")).exists());
+        assert_eq!(class, BrokenPipeExit::TimedOutKilled(Some(9)));
+        let rejected = std::panic::catch_unwind(|| assert_expected_broken_pipe(class));
+        assert!(rejected.is_err(), "SIGKILLed hung child must be rejected");
+
+        // 4. Early panic/unwind cleans up child via Drop before propagating.
+        let early = direct_sleeper(10).spawn().expect("spawns");
+        let early_pid = early.id();
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = ChildCleanupGuard::new(early);
+            panic!("simulated early assertion failure");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            !Path::new(&format!("/proc/{early_pid}")).exists(),
+            "ChildCleanupGuard::drop must kill and reap on early failure"
+        );
+    }
+
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
@@ -2046,8 +2383,6 @@ mod tests {
         );
         let core = VerifiedCore::verify(&path, None)
             .unwrap_or_else(|_| panic!("core verification failed"));
-        // The 4000-node payload, built structured and re-parsed (the
-        // retired `format!` string was invalid JSON).
         let outbounds: Vec<_> = (0..4000)
             .map(|i| serde_json::json!({"tag": format!("pool/t/{i}"), "protocol": "freedom"}))
             .collect();
@@ -2059,8 +2394,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("the control conversion of the same payload failed"));
         assert!(!control.is_empty());
 
-        // ② The production command: re-hash, /proc/self/fd, cleared
-        // environment — exactly what every real spawn goes through.
+        // ② The production command wrapped immediately in ChildCleanupGuard.
         let mut command = match core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])
         {
             Ok(command) => command,
@@ -2069,184 +2403,81 @@ mod tests {
         command.stderr(Stdio::piped());
         let mut child = command.spawn().expect("the converter spawns");
         let mut stdin = child.stdin.take().expect("stdin is piped");
+        let mut stderr = Some(child.stderr.take().expect("stderr is piped"));
+        let mut guard = ChildCleanupGuard::new(child);
 
-        // ③ The input, written and closed deliberately, with the write
-        // itself bounded (the retired version's write was unbounded:
-        // ":545 写入…均无截止"). The writer is a detached thread whose
-        // ChildStdin drop closes the input on completion — the
-        // converter reads stdin to EOF, so the input MUST close for
-        // the pair to progress (G: an open stdin deadlocks both
-        // sides). If the write does not finish within its bound, the
-        // child is killed and reaped FIRST, then the test reports.
+        // ③ Bounded write; clean up child BEFORE panicking on failure.
         let write_bound = Instant::now() + Duration::from_secs(20);
         {
             let json = Zeroizing::new(huge.as_bytes().to_vec());
             let writer = thread::spawn(move || {
                 let result = stdin.write_all(&json).map_err(|_| ());
-                // Dropping ChildStdin closes the child's stdin: EOF.
                 drop(stdin);
                 result
             });
             loop {
                 if writer.is_finished() {
                     let result = writer.join().expect("the writer thread");
-                    assert!(
-                        result.is_ok(),
-                        "the bounded write must succeed (the control proved the payload converts)"
-                    );
+                    if result.is_err() {
+                        drop(stderr.take());
+                        guard.cleanup_now();
+                        panic!(
+                            "the bounded write must succeed (the control proved the payload converts)"
+                        );
+                    }
                     break;
                 }
                 if Instant::now() >= write_bound {
-                    // The write parks (the child never drained its
-                    // stdin). Kill and reap first, then report.
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    drop(stderr.take());
+                    guard.cleanup_now();
                     panic!("the payload write never completed within its bound");
                 }
                 thread::sleep(POLL);
             }
         }
 
-        // ④ The first read, bounded: the write phase is proven entered
-        // once bytes arrive that are recognizable as THE EXPECTED
-        // PRODUCT's own prefix — not just "any non-empty stderr" (G
-        // 2026-12-16 §夹具: "任意首字节……仍接受"): the control
-        // conversion ① produced the real 4000-outbound Config, and
-        // the converter under test is deterministic on the same
-        // input, so the first chunk must match the control product's
-        // leading bytes (protobuf field 2, the outbounds, begins
-        // there; any notice or log line would NOT match). A blocking
-        // read is parked on a detached thread that returns BOTH the
-        // read bytes and the stderr handle (ChildStderr is Send), so
-        // the deliberate close in ⑤ can happen on the main thread
-        // after the evidence is in. If nothing arrives within the
-        // bound, the child never wrote and never exited: kill, reap,
-        // then report.
+        // ④ Bounded first read; clean up child BEFORE panicking on failure.
         let first_bound = Instant::now() + Duration::from_secs(20);
-        let mut stderr = child.stderr.take().expect("stderr is piped");
-        let (entered_write_phase, first_chunk) = {
+        let first_chunk = {
+            let mut pipe = stderr.take().expect("stderr present");
             let (sender, receiver) =
                 std::sync::mpsc::channel::<(Vec<u8>, std::process::ChildStderr)>();
             let reader = thread::spawn(move || {
                 let mut chunk = [0u8; 4096];
-                let read = match stderr.read(&mut chunk) {
-                    // EOF before any byte: never wrote.
-                    Ok(0) => 0usize,
-                    Ok(read) => read,
-                    Err(_) => 0usize,
-                };
-                let _ = sender.send((chunk[..read].to_vec(), stderr));
+                let read: usize = pipe.read(&mut chunk).unwrap_or_default();
+                let _ = sender.send((chunk[..read].to_vec(), pipe));
             });
             match receiver.recv_timeout(first_bound.saturating_duration_since(Instant::now())) {
                 Ok((bytes, back)) => {
                     let _ = reader.join();
-                    stderr = back;
-                    (!bytes.is_empty(), bytes)
+                    stderr = Some(back);
+                    bytes
                 }
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    guard.cleanup_now();
                     panic!(
                         "the first product byte never arrived within its bound; the child never entered the write phase"
                     );
                 }
             }
         };
-        assert!(
-            entered_write_phase,
-            "the converter must enter the product-writing phase before the close"
-        );
-        // THE prefix judgment: the first bytes read are the leading
-        // bytes of the control product (the expected 4000-outbound
-        // protobuf). A minimum length guards the comparison (shorter
-        // reads race the writer), and the compared prefix is the
-        // shorter of the chunk and a 64-byte window.
         let compare_len = first_chunk.len().min(64).min(control.len());
-        assert!(
-            first_chunk.len() >= 2,
-            "a single-byte first read cannot be judged; got {:?}",
-            first_chunk
-        );
-        assert!(
-            first_chunk[..compare_len] == control[..compare_len],
-            "the first product bytes must be the expected product's prefix (protobuf field 2 outbounds), got {:?} vs {:?}",
-            &first_chunk[..compare_len],
-            &control[..compare_len]
-        );
-
-        // ⑤ The deliberate close, in order: after the write phase is
-        // proven, we (the only reader) drop the read end. The next
-        // write to the broken pipe fails.
-        drop(stderr);
-
-        // ⑥ The true exit reason and the reaping, bounded: a child
-        // that hangs is killed and reaped (SIGKILL is the recorded
-        // reason), never waited on forever. The THREE failure classes
-        // are reported separately (G 2026-12-16 §夹具: "断管、其他
-        // 失败、强杀分别报告"): a SIGPIPE death (signal 13) is the
-        // expected pipe-broken behavior; any OTHER non-zero exit is
-        // its own report (not silently accepted as "some failure");
-        // the strong-kill branch asserts the kill actually fired.
-        let reap_bound = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("try_wait") {
-                break Ok(status);
-            }
-            if Instant::now() >= reap_bound {
-                let _ = child.kill();
-                break Err(child.wait().expect("the final wait after the kill"));
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        match status {
-            // The child exited on its own after the pipe broke. Two
-            // sub-classes, separately reported:
-            Ok(exit) => {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(signal) = exit.signal() {
-                    // A signal death. SIGPIPE (13) is the expected
-                    // converter death on a broken product pipe; any
-                    // other signal is reported as its own failure.
-                    assert_eq!(
-                        signal, 13,
-                        "a signal death other than SIGPIPE is a distinct failure: signal {signal}"
-                    );
-                } else {
-                    let code = exit.code().unwrap_or(-1);
-                    assert_ne!(
-                        code, 0,
-                        "a child whose product pipe broke must not report success (exit code {code})"
-                    );
-                    // A non-signal, non-zero exit after EPIPE is the
-                    // Go runtime's own EPIPE handling (observed: the
-                    // runtime parks in a futex or exits nonzero) —
-                    // reported for the record, distinct from a signal
-                    // death and from the strong kill.
-                    println!(
-                        "sigpipe test: converter exited by code {code} after the pipe broke (non-signal class)"
-                    );
-                }
-            }
-            // The strong kill fired (the child hung past the reap
-            // bound): the kill is the recorded reason, asserted as
-            // such — never conflated with the child's own exit.
-            Err(killed) => {
-                use std::os::unix::process::ExitStatusExt;
-                assert_eq!(
-                    killed.signal(),
-                    Some(9),
-                    "the hung child must be killed (SIGKILL), got signal {:?} / code {:?}",
-                    killed.signal(),
-                    killed.code()
-                );
-                println!(
-                    "sigpipe test: converter hung after the pipe broke and was SIGKILLed (strong-kill class)"
-                );
-            }
+        if first_chunk.len() < 2 || first_chunk[..compare_len] != control[..compare_len] {
+            drop(stderr.take());
+            guard.cleanup_now();
+            panic!(
+                "the first product bytes must match the control prefix, got {:?}",
+                &first_chunk[..compare_len]
+            );
         }
 
-        // ⑦ No residue: a fresh small conversion through the same
-        // VerifiedCore (pre-spawn re-hash included) still works.
+        // ⑤ Deliberate close of stderr.
+        drop(stderr.take());
+
+        // ⑥ Reap and classify exit on ALL paths BEFORE asserting behavior.
+        let exit_class = wait_and_classify_broken_pipe(&mut guard, Duration::from_secs(5));
+
+        // ⑦ Independent residue check before behavior assertion.
         let small = serde_json::json!({
             "outbounds": [{"tag": "pool/after/1", "protocol": "freedom"}]
         })
@@ -2254,6 +2485,9 @@ mod tests {
         let product = convert_to_protobuf(&core, small.as_bytes(), Duration::from_secs(60))
             .unwrap_or_else(|_| panic!("the second conversion failed"));
         assert!(!product.is_empty());
+
+        // Behavior assertion: only SIGPIPE (13) passes; generic non-zero or SIGKILL fails.
+        assert_expected_broken_pipe(exit_class);
     }
 
     #[test]
@@ -2511,6 +2745,73 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_eq!(pending_reaps_len(), 0);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn reap_retains_responsibility_across_kill_try_wait_spawn_and_wait_failures() {
+        struct FaultReset;
+        impl Drop for FaultReset {
+            fn drop(&mut self) {
+                REAP_KILL_FAULT.store(false, Ordering::Release);
+                REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+                REAPER_SPAWN_FAULT.store(false, Ordering::Release);
+                REAP_WAIT_FAULT.store(false, Ordering::Release);
+                drain_pending_reaps();
+            }
+        }
+
+        let _lock = conversion_test_lock();
+        let _reset = FaultReset;
+        drain_pending_reaps();
+
+        // 1. kill() failure + reaper spawn failure: child stays in PENDING_REAPS,
+        //    original deadline is not extended, and later drain reaps it.
+        REAP_KILL_FAULT.store(true, Ordering::Release);
+        REAPER_SPAWN_FAULT.store(true, Ordering::Release);
+        let c1 = direct_sleeper(60).spawn().expect("c1 spawns");
+        let p1 = c1.id();
+        let d1 = Instant::now() + Duration::from_millis(40);
+        let t1 = Instant::now();
+        assert!(matches!(reap(c1, d1), Err(CoreError::Unavailable)));
+        assert!(t1.elapsed() < Duration::from_millis(200));
+        assert!(pending_reaps_len() >= 1);
+        assert!(Path::new(&format!("/proc/{p1}")).exists());
+        REAP_KILL_FAULT.store(false, Ordering::Release);
+        REAPER_SPAWN_FAULT.store(false, Ordering::Release);
+
+        // 2. try_wait() failure + wait() failure: child stays in PENDING_REAPS,
+        //    not dropped or lost when reaper_loop's wait() fails.
+        REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
+        REAP_WAIT_FAULT.store(true, Ordering::Release);
+        let c2 = direct_sleeper(60).spawn().expect("c2 spawns");
+        let p2 = c2.id();
+        let d2 = Instant::now() + Duration::from_millis(40);
+        assert!(matches!(reap(c2, d2), Err(CoreError::Unavailable)));
+        // Give reaper_loop a brief moment to hit REAP_WAIT_FAULT and re-park c2.
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            pending_reaps_len() >= 1,
+            "failed wait must re-park child in PENDING_REAPS"
+        );
+        REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+        REAP_WAIT_FAULT.store(false, Ordering::Release);
+
+        // Clear faults and drain until both p1 and p2 are confirmed reaped.
+        let wait_bound = Instant::now() + Duration::from_secs(5);
+        while pending_reaps_len() > 0
+            || Path::new(&format!("/proc/{p1}")).exists()
+            || Path::new(&format!("/proc/{p2}")).exists()
+        {
+            drain_pending_reaps();
+            assert!(
+                Instant::now() < wait_bound,
+                "pending_reaps never drained p1/p2"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pending_reaps_len(), 0);
     }
 
     /// G's case 1: the child silently holds both pipes for far longer
@@ -2673,7 +2974,6 @@ mod tests {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
         let _lock = conversion_test_lock();
-        reset_linux_core_verified_for_test();
         let program_id = random_id().ok().unwrap();
         let directory = std::env::temp_dir().join(format!("pc08a-junk-{program_id}"));
         std::fs::DirBuilder::new()
@@ -2681,11 +2981,6 @@ mod tests {
             .create(&directory)
             .unwrap();
         let program = directory.join("program");
-        // Consume the input, emit non-empty junk on fd 2, exit 0:
-        // exactly G's isolated-repro child. `not-a-protobuf` cannot
-        // parse as an xray.core.Config (the first byte is not a valid
-        // field header for a known field the parser accepts... and
-        // even if the wire decode survived, an empty tag is refused).
         std::fs::write(
             &program,
             "#!/bin/sh\ncat >/dev/null\nprintf 'not-a-protobuf' >&2\nexit 0\n",
@@ -2719,166 +3014,75 @@ mod tests {
             ),
         }
         assert!(
-            !linux_core_verified_for(&pin),
-            "a junk-output conversion must NOT record a verified state for the controlled core's identity (G: the state means a semantically valid conversion, and a junk product also invalidates any record)"
+            !crate::capabilities::capabilities()
+                .features
+                .contains(&crate::capabilities::BALANCER_OVERRIDE),
+            "global capabilities must remain closed on Linux x86_64"
         );
         let _ = std::fs::remove_dir_all(&directory);
     }
 
-    // The judgment semantics of the recorded conversion state (G
-    // 2026-12-16 §6: "按请求验证应有内容和当前实例身份，成功确认后
-    // 才计相应能力，失败、换核、停止、重放和并发迟到均需定义失效
-    // ……补正确产物、可解码缺项、错误身份和换代回归").
-    //
-    // The four judgments are pinned at two layers. The STATE layer
-    // (the tests below) exercises the record/identity/invalidation
-    // machine directly: record, per-identity read-back, mismatch,
-    // generation reset, re-earning. The CONVERSION link (a
-    // successful conversion actually recording its identity) is
-    // covered by the real-core layer in `tests/linux_core.rs`
-    // (PC07_XRAY_BIN-gated: the real core's ELF product parses and
-    // the conversion returns Ok) plus the junk-product refusal in
-    // this module. A shell-script controlled program CANNOT bridge
-    // both layers: a shebang script executed through the sealed
-    // MFD_CLOEXEC descriptor fails (binfmt_script reopens
-    // /proc/self/fd/N after execve closed it, so the interpreter
-    // exits 2) — a mechanism fact, not a judgment. The state machine
-    // is therefore driven at its own layer instead of pretending a
-    // script proved the link.
-
-    /// 正确产物（状态层）: recording an identity makes exactly that
-    /// identity read back verified (G: "成功确认后才计相应能力").
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn the_record_reads_back_for_its_own_identity_only() {
+    fn global_capabilities_stay_closed_across_unrelated_products_nonzero_exits_and_late_completions()
+     {
         let _lock = conversion_test_lock();
-        reset_linux_core_verified_for_test();
-        let pin_a = CorePin {
-            size: 1,
-            sha256: [1u8; 32],
-        };
-        record_linux_conversion_verified(pin_a);
+        // 1. Unrelated decodable protobuf (0 outbounds, no router) parses cleanly,
+        //    yet never opens global capabilities.
+        let parsed = crate::rpc::ConvertedConfig::parse(b"\x28\x01")
+            .expect("unrelated varint field decodes as empty ConvertedConfig");
+        assert!(parsed.outbounds.is_empty());
+        assert!(parsed.router.is_none());
         assert!(
-            linux_core_verified_for(&pin_a),
-            "the recorded identity must read back verified"
+            !crate::capabilities::capabilities()
+                .features
+                .contains(&crate::capabilities::BALANCER_OVERRIDE)
         );
-        let pin_b = CorePin {
-            size: 1,
-            sha256: [2u8; 32],
-        };
+
+        // 2. Non-zero exit from conversion is refused as InvalidConfig and keeps
+        //    global capabilities closed.
+        let fail_res = run_conversion(
+            controlled("exit 1"),
+            b"{}",
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(fail_res, Err(CoreError::InvalidConfig)));
         assert!(
-            !linux_core_verified_for(&pin_b),
-            "a different identity must not read the record (错误身份)"
+            !crate::capabilities::capabilities()
+                .features
+                .contains(&crate::capabilities::BALANCER_OVERRIDE)
+        );
+
+        // 3. Even concurrent/late conversion completions cannot flip any global
+        //    capability state open.
+        let late = thread::spawn(|| {
+            run_conversion(
+                controlled("sleep 0.05; printf 'not-a-protobuf' >&2; exit 0"),
+                b"{}",
+                Instant::now() + Duration::from_secs(5),
+            )
+        });
+        assert!(
+            !crate::capabilities::capabilities()
+                .features
+                .contains(&crate::capabilities::BALANCER_OVERRIDE)
+        );
+        let product = late
+            .join()
+            .unwrap()
+            .unwrap_or_else(|_| panic!("late conversion returns ok"));
+        assert!(crate::rpc::ConvertedConfig::parse(&product).is_err());
+        assert!(
+            !crate::capabilities::capabilities()
+                .features
+                .contains(&crate::capabilities::BALANCER_OVERRIDE)
         );
     }
 
-    /// 错误身份（状态层）: a record earned by pin A is invisible to
-    /// pin B even while A's record stands (G: "禁止把任一进程历史
-    /// 成功当成本实例成功").
-    #[test]
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn a_replaced_record_belongs_to_the_new_identity() {
-        let _lock = conversion_test_lock();
-        reset_linux_core_verified_for_test();
-        let pin_a = CorePin {
-            size: 1,
-            sha256: [1u8; 32],
-        };
-        let pin_b = CorePin {
-            size: 2,
-            sha256: [2u8; 32],
-        };
-        record_linux_conversion_verified(pin_a);
-        assert!(linux_core_verified_for(&pin_a));
-        // A core change records the NEW identity (换核): the judgment
-        // follows the running core, so the old identity stops reading
-        // back verified.
-        record_linux_conversion_verified(pin_b);
-        assert!(
-            linux_core_verified_for(&pin_b),
-            "the new core's identity reads back verified"
-        );
-        assert!(
-            !linux_core_verified_for(&pin_a),
-            "the retired core's identity must not read back after the core change (换核失效)"
-        );
-    }
-
-    /// 换代回归（状态层）: launch/stop/reap all funnel to the
-    /// invalidation (G: "换核、停止、重放……均需定义失效"), and the
-    /// judgment is re-earnable afterwards (G: "成功确认后才计相应
-    /// 能力" — a fresh success re-records).
-    #[test]
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn invalidation_clears_the_record_and_it_is_re_earnable() {
-        let _lock = conversion_test_lock();
-        reset_linux_core_verified_for_test();
-        let pin = CorePin {
-            size: 3,
-            sha256: [3u8; 32],
-        };
-        record_linux_conversion_verified(pin);
-        assert!(linux_core_verified_for(&pin));
-        // The generation change (launch/stop/reap path).
-        invalidate_linux_conversion();
-        assert!(
-            !linux_core_verified_for(&pin),
-            "the same identity must read unverified after the generation change"
-        );
-        // Re-earning: a fresh success re-records the same identity.
-        record_linux_conversion_verified(pin);
-        assert!(
-            linux_core_verified_for(&pin),
-            "a fresh success re-records the judgment for the identity"
-        );
-    }
-
-    /// 可解码缺项（责任分界）: the record stores CONVERTIBILITY for
-    /// an identity; the request-level content judgment (this
-    /// request's outbound tags, this request's router) is the
-    /// caller's per-request decision, which refuses AND invalidates
-    /// on missing content (G: "无需求的空配置可以合法，但不能单独
-    /// 证明对应功能可用" — the record says convertible, the request
-    /// says must-contain). The state layer here pins the invalidation
-    /// half of that contract; the refusal half is lib.rs's
-    /// `reconcile` (ok_or_else on the missing tag / router), and the
-    /// real-core product shapes are proven in `tests/linux_core.rs`.
-    #[test]
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn a_request_level_refusal_invalidates_the_record() {
-        let _lock = conversion_test_lock();
-        reset_linux_core_verified_for_test();
-        let pin = CorePin {
-            size: 4,
-            sha256: [4u8; 32],
-        };
-        record_linux_conversion_verified(pin);
-        assert!(linux_core_verified_for(&pin), "convertibility is recorded");
-        // The request needed content the product did not carry: the
-        // refusal invalidates (the same call `reconcile` makes).
-        invalidate_linux_conversion();
-        assert!(
-            !linux_core_verified_for(&pin),
-            "after the request-level missing-content refusal, the record is invalidated"
-        );
-    }
-
-    /// Repeated timeouts with a pipe-holding child, and the recovery
-    /// contract on a baseline taken BEFORE the first request (G
-    /// 2026-12-16 §2: "改用请求开始前的基线，核每次返回及线程退出，
-    /// 并覆盖延迟释放和持续持管两组。不得以故意剩余两个线程作为
-    /// 回收成功").
-    ///
-    /// The delayed-release group (this test): each call times out, its
-    /// two workers stay parked until the short-lived holder exits, and
-    /// the count returns to the pre-request baseline within a bounded
-    /// wait. The sustained-hold group is
-    /// `a_sustained_holder_still_admits_and_recovers_later`.
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn repeated_timeouts_return_to_the_pre_request_baseline() {
         let _lock = conversion_test_lock();
-        reset_linux_core_verified_for_test();
         // The child is `sleep` itself: it never reads its stdin but
         // holds the read end open, and holds the stderr write end
         // open too. (A shell background task would not work here: a
@@ -2959,65 +3163,107 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn timeouts_with_live_pipe_holders_still_serve_and_recover() {
+        struct HolderGuard(Vec<u32>, PathBuf);
+        impl Drop for HolderGuard {
+            fn drop(&mut self) {
+                for pid in &self.0 {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .status();
+                }
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+
         let _lock = conversion_test_lock();
-        // A shell-wrapped sleeper: the kill lands on the shell, the
-        // grandchild sleep (3.7 s, G's number) keeps the stderr write
-        // end open — the reader parks. `sh -c "sleep 3.7"` in this
-        // environment does NOT exec-optimize, which is exactly the
-        // held-pipe shape under test.
-        let holder = "sleep 3.7";
+        drain_pending_reaps();
+        let dir_id = random_id().ok().unwrap();
+        let dir = std::env::temp_dir().join(format!("pc08a-holders-{dir_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut guard = HolderGuard(Vec::new(), dir.clone());
         let json = vec![b'{'; 4 * 1024 * 1024];
         let baseline = conversion_workers_in_flight();
-        let mut returns = Vec::new();
-        for _ in 0..3 {
-            let command = controlled(holder);
+        let mut direct_pids = Vec::new();
+        for i in 0..3 {
+            let d_pid_file = dir.join(format!("direct-{i}.pid"));
+            let h_pid_file = dir.join(format!("holder-{i}.pid"));
+            let script = format!(
+                "echo $$ > {}; sleep 3.7 <&0 & echo $! > {}; wait",
+                d_pid_file.display(),
+                h_pid_file.display()
+            );
+            let command = controlled(&script);
             let started = Instant::now();
             let result =
-                run_conversion(command, &json, Instant::now() + Duration::from_millis(150));
+                run_conversion(command, &json, Instant::now() + Duration::from_millis(100));
+            let elapsed = started.elapsed();
             assert!(
                 matches!(result, Err(CoreError::Unavailable)),
                 "each held-pipe call must be deadlined"
             );
-            // The call returns at ITS deadline, not at the holder's
-            // natural exit (3.7 s) — and the total stays well inside
-            // it even with the cleanup folded into the budget.
-            let elapsed = started.elapsed();
             assert!(
-                elapsed < Duration::from_secs(1),
-                "the call must return at its deadline plus the folded-in cleanup, took {elapsed:?}"
+                elapsed < Duration::from_millis(500),
+                "call {i} exceeded deadline + bound: {elapsed:?}"
             );
-            returns.push(elapsed);
+            let direct_pid: u32 = std::fs::read_to_string(&d_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let holder_pid: u32 = std::fs::read_to_string(&h_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            direct_pids.push(direct_pid);
+            guard.0.push(holder_pid);
+            println!(
+                "POSTFIX_HOLDERS call={i} elapsed_ms={} direct_pid={direct_pid} holder_pid={holder_pid} in_flight={}",
+                elapsed.as_millis(),
+                conversion_workers_in_flight()
+            );
         }
-        // The three holders (grandchild sleeps) are still alive at
-        // this point — their readers are parked. A fresh call must be
-        // SERVED (not merely admitted) while they hold their pipes.
+
+        // While ALL 3 holders (3.7 s) are still alive:
+        // 1. All 3 holders are live (not zombie) in /proc.
+        for holder_pid in &guard.0 {
+            let stat = std::fs::read_to_string(format!("/proc/{holder_pid}/stat"))
+                .expect("holder process must still be alive");
+            assert!(
+                !stat.contains(") Z "),
+                "holder {holder_pid} must still be alive, got stat: {stat}"
+            );
+        }
+        // 2. All 3 direct children exited and were reaped.
+        let reap_wait = Instant::now() + Duration::from_millis(200);
+        while pending_reaps_len() > 0 && Instant::now() < reap_wait {
+            drain_pending_reaps();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            pending_reaps_len(),
+            0,
+            "all 3 direct children must be reaped while holders are still alive"
+        );
+        for direct_pid in &direct_pids {
+            assert!(
+                !Path::new(&format!("/proc/{direct_pid}")).exists(),
+                "direct child {direct_pid} must be gone from /proc while holder is alive"
+            );
+        }
+        // 3. Both writer and reader threads returned immediately to baseline.
+        assert_eq!(
+            conversion_workers_in_flight(),
+            baseline,
+            "all writer/reader threads must return to baseline {baseline} while holders are still alive"
+        );
+        // 4. Fresh request succeeds while all 3 holders are still alive.
         let fresh = controlled("printf 'x' >&2; exit 0");
         let served = run_conversion(fresh, b"{}", Instant::now() + Duration::from_secs(10));
         assert!(
             matches!(served, Ok(ref product) if product.as_slice() == b"x"),
-            "a fresh call must be served to completion while the pipe holders are still alive"
+            "a fresh call must be served to completion while all 3 pipe holders are alive"
         );
-        // The parked readers are bounded (3 calls x 2 workers = 6 at
-        // most) and the bound itself holds at every moment.
-        let parked = conversion_workers_in_flight();
-        assert!(
-            parked <= baseline + 6,
-            "three held-pipe calls must park at most 6 workers above the baseline {baseline}, parked {parked}"
-        );
-        // Delayed release: once the holders exit naturally (~3.7 s
-        // from their spawn; the last spawned roughly 0.5 s ago), the
-        // readers unblock and the baseline returns within a bounded
-        // window. This is the acceptance's "名额按时恢复" — on the
-        // holders' death, without any coordinator intervention.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while conversion_workers_in_flight() > baseline {
-            assert!(
-                Instant::now() < deadline,
-                "the held-pipe workers never returned to the baseline {baseline}; stuck at {}",
-                conversion_workers_in_flight()
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
     }
 
     /// The repeated-call upper bound under real concurrency: many

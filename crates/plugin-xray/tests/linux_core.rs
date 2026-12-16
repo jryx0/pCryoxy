@@ -172,6 +172,10 @@ fn a_silent_core_is_deadlined_without_blocking_on_read() {
         Err(CoreError::Unavailable) => {}
         Ok(returned) => {
             use plugin_xray::rpc::ConvertedConfig;
+            assert!(
+                elapsed <= budget,
+                "an Ok conversion exceeded the deadline budget: elapsed {elapsed:?} > budget {budget:?}"
+            );
             let parsed = ConvertedConfig::parse(&returned)
                 .unwrap_or_else(|_| panic!("an Ok product must parse"));
             assert_eq!(
