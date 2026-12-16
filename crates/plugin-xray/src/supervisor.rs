@@ -252,9 +252,13 @@ fn open_for_verification(path: &Path) -> std::io::Result<File> {
 ///    at all**, kernel-verifiable, not just unobserved.
 ///
 /// The copy-then-chmod window deserves its own note: between dropping
-/// the writer and setting 0o500, the inode briefly has no name, no open
-/// descriptor and hence no /proc/self/fd entry — it is unreachable by
-/// any open in that window.
+/// the writer and setting 0o500, the inode has no open descriptor in
+/// this process (so no /proc/self/fd entry of ours exists either) —
+/// its NAME still exists, but the 0o700 directory gates every
+/// path-based open to the owner, and a same-uid writer that raced
+/// the chmod would first have to re-open by path through that
+/// directory. The chmod, the read-only re-open and the unlink happen
+/// in that named order; after the unlink the inode is anonymous.
 ///
 /// The hash and the copy are one pass, so the inode holds exactly the
 /// bytes whose digest was compared to the pin. The pre-spawn re-hash
@@ -324,9 +328,14 @@ fn snapshot_to_anonymous_copy(path: &Path, pin: &CorePin) -> Result<File, CoreEr
         if copied != pin.size || digest.finalize().as_slice() != pin.sha256 {
             return refuse_verification();
         }
-        // Drop the writable descriptor first: after this drop the inode
-        // has no name and no open descriptor, so nothing can reach it
-        // while the permission change below is applied.
+        // Drop the writable descriptor FIRST: after this drop the inode
+        // still has its name, but no open write descriptor exists in
+        // this process. The permission change and the read-only reopen
+        // below operate on the NAMED path (in order), and only afterwards
+        // is the name removed. This matches the executed sequence exactly
+        // (G 2026-12-16 §2, second verdict: the retired comment claimed
+        // the name was already gone at this point — it is not; the chmod
+        // and the re-open happen by name, the unlink last).
     }
     // Phase 2 — seal: owner r-x (readable, executable, NOT writable).
     // From here on any new write open of this inode — including a
@@ -761,10 +770,18 @@ pub fn convert_to_protobuf(
     let mut command = core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])?;
     command.stderr(Stdio::piped());
     let product = run_conversion(command, json, deadline)?;
-    // The "已验" state for the capability gate is earned by a real
-    // conversion: a child was spawned from the sealed snapshot, read
-    // the input, delivered a product and exited 0 — every layer the
-    // digest check alone does not prove (G 2026-12-16 §3).
+    // The "已验" state for the capability gate is earned ONLY by a
+    // semantically valid conversion (G 2026-12-16 §4: "隔离试验让受控
+    // 进程消耗输入、输出非空无效字节并正常退出，实际解析拒绝，标志
+    // 从假变真"). A child that consumed the input and exited 0 with
+    // non-empty but INVALID bytes must NOT open the gate: the product
+    // is decoded through the same `ConvertedConfig::parse` the caller
+    // (lib.rs) applies, so the flag means "this process produced and
+    // validated an official core identity" — not "a child once exited
+    // zero". A parse failure here is a product refusal (the bytes are
+    // not an xray.core.Config), returned to the caller; the flag stays
+    // false, so a future valid conversion can still open it.
+    crate::rpc::ConvertedConfig::parse(&product).map_err(|_| CoreError::InvalidConfig)?;
     LINUX_CORE_VERIFIED.store(true, Ordering::Release);
     Ok(product)
 }
@@ -947,9 +964,16 @@ fn run_conversion(
     // child not reaped by its end is a typed Unavailable (the kill
     // stands — a SIGKILLed child holds no pipe, so no worker depends
     // on this wait).
-    fn reap(child: &mut Child) -> Result<(), CoreError> {
+    //
+    // The cleanup is part of the call's ABSOLUTE deadline (G
+    // 2026-12-16 §2, second verdict: "另起两秒回收窗，未纳入原总
+    // 截止"): the grace window is capped at `deadline`, so the kill-
+    // and-reap phase can never extend the call past its own budget
+    // (the retired version opened a fresh 2 s window at refusal time,
+    // which is exactly the "回收窗不纳入总截止" repro).
+    fn reap(child: &mut Child, deadline: Instant) -> Result<(), CoreError> {
         let _ = child.kill();
-        let bound = Instant::now() + REAP_GRACE;
+        let bound = (Instant::now() + REAP_GRACE).min(deadline);
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => return Ok(()),
@@ -993,11 +1017,15 @@ fn run_conversion(
             // The writer never spawned: its slot is still counted for
             // by the admission, so the count must fall by two (the
             // reader below never spawns either), the child is killed
-            // and reaped, and the refusal is typed.
+            // and reaped, and the refusal is typed. The reap result is
+            // CHECKED (G 2026-12-16 §2, second verdict: "创建失败路径
+            // 未核回收结果"): a child that could not be reaped is an
+            // Unavailable, returned in preference to the spawn error
+            // — the caller learns the process is still out there.
             drop(receiver);
             drop(sender);
             IN_FLIGHT.fetch_sub(2, Ordering::Release);
-            let _ = reap(&mut child);
+            reap(&mut child, deadline)?;
             return Err(error);
         }
     };
@@ -1023,9 +1051,11 @@ fn run_conversion(
             // the reader's slot is returned here. The child is killed
             // and reaped, and the writer is detached exactly as on the
             // timeout path — it finishes on its own and frees its slot.
+            // The reap result is CHECKED, as on the writer-failure
+            // path above (G: "创建失败路径未核回收结果").
             drop(receiver);
             IN_FLIGHT.fetch_sub(1, Ordering::Release);
-            let _ = reap(&mut child);
+            reap(&mut child, deadline)?;
             return Err(error);
         }
     };
@@ -1061,7 +1091,7 @@ fn run_conversion(
         // The wait result is part of the refusal evidence: a child that
         // could not even be reaped is Unavailable, not the timeout's
         // Unavailable-by-accident.
-        reap(&mut child)?;
+        reap(&mut child, deadline)?;
         return Err(error);
     }
     match reader_outcome {
@@ -1069,11 +1099,11 @@ fn run_conversion(
         // Reading stopped early; the child may still be blocked writing
         // into a pipe nobody drains, so kill and reap it first.
         Some(ReadOutcome::OverLimit) => {
-            reap(&mut child)?;
+            reap(&mut child, deadline)?;
             return Err(CoreError::InvalidConfig);
         }
         Some(ReadOutcome::Failed) => {
-            reap(&mut child)?;
+            reap(&mut child, deadline)?;
             return Err(CoreError::Unavailable);
         }
         None => unreachable!("the reader outcome decided the loop"),
@@ -1085,11 +1115,11 @@ fn run_conversion(
     match wait_with_deadline(&mut child, deadline) {
         Some(status) if status.success() => {}
         Some(_) => {
-            reap(&mut child)?;
+            reap(&mut child, deadline)?;
             return Err(CoreError::InvalidConfig);
         }
         None => {
-            reap(&mut child)?;
+            reap(&mut child, deadline)?;
             return Err(CoreError::Unavailable);
         }
     }
@@ -2201,6 +2231,78 @@ mod tests {
     // ---- The real in-flight count (G: ":685–707 声称有在途计数，未见
     // 计数实现"; the retired version had the claim, not the code) ----
 
+    /// The capability-flag judgment (G 2026-12-16 §4: "隔离试验让受控
+    /// 进程消耗输入、输出非空无效字节并正常退出，实际解析拒绝，标志
+    /// 从假变真，后续转换失败仍为真" — the retired version set the
+    /// flag on ANY successful exit with non-empty output). A controlled
+    /// program is snapshotted and sealed through the production
+    /// `snapshot_to_anonymous_copy`, built into a `VerifiedCore` through
+    /// the test constructor, and driven through the PRODUCTION
+    /// `convert_to_protobuf` (re-hash + /proc/self/fd spawn + full
+    /// deadline machinery + the parse gate). The program consumes its
+    /// whole stdin, writes non-empty junk bytes to its fd 2 (the
+    /// product pipe) and exits 0 — G's exact reproduction. The call
+    /// must refuse with `InvalidConfig` (the parse gate), and the
+    /// process-wide verified flag must STAY FALSE: no semantically
+    /// valid conversion happened, so the gate stays PinnedUnverified.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn junk_output_on_exit_zero_does_not_open_the_capability_flag() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let _lock = conversion_test_lock();
+        reset_linux_core_verified_for_test();
+        let program_id = random_id().ok().unwrap();
+        let directory = std::env::temp_dir().join(format!("pc08a-junk-{program_id}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let program = directory.join("program");
+        // Consume the input, emit non-empty junk on fd 2, exit 0:
+        // exactly G's isolated-repro child. `not-a-protobuf` cannot
+        // parse as an xray.core.Config (the first byte is not a valid
+        // field header for a known field the parser accepts... and
+        // even if the wire decode survived, an empty tag is refused).
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'not-a-protobuf' >&2\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let bytes = std::fs::read(&program).unwrap();
+        let mut digest = Sha256::new();
+        digest.update(&bytes);
+        let pin = CorePin {
+            size: bytes.len() as u64,
+            sha256: digest.finalize().into(),
+        };
+        let file = snapshot_to_anonymous_copy(&program, &pin)
+            .unwrap_or_else(|_| panic!("the controlled program verifies"));
+        let core = VerifiedCore::from_parts_for_test(&program, None, file, pin);
+
+        let result = convert_to_protobuf(&core, b"{}", Duration::from_secs(30));
+        match result {
+            Err(CoreError::InvalidConfig) => {}
+            Err(CoreError::Unavailable) => {
+                panic!(
+                    "the junk product must be refused by the parse gate (InvalidConfig), not by an infrastructure error"
+                )
+            }
+            Err(_) => panic!("the junk product must be InvalidConfig, got another error"),
+            Ok(product) => panic!(
+                "non-empty junk on exit 0 must not pass the parse gate, got {} bytes",
+                product.len()
+            ),
+        }
+        assert!(
+            !linux_core_verified_in_process(),
+            "a junk-output conversion must NOT set the process-wide verified flag (G: the flag means a semantically valid conversion)"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     /// Repeated timeouts with a pipe-holding child, and the recovery
     /// contract on a baseline taken BEFORE the first request (G
     /// 2026-12-16 §2: "改用请求开始前的基线，核每次返回及线程退出，
@@ -2271,6 +2373,91 @@ mod tests {
             matches!(result, Ok(ref product) if product.as_slice() == b"x"),
             "a fresh call must be admitted and succeed after recovery"
         );
+    }
+
+    /// G's isolated-repro table, row 3, as a Linux mechanism test (G
+    /// 2026-12-16 §3, second verdict: "连续 3 次各 100 ms，每次另有
+    /// 进程持管 3.7 秒 … 末次返回 80 ms 后仍有 3 个，再等 2 秒仍为
+    /// 3，持管者自然退出后才为 0" — and the acceptance: "在其他持管
+    /// 者仍存活时验证名额按时恢复、可接新请求。不能只证明计数不超
+    /// 过 64"). Three consecutive deadlined calls, EACH against its own
+    /// holder that survives the kill: the shell wrapper keeps a
+    /// grandchild `sleep` alive holding the stderr pipe (the same
+    /// non-exec optimization this environment's dash exhibits), so
+    /// each call's reader stays parked after the call has returned —
+    /// the exact "名额挂 3 不归" observation. The contract proven:
+    /// 1. every call returns at its own deadline (never at the
+    ///    holders' natural exit);
+    /// 2. while the holders are still alive, a fresh call is not
+    ///    merely admitted — it is SERVED to completion;
+    /// 3. each returned call's child is dead (the kill landed on the
+    ///    direct child; only the grandchild survives);
+    /// 4. the parked readers' slots are bounded (three calls leave at
+    ///    most 6 workers parked, far under the cap) and return to the
+    ///    pre-request baseline once the holders exit naturally —
+    ///    delayed release, not a leak.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn timeouts_with_live_pipe_holders_still_serve_and_recover() {
+        let _lock = conversion_test_lock();
+        // A shell-wrapped sleeper: the kill lands on the shell, the
+        // grandchild sleep (3.7 s, G's number) keeps the stderr write
+        // end open — the reader parks. `sh -c "sleep 3.7"` in this
+        // environment does NOT exec-optimize, which is exactly the
+        // held-pipe shape under test.
+        let holder = "sleep 3.7";
+        let json = vec![b'{'; 4 * 1024 * 1024];
+        let baseline = conversion_workers_in_flight();
+        let mut returns = Vec::new();
+        for _ in 0..3 {
+            let command = controlled(holder);
+            let started = Instant::now();
+            let result =
+                run_conversion(command, &json, Instant::now() + Duration::from_millis(150));
+            assert!(
+                matches!(result, Err(CoreError::Unavailable)),
+                "each held-pipe call must be deadlined"
+            );
+            // The call returns at ITS deadline, not at the holder's
+            // natural exit (3.7 s) — and the total stays well inside
+            // it even with the cleanup folded into the budget.
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "the call must return at its deadline plus the folded-in cleanup, took {elapsed:?}"
+            );
+            returns.push(elapsed);
+        }
+        // The three holders (grandchild sleeps) are still alive at
+        // this point — their readers are parked. A fresh call must be
+        // SERVED (not merely admitted) while they hold their pipes.
+        let fresh = controlled("printf 'x' >&2; exit 0");
+        let served = run_conversion(fresh, b"{}", Instant::now() + Duration::from_secs(10));
+        assert!(
+            matches!(served, Ok(ref product) if product.as_slice() == b"x"),
+            "a fresh call must be served to completion while the pipe holders are still alive"
+        );
+        // The parked readers are bounded (3 calls x 2 workers = 6 at
+        // most) and the bound itself holds at every moment.
+        let parked = conversion_workers_in_flight();
+        assert!(
+            parked <= baseline + 6,
+            "three held-pipe calls must park at most 6 workers above the baseline {baseline}, parked {parked}"
+        );
+        // Delayed release: once the holders exit naturally (~3.7 s
+        // from their spawn; the last spawned roughly 0.5 s ago), the
+        // readers unblock and the baseline returns within a bounded
+        // window. This is the acceptance's "名额按时恢复" — on the
+        // holders' death, without any coordinator intervention.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while conversion_workers_in_flight() > baseline {
+            assert!(
+                Instant::now() < deadline,
+                "the held-pipe workers never returned to the baseline {baseline}; stuck at {}",
+                conversion_workers_in_flight()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// The repeated-call upper bound under real concurrency: many

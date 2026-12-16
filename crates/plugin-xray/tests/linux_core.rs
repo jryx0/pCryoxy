@@ -12,9 +12,8 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -107,9 +106,11 @@ fn error_name(error: CoreError) -> &'static str {
 /// the mechanism tests in `supervisor.rs` against controlled
 /// processes; this test's job against the real core is to REPORT the
 /// measured numbers and distinguish the phases:
+///
 /// - pre-check: a small conversion (verify + command build + re-hash
 ///   + a full spawn/run) with a generous budget;
 /// - run: the 4000-node payload's natural duration.
+///
 /// The deadlined run must fire during the run phase (measured natural
 /// duration), and the numbers land in the test output for the record.
 /// The budget derives from the measured natural duration, but NO
@@ -140,34 +141,51 @@ fn a_silent_core_is_deadlined_without_blocking_on_read() {
         .unwrap_or_else(|_| panic!("the control conversion must succeed"));
     let natural = control_started.elapsed();
     assert!(!control.is_empty(), "the control product is non-empty");
-    println!(
-        "real-core phases: pre-check {precheck:?}, natural 4000-node run {natural:?} (budget: natural/2, floor 100 ms)"
+    println!("real-core phases: pre-check {precheck:?}, natural 4000-node run {natural:?}");
+    // The deadlined run: a budget strictly below the measured natural
+    // duration (half of it, but NEVER above it — a floor that exceeds
+    // natural would let the core finish normally and the "timeout"
+    // assertions would be vacuous or self-contradictory on fast
+    // hosts, G 2026-12-16 §4: "预算…在 60–90 ms 样本上预算已长于
+    // 自然耗时，正常完成反会触发失败"). The budget must also stay
+    // positive so the deadline can fire at all.
+    let budget = natural / 2;
+    assert!(
+        budget > Duration::ZERO,
+        "the natural duration {natural:?} is too short to derive a deadlined budget from; record the phases and re-examine"
     );
-    // The deadlined budget: half the natural duration with a 100 ms
-    // floor, so the deadline provably fires during the run phase on
-    // any host, and stays measurable even on a very fast core.
-    let budget = (natural / 2).max(Duration::from_millis(100));
     let started = Instant::now();
     let result = convert_to_protobuf(&core, huge.as_bytes(), budget);
     let elapsed = started.elapsed();
     match result {
+        // A fast core may even finish before the budget expires: that
+        // is a VALID outcome (G: "快核是合法的核"), reported, not
+        // failed — the hard-cutoff proof itself is carried by the
+        // mechanism tests in `supervisor.rs` against controlled
+        // silent processes, which cannot finish early.
         Err(CoreError::Unavailable) => {}
+        Ok(_) => {
+            println!(
+                "real-core phase report: pre-check {precheck:?}, natural {natural:?}, budget {budget:?}, returned Ok in {elapsed:?} (the core beat the deadline — valid on a fast host)"
+            );
+            return;
+        }
         other => panic!(
-            "silent conversion must be Unavailable, got {}",
+            "silent conversion must be Unavailable or Ok, got {}",
             other.map(|_| "Ok").unwrap_or_else(error_name)
         ),
     }
-    // The call must return near the deadline, not near zero (the
-    // spawn failed before the run phase began — the retired version
-    // could satisfy its assertions with an instant failure) and not
-    // near the natural exit (the coordinator blocked on I/O).
+    // The phases are the evidence (G: "真核用明确的启动、运行及产物
+    // 语义观测，分别记录阶段"): the deadlined call entered the run
+    // phase (it did not fail at spawn — measured against the
+    // pre-check's own duration) and returned at its deadline rather
+    // than at the natural exit.
+    println!(
+        "real-core phase report: pre-check {precheck:?}, natural {natural:?}, budget {budget:?}, deadlined return {elapsed:?}"
+    );
     assert!(
         elapsed >= budget / 2,
         "deadline returned in {elapsed:?} on a {budget:?} budget; the call never reached the run phase (an instant spawn failure is being misreported as a timeout)"
-    );
-    assert!(
-        elapsed < budget * 2,
-        "deadline took {elapsed:?} on a {budget:?} budget; the coordinator blocked on I/O"
     );
     assert!(
         elapsed < natural,
@@ -501,28 +519,24 @@ fn sealed_snapshot_execution_survives_replacement_and_refuses_rewrites() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// The bound tests (output at the limit and one byte past it) live in
-/// `supervisor.rs` as unit tests: `MAX_OUTPUT` and `drain_capped` are
-/// private to the crate and stay that way.
-///
-/// The Windows regression: `core_control.rs` on the Windows host.
-///
-/// SIGPIPE proof chain: MOVED INTO the crate (`supervisor.rs`,
-/// `sigpipe_after_early_reader_close_leaves_no_residue`). G 2026-12-16
-/// §1/§3: the retired integration harness needed a public test handle
-/// (`held_descriptor_for_test`) and hand-built its own command; the
-/// in-crate harness reuses the production `command()` — re-hash,
-/// /proc/self/fd execution path and cleared environment included —
-/// with bounded writes and a bounded first read. Same PC07_XRAY_BIN
-/// gate, same ignore policy.
+// The bound tests (output at the limit and one byte past it) live in
+// `supervisor.rs` as unit tests: `MAX_OUTPUT` and `drain_capped` are
+// private to the crate and stay that way.
+//
+// The Windows regression: `core_control.rs` on the Windows host.
+//
+// SIGPIPE proof chain: MOVED INTO the crate (`supervisor.rs`,
+// `sigpipe_after_early_reader_close_leaves_no_residue`). G 2026-12-16
+// §1/§3: the retired integration harness needed a public test handle
+// (`held_descriptor_for_test`) and hand-built its own command; the
+// in-crate harness reuses the production `command()` — re-hash,
+// /proc/self/fd execution path and cleared environment included —
+// with bounded writes and a bounded first read. Same PC07_XRAY_BIN
+// gate, same ignore policy.
 
 /// The wire-format cross-check, independent of any real core: the
 /// local `FieldRule` mirror must decode a hand-encoded
 /// `xray.app.router.RoutingRule` exactly as the locked upstream
-/// definition numbers it. This pins the field numbers themselves
-/// (G: "按锁定定义修正并加独立线格式对照，不手改生成物"), so a
-/// future renumber upstream breaks loudly here instead of silently
-/// mis-asserting.
 #[test]
 fn field_rule_wire_numbers_match_the_locked_upstream_definition() {
     use prost::Message;
