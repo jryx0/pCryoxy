@@ -1647,6 +1647,52 @@ fn joined_workers_count() -> usize {
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+struct ReaperSnapshot {
+    pending_reaps: usize,
+    in_flight_reaps: usize,
+    reserved_children: usize,
+    pending_joins: usize,
+    in_flight_joins: usize,
+    active_conversions: usize,
+    joined_workers: usize,
+    is_stopped: bool,
+    pid_in_pending: bool,
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl ReaperSnapshot {
+    fn managed_reaps(&self) -> usize {
+        self.pending_reaps + self.in_flight_reaps
+    }
+
+    fn outstanding_children(&self) -> usize {
+        self.reserved_children + self.pending_reaps + self.in_flight_reaps
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn reaper_snapshot_for(target_pid: Option<u32>) -> ReaperSnapshot {
+    let (mutex, _) = reaper_sync();
+    let state = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pid_in_pending = target_pid
+        .map(|pid| state.pending.iter().any(|entry| entry.child.id() == pid))
+        .unwrap_or(false);
+    ReaperSnapshot {
+        pending_reaps: state.pending.len(),
+        in_flight_reaps: state.in_flight_reaps,
+        reserved_children: state.reserved_children,
+        pending_joins: state.pending_joins.len(),
+        in_flight_joins: state.in_flight_joins,
+        active_conversions: state.active_conversions,
+        joined_workers: state.joined_workers,
+        is_stopped: state.status == ReaperStatus::Stopped,
+        pid_in_pending,
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn wait_reaper_idle(bound: Duration) {
     let (mutex, cvar) = reaper_sync();
     let deadline = Instant::now() + bound;
@@ -3446,7 +3492,12 @@ mod tests {
         let t1 = Instant::now();
         assert!(matches!(reap(c1, d1), Err(CoreError::Unavailable)));
         assert!(t1.elapsed() < Duration::from_millis(200));
-        assert!(pending_reaps_len() >= 1);
+        let snap1 = reaper_snapshot_for(Some(p1));
+        assert_eq!(snap1.pending_reaps, 1);
+        assert!(snap1.pid_in_pending);
+        assert_eq!(snap1.in_flight_reaps, 0);
+        assert_eq!(snap1.reserved_children, 0);
+        assert!(snap1.is_stopped);
         assert!(Path::new(&format!("/proc/{p1}")).exists());
         REAP_KILL_FAULT.store(false, Ordering::Release);
         REAPER_SPAWN_FAULT.store(false, Ordering::Release);
@@ -3460,16 +3511,26 @@ mod tests {
         let d2 = Instant::now() + Duration::from_millis(40);
         assert!(matches!(reap(c2, d2), Err(CoreError::Unavailable)));
         thread::sleep(Duration::from_millis(40));
-        assert!(
-            pending_reaps_len() >= 1,
-            "failed wait must re-park child in pending queue"
+        let snap2 = reaper_snapshot_for(Some(p2));
+        assert_eq!(
+            snap2.managed_reaps(),
+            2,
+            "failed wait must keep both faulted children managed across pending/in_flight"
         );
+        assert_eq!(snap2.reserved_children, 0);
+        assert!(snap2.pid_in_pending || snap2.in_flight_reaps == 1);
+        assert!(Path::new(&format!("/proc/{p1}")).exists());
+        assert!(Path::new(&format!("/proc/{p2}")).exists());
         REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
         REAP_WAIT_FAULT.store(false, Ordering::Release);
 
         // Clear faults and wait for supervised reaper to drain automatically (NO manual drain!).
         wait_reaper_idle(Duration::from_secs(5));
-        assert_eq!(pending_reaps_len(), 0);
+        let snap_end = reaper_snapshot_for(None);
+        assert_eq!(snap_end.pending_reaps, 0);
+        assert_eq!(snap_end.in_flight_reaps, 0);
+        assert_eq!(snap_end.outstanding_children(), 0);
+        assert!(snap_end.is_stopped);
         assert!(!Path::new(&format!("/proc/{p1}")).exists());
         assert!(!Path::new(&format!("/proc/{p2}")).exists());
     }
@@ -3560,7 +3621,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn exit_zero_with_empty_output_is_refused() {
         let _lock = conversion_test_lock();
-        let command = controlled("exit 0");
+        let command = controlled("cat >/dev/null; exit 0");
         let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(10));
         match result {
             Err(CoreError::InvalidConfig) => {}
@@ -3590,7 +3651,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn exit_zero_with_junk_output_is_transported_for_the_caller_to_refuse() {
         let _lock = conversion_test_lock();
-        let command = controlled("printf 'not-a-protobuf' >&2; exit 0");
+        let command = controlled("cat >/dev/null; printf 'not-a-protobuf' >&2; exit 0");
         let result = run_conversion(command, b"{}", Instant::now() + Duration::from_secs(10));
         match result {
             Ok(product) => assert_eq!(product.as_slice(), b"not-a-protobuf"),
@@ -3717,7 +3778,7 @@ mod tests {
         //    capability state open.
         let late = thread::spawn(|| {
             run_conversion(
-                controlled("sleep 0.05; printf 'not-a-protobuf' >&2; exit 0"),
+                controlled("cat >/dev/null; sleep 0.05; printf 'not-a-protobuf' >&2; exit 0"),
                 b"{}",
                 Instant::now() + Duration::from_secs(5),
             )
@@ -3791,7 +3852,7 @@ mod tests {
         }
         // And the recovery is real: a fresh call is admitted and
         // succeeds right after the baseline is restored.
-        let ok = controlled("printf 'x' >&2; exit 0");
+        let ok = controlled("cat >/dev/null; printf 'x' >&2; exit 0");
         let result = run_conversion(ok, b"{}", Instant::now() + Duration::from_secs(10));
         assert!(
             matches!(result, Ok(ref product) if product.as_slice() == b"x"),
@@ -3914,7 +3975,7 @@ mod tests {
             "all writer/reader threads must return to baseline {baseline} while holders are still alive"
         );
         // 4. Fresh request succeeds while all 3 holders are still alive.
-        let fresh = controlled("printf 'x' >&2; exit 0");
+        let fresh = controlled("cat >/dev/null; printf 'x' >&2; exit 0");
         let served = run_conversion(fresh, b"{}", Instant::now() + Duration::from_secs(10));
         assert!(
             matches!(served, Ok(ref product) if product.as_slice() == b"x"),
@@ -4077,7 +4138,7 @@ mod tests {
         );
         // Admission still works DURING the hold: a quick successful
         // call (the 64-slot budget leaves plenty of room) is served.
-        let quick = controlled("printf 'x' >&2; exit 0");
+        let quick = controlled("cat >/dev/null; printf 'x' >&2; exit 0");
         let result = run_conversion(quick, b"{}", Instant::now() + Duration::from_secs(10));
         assert!(
             matches!(result, Ok(ref product) if product.as_slice() == b"x"),
@@ -4106,7 +4167,7 @@ mod tests {
             .expect("the sustained call thread must not panic")
             .expect_err("the sustained call must have been refused at its deadline");
         // Recovery proven by service: another fresh call succeeds.
-        let again = controlled("printf 'x' >&2; exit 0");
+        let again = controlled("cat >/dev/null; printf 'x' >&2; exit 0");
         let result = run_conversion(again, b"{}", Instant::now() + Duration::from_secs(10));
         assert!(
             matches!(result, Ok(ref product) if product.as_slice() == b"x"),
@@ -4301,9 +4362,12 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn reaper_recovers_after_wait_and_kill_faults_without_new_traffic_and_without_blocking_peers() {
+        use std::sync::{Arc, Barrier};
+
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
+                clear_reaper_in_poll_hook();
                 REAP_WAIT_FAULT_PID.store(0, Ordering::Release);
                 REAP_KILL_FAULT_PID.store(0, Ordering::Release);
                 REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
@@ -4342,12 +4406,40 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(pending_reaps_len() >= 1);
+        let snap_a = reaper_snapshot_for(Some(pa));
+        assert_eq!(snap_a.managed_reaps(), 1);
+        assert_eq!(snap_a.reserved_children, 0);
+        assert!(snap_a.pid_in_pending || snap_a.in_flight_reaps == 1);
+        assert!(Path::new(&format!("/proc/{pa}")).exists());
+
+        // Deterministic in-poll window verification: A is managed even when
+        // popped from `pending` (pending_reaps == 0, in_flight_reaps == 1).
+        let entered_poll = Arc::new(Barrier::new(2));
+        let release_poll = Arc::new(Barrier::new(2));
+        let entered_poll_hook = Arc::clone(&entered_poll);
+        let release_poll_hook = Arc::clone(&release_poll);
+        set_reaper_in_poll_hook(move || {
+            entered_poll_hook.wait();
+            release_poll_hook.wait();
+        });
+        entered_poll.wait();
+        let snap_in_poll = reaper_snapshot_for(Some(pa));
+        assert_eq!(snap_in_poll.pending_reaps, 0);
+        assert_eq!(snap_in_poll.in_flight_reaps, 1);
+        assert_eq!(snap_in_poll.managed_reaps(), 1);
+        assert_eq!(snap_in_poll.reserved_children, 0);
+        assert_eq!(snap_in_poll.outstanding_children(), 1);
+        assert!(Path::new(&format!("/proc/{pa}")).exists());
+        release_poll.wait();
 
         // Clear fault on A with ZERO new traffic -> A is automatically reaped.
         REAP_WAIT_FAULT_PID.store(0, Ordering::Release);
         wait_reaper_idle(Duration::from_secs(5));
-        assert_eq!(pending_reaps_len(), 0);
+        let snap_after_a = reaper_snapshot_for(None);
+        assert_eq!(snap_after_a.pending_reaps, 0);
+        assert_eq!(snap_after_a.in_flight_reaps, 0);
+        assert_eq!(snap_after_a.outstanding_children(), 0);
+        assert!(snap_after_a.is_stopped);
         assert!(!Path::new(&format!("/proc/{pa}")).exists());
 
         // 2. Kill fault on child C recovers automatically after fault clears.
@@ -4359,10 +4451,18 @@ mod tests {
             Err(CoreError::Unavailable)
         ));
         thread::sleep(Duration::from_millis(50));
-        assert!(pending_reaps_len() >= 1);
+        let snap_c = reaper_snapshot_for(Some(pc));
+        assert_eq!(snap_c.managed_reaps(), 1);
+        assert_eq!(snap_c.reserved_children, 0);
+        assert!(snap_c.pid_in_pending || snap_c.in_flight_reaps == 1);
+        assert!(Path::new(&format!("/proc/{pc}")).exists());
         REAP_KILL_FAULT_PID.store(0, Ordering::Release);
         wait_reaper_idle(Duration::from_secs(5));
-        assert_eq!(pending_reaps_len(), 0);
+        let snap_end = reaper_snapshot_for(None);
+        assert_eq!(snap_end.pending_reaps, 0);
+        assert_eq!(snap_end.in_flight_reaps, 0);
+        assert_eq!(snap_end.outstanding_children(), 0);
+        assert!(snap_end.is_stopped);
         assert!(!Path::new(&format!("/proc/{pc}")).exists());
     }
 
@@ -4461,14 +4561,19 @@ mod tests {
             started.elapsed() < Duration::from_millis(50),
             "join_worker_bounded must not extend deadline"
         );
-        assert!(
-            pending_joins_len() >= 1,
-            "unfinished handle must be parked in pending_joins"
+        let snap = reaper_snapshot_for(None);
+        assert_eq!(
+            snap.pending_joins + snap.in_flight_joins,
+            1,
+            "unfinished handle must be tracked across pending_joins/in_flight_joins"
         );
 
         wait_reaper_idle(Duration::from_secs(5));
-        assert_eq!(pending_joins_len(), 0);
-        assert_eq!(joined_workers_count(), before + 1);
+        let snap_end = reaper_snapshot_for(None);
+        assert_eq!(snap_end.pending_joins, 0);
+        assert_eq!(snap_end.in_flight_joins, 0);
+        assert_eq!(snap_end.joined_workers, before + 1);
+        assert!(snap_end.is_stopped);
     }
 
     #[test]
@@ -4492,7 +4597,7 @@ mod tests {
         let baseline = conversion_workers_in_flight();
         PAUSE_BEFORE_WAIT_MS.store(90, Ordering::Release);
         let res = run_conversion(
-            controlled("printf 'ok' >&2; exit 0"),
+            controlled("cat >/dev/null; printf 'ok' >&2; exit 0"),
             b"{}",
             Instant::now() + Duration::from_millis(50),
         );
@@ -4747,33 +4852,47 @@ mod tests {
         park_worker_join(finished_worker);
 
         let peer_bound = Instant::now() + Duration::from_secs(2);
-        while Path::new(&format!("/proc/{pb}")).exists()
-            || pending_joins_len() > 0
-            || joined_workers_count() < before_joins + 1
-        {
+        let snap_mid = loop {
+            let snap = reaper_snapshot_for(Some(pa));
+            if !Path::new(&format!("/proc/{pb}")).exists()
+                && snap.pending_joins == 0
+                && snap.in_flight_joins == 0
+                && snap.joined_workers > before_joins
+            {
+                break snap;
+            }
             assert!(
                 Instant::now() < peer_bound,
-                "delayed child A blocked peer B or worker join: b_exists={}, joins={}, joined={}",
+                "delayed child A blocked peer B or worker join: b_exists={}, joins={}, in_flight_joins={}, joined={}",
                 Path::new(&format!("/proc/{pb}")).exists(),
-                pending_joins_len(),
-                joined_workers_count()
+                snap.pending_joins,
+                snap.in_flight_joins,
+                snap.joined_workers
             );
             thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(pending_reaps_len(), 1);
-        assert_eq!(pending_joins_len(), 0);
-        assert_eq!(joined_workers_count(), before_joins + 1);
+        };
+        assert_eq!(snap_mid.managed_reaps(), 1);
+        assert_eq!(snap_mid.reserved_children, 0);
+        assert!(snap_mid.pid_in_pending || snap_mid.in_flight_reaps == 1);
+        assert!(Path::new(&format!("/proc/{pa}")).exists());
+        assert!(!Path::new(&format!("/proc/{pb}")).exists());
+        assert_eq!(snap_mid.pending_joins, 0);
+        assert_eq!(snap_mid.in_flight_joins, 0);
+        assert_eq!(snap_mid.joined_workers, before_joins + 1);
 
         // Clear stuck condition on A with ZERO new traffic -> automatic reap and zero residue.
         REAP_STUCK_PID.store(0, Ordering::Release);
         wait_reaper_idle(Duration::from_secs(5));
+        let snap_end = reaper_snapshot_for(None);
         assert!(!Path::new(&format!("/proc/{pa}")).exists());
-        assert_eq!(pending_reaps_len(), 0);
-        assert_eq!(pending_joins_len(), 0);
-        assert_eq!(outstanding_children_count(), 0);
-        assert_eq!(active_conversions_count(), 0);
+        assert_eq!(snap_end.pending_reaps, 0);
+        assert_eq!(snap_end.in_flight_reaps, 0);
+        assert_eq!(snap_end.pending_joins, 0);
+        assert_eq!(snap_end.in_flight_joins, 0);
+        assert_eq!(snap_end.outstanding_children(), 0);
+        assert_eq!(snap_end.active_conversions, 0);
         assert_eq!(conversion_workers_in_flight(), baseline);
-        assert!(reaper_is_stopped());
+        assert!(snap_end.is_stopped);
         println!(
             "ROUND9_NONBLOCKING_REAP ok schedule={schedule:?} pending=0 joins=0 outstanding=0 in_flight={} stopped=true",
             conversion_workers_in_flight()
