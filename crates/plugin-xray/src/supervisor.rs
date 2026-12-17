@@ -1118,6 +1118,8 @@ static REAP_STUCK_PID: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAP_STUCK_POLLS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAP_AFTER_SUCCESS_PID: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAPER_EXIT_PAUSE_MS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static PAUSE_BEFORE_WAIT_MS: AtomicUsize = AtomicUsize::new(0);
@@ -1129,6 +1131,8 @@ type ReaperTestHook = OnceLock<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 static REAPER_BEFORE_SPAWN_HOOK: ReaperTestHook = OnceLock::new();
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAPER_IN_POLL_HOOK: ReaperTestHook = OnceLock::new();
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAPER_AFTER_REAP_HOOK: ReaperTestHook = OnceLock::new();
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn set_reaper_before_spawn_hook<F>(hook: F)
@@ -1158,6 +1162,22 @@ where
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn clear_reaper_in_poll_hook() {
     if let Some(cell) = REAPER_IN_POLL_HOOK.get() {
+        *cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn set_reaper_after_reap_hook<F>(hook: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let cell = REAPER_AFTER_REAP_HOOK.get_or_init(|| Mutex::new(None));
+    *cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn clear_reaper_after_reap_hook() {
+    if let Some(cell) = REAPER_AFTER_REAP_HOOK.get() {
         *cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
@@ -1203,7 +1223,24 @@ fn reaper_try_wait_child(child: &mut Child) -> std::io::Result<Option<std::proce
             return Ok(None);
         }
     }
-    child.try_wait()
+    let result = child.try_wait();
+    #[cfg(test)]
+    if matches!(result, Ok(Some(_))) {
+        let after_pid = REAP_AFTER_SUCCESS_PID.load(Ordering::Acquire);
+        if after_pid != 0 && after_pid == child.id() {
+            REAP_AFTER_SUCCESS_PID.store(0, Ordering::Release);
+            if let Some(cell) = REAPER_AFTER_REAP_HOOK.get() {
+                let hook = cell
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+        }
+    }
+    result
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1689,6 +1726,133 @@ fn reaper_snapshot_for(target_pid: Option<u32>) -> ReaperSnapshot {
         joined_workers: state.joined_workers,
         is_stopped: state.status == ReaperStatus::Stopped,
         pid_in_pending,
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+struct BoundedPauseGate {
+    state: Mutex<(bool, bool)>,
+    cvar: Condvar,
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl BoundedPauseGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn enter_and_wait(&self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.0 = true;
+        self.cvar.notify_all();
+        while !guard.1 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+        true
+    }
+
+    fn wait_entered(&self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !guard.0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.1 = true;
+        self.cvar.notify_all();
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+struct GateReleaseGuard(std::sync::Arc<BoundedPauseGate>);
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl Drop for GateReleaseGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn wait_for_peer_reaped_and_target_sole_managed(
+    target_pid: u32,
+    peer_pid: u32,
+    expected_joined_workers: Option<usize>,
+    bound: Duration,
+) -> ReaperSnapshot {
+    let deadline = Instant::now() + bound;
+    loop {
+        let peer_gone = !Path::new(&format!("/proc/{peer_pid}")).exists();
+        if peer_gone {
+            let snap = reaper_snapshot_for(Some(target_pid));
+            let target_alive = Path::new(&format!("/proc/{target_pid}")).exists();
+            let join_ok = match expected_joined_workers {
+                Some(expected) => {
+                    snap.pending_joins == 0
+                        && snap.in_flight_joins == 0
+                        && snap.joined_workers == expected
+                }
+                None => true,
+            };
+            if target_alive
+                && snap.managed_reaps() == 1
+                && snap.reserved_children == 0
+                && (snap.pid_in_pending || snap.in_flight_reaps == 1)
+                && join_ok
+            {
+                return snap;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "peer {peer_pid} exited but target {target_pid} did not converge to sole managed within {bound:?}: target_alive={target_alive}, pending={}, in_flight={}, reserved={}, pid_in_pending={}, pending_joins={}, in_flight_joins={}, joined_workers={}",
+                    snap.pending_reaps,
+                    snap.in_flight_reaps,
+                    snap.reserved_children,
+                    snap.pid_in_pending,
+                    snap.pending_joins,
+                    snap.in_flight_joins,
+                    snap.joined_workers
+                );
+            }
+        } else if Instant::now() >= deadline {
+            panic!(
+                "peer {peer_pid} did not exit within {bound:?} while target {target_pid} was faulted"
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -4362,7 +4526,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn reaper_recovers_after_wait_and_kill_faults_without_new_traffic_and_without_blocking_peers() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::Arc;
 
         struct Cleanup;
         impl Drop for Cleanup {
@@ -4397,40 +4561,34 @@ mod tests {
         ));
         REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
 
-        // Peer B is reaped even while A is still faulted!
-        let peer_bound = Instant::now() + Duration::from_secs(2);
-        while Path::new(&format!("/proc/{pb}")).exists() {
-            assert!(
-                Instant::now() < peer_bound,
-                "peer B was blocked by faulted A"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        let snap_a = reaper_snapshot_for(Some(pa));
+        // Peer B is reaped and reaper finishes accounting for B even while A is still faulted!
+        let snap_a =
+            wait_for_peer_reaped_and_target_sole_managed(pa, pb, None, Duration::from_secs(2));
         assert_eq!(snap_a.managed_reaps(), 1);
         assert_eq!(snap_a.reserved_children, 0);
         assert!(snap_a.pid_in_pending || snap_a.in_flight_reaps == 1);
         assert!(Path::new(&format!("/proc/{pa}")).exists());
+        assert!(!Path::new(&format!("/proc/{pb}")).exists());
 
-        // Deterministic in-poll window verification: A is managed even when
-        // popped from `pending` (pending_reaps == 0, in_flight_reaps == 1).
-        let entered_poll = Arc::new(Barrier::new(2));
-        let release_poll = Arc::new(Barrier::new(2));
-        let entered_poll_hook = Arc::clone(&entered_poll);
-        let release_poll_hook = Arc::clone(&release_poll);
+        // Deterministic in-poll window verification with bounded, unwind-safe gate:
+        // A is managed even when popped from `pending` (pending_reaps == 0, in_flight_reaps == 1).
+        let poll_gate = Arc::new(BoundedPauseGate::new());
+        let _poll_release = GateReleaseGuard(Arc::clone(&poll_gate));
+        let hook_gate = Arc::clone(&poll_gate);
         set_reaper_in_poll_hook(move || {
-            entered_poll_hook.wait();
-            release_poll_hook.wait();
+            let _ = hook_gate.enter_and_wait(Duration::from_secs(2));
         });
-        entered_poll.wait();
+        let entered = poll_gate.wait_entered(Duration::from_secs(2));
         let snap_in_poll = reaper_snapshot_for(Some(pa));
+        let pa_alive = Path::new(&format!("/proc/{pa}")).exists();
+        poll_gate.release();
+        assert!(entered, "reaper did not enter in-poll hook within bound");
         assert_eq!(snap_in_poll.pending_reaps, 0);
         assert_eq!(snap_in_poll.in_flight_reaps, 1);
         assert_eq!(snap_in_poll.managed_reaps(), 1);
         assert_eq!(snap_in_poll.reserved_children, 0);
         assert_eq!(snap_in_poll.outstanding_children(), 1);
-        assert!(Path::new(&format!("/proc/{pa}")).exists());
-        release_poll.wait();
+        assert!(pa_alive);
 
         // Clear fault on A with ZERO new traffic -> A is automatically reaped.
         REAP_WAIT_FAULT_PID.store(0, Ordering::Release);
@@ -4548,20 +4706,40 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn join_worker_bounded_tracks_and_joins_unfinished_handle_after_deadline() {
+        use std::sync::Arc;
+
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                wait_reaper_idle(Duration::from_secs(5));
+            }
+        }
+
         let _lock = conversion_test_lock();
+        let _cleanup = Cleanup;
         wait_reaper_idle(Duration::from_secs(5));
 
         let before = joined_workers_count();
-        let handle = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(60));
+        let worker_gate = Arc::new(BoundedPauseGate::new());
+        let _worker_release = GateReleaseGuard(Arc::clone(&worker_gate));
+        let worker_hook = Arc::clone(&worker_gate);
+        let handle = thread::spawn(move || {
+            let _ = worker_hook.enter_and_wait(Duration::from_secs(2));
         });
+        assert!(
+            worker_gate.wait_entered(Duration::from_secs(2)),
+            "worker thread did not enter gate"
+        );
         let started = Instant::now();
         join_worker_bounded(handle, Instant::now() + Duration::from_millis(5));
+        let elapsed = started.elapsed();
+        let snap = reaper_snapshot_for(None);
+        worker_gate.release();
+
         assert!(
-            started.elapsed() < Duration::from_millis(50),
+            elapsed < Duration::from_millis(50),
             "join_worker_bounded must not extend deadline"
         );
-        let snap = reaper_snapshot_for(None);
         assert_eq!(
             snap.pending_joins + snap.in_flight_joins,
             1,
@@ -4851,26 +5029,12 @@ mod tests {
         }
         park_worker_join(finished_worker);
 
-        let peer_bound = Instant::now() + Duration::from_secs(2);
-        let snap_mid = loop {
-            let snap = reaper_snapshot_for(Some(pa));
-            if !Path::new(&format!("/proc/{pb}")).exists()
-                && snap.pending_joins == 0
-                && snap.in_flight_joins == 0
-                && snap.joined_workers > before_joins
-            {
-                break snap;
-            }
-            assert!(
-                Instant::now() < peer_bound,
-                "delayed child A blocked peer B or worker join: b_exists={}, joins={}, in_flight_joins={}, joined={}",
-                Path::new(&format!("/proc/{pb}")).exists(),
-                snap.pending_joins,
-                snap.in_flight_joins,
-                snap.joined_workers
-            );
-            thread::sleep(Duration::from_millis(10));
-        };
+        let snap_mid = wait_for_peer_reaped_and_target_sole_managed(
+            pa,
+            pb,
+            Some(before_joins + 1),
+            Duration::from_secs(2),
+        );
         assert_eq!(snap_mid.managed_reaps(), 1);
         assert_eq!(snap_mid.reserved_children, 0);
         assert!(snap_mid.pid_in_pending || snap_mid.in_flight_reaps == 1);
@@ -5031,13 +5195,11 @@ mod tests {
 
         // 3c. With 63 dummies + 1 real child currently in_flight_reaps == 1, capacity is still 64
         //     and a new ConversionReaperGuard::acquire is refused until the in-flight reap finishes.
-        let in_poll = Arc::new(Barrier::new(2));
-        let release_poll = Arc::new(Barrier::new(2));
-        let in_poll_hook = Arc::clone(&in_poll);
-        let release_poll_hook = Arc::clone(&release_poll);
+        let poll_gate = Arc::new(BoundedPauseGate::new());
+        let _poll_release = GateReleaseGuard(Arc::clone(&poll_gate));
+        let hook_gate = Arc::clone(&poll_gate);
         set_reaper_in_poll_hook(move || {
-            in_poll_hook.wait();
-            release_poll_hook.wait();
+            let _ = hook_gate.enter_and_wait(Duration::from_secs(2));
         });
 
         let real_c = direct_sleeper(60).spawn().expect("real_c spawns");
@@ -5047,18 +5209,20 @@ mod tests {
             reap(real_c, Instant::now() - Duration::from_millis(1)),
             Err(CoreError::Unavailable)
         ));
-        in_poll.wait();
-        assert_eq!(in_flight_reaps_count(), 1);
-        assert_eq!(outstanding_children_count(), MAX_PENDING_REAPS);
+        let entered = poll_gate.wait_entered(Duration::from_secs(2));
+        let in_flight = in_flight_reaps_count();
+        let outstanding = outstanding_children_count();
+        let acquire_res =
+            ConversionReaperGuard::acquire(Instant::now() + Duration::from_millis(50));
+        REAP_KILL_FAULT.store(false, Ordering::Release);
+        poll_gate.release();
+        assert!(entered, "reaper did not enter in-poll hook within bound");
+        assert_eq!(in_flight, 1);
+        assert_eq!(outstanding, MAX_PENDING_REAPS);
         assert!(
-            matches!(
-                ConversionReaperGuard::acquire(Instant::now() + Duration::from_millis(50)),
-                Err(CoreError::Unavailable)
-            ),
+            matches!(acquire_res, Err(CoreError::Unavailable)),
             "in-flight reap must count toward MAX_PENDING_REAPS"
         );
-        REAP_KILL_FAULT.store(false, Ordering::Release);
-        release_poll.wait();
 
         let reaped_bound = Instant::now() + Duration::from_secs(5);
         while Path::new(&format!("/proc/{real_pid}")).exists()
@@ -5101,6 +5265,206 @@ mod tests {
         println!(
             "ROUND9_CAPACITY_CAP ok cap={MAX_PENDING_REAPS} pending=0 joins=0 outstanding=0 in_flight={} stopped=true",
             conversion_workers_in_flight()
+        );
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn reaper_sync_waits_for_post_reap_accounting_without_false_failure_or_deadlock() {
+        use std::sync::Arc;
+
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                clear_reaper_after_reap_hook();
+                REAP_AFTER_SUCCESS_PID.store(0, Ordering::Release);
+                REAP_WAIT_FAULT_PID.store(0, Ordering::Release);
+                REAP_STUCK_PID.store(0, Ordering::Release);
+                REAP_STUCK_POLLS.store(0, Ordering::Release);
+                REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+                wait_reaper_idle(Duration::from_secs(5));
+            }
+        }
+
+        let _lock = conversion_test_lock();
+        let _cleanup = Cleanup;
+        wait_reaper_idle(Duration::from_secs(5));
+        let baseline = conversion_workers_in_flight();
+
+        // Case 1: Faulted A + peer B paused post-try_wait (after /proc/{pb} vanishes, before
+        //         re-locking to decrement in_flight_reaps). wait_for_peer_reaped_and_target_sole_managed
+        //         must wait instead of failing on managed_reaps() == 2, then converge to 1.
+        let ca = direct_sleeper(60).spawn().expect("ca spawns");
+        let pa = ca.id();
+        let cb = controlled("sleep 0.04; exit 0").spawn().expect("cb spawns");
+        let pb = cb.id();
+
+        let g1 = Arc::new(BoundedPauseGate::new());
+        let _r1 = GateReleaseGuard(Arc::clone(&g1));
+        let h1 = Arc::clone(&g1);
+        REAP_AFTER_SUCCESS_PID.store(pb, Ordering::Release);
+        set_reaper_after_reap_hook(move || {
+            let _ = h1.enter_and_wait(Duration::from_secs(2));
+        });
+
+        REAP_WAIT_FAULT_PID.store(pa, Ordering::Release);
+        REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
+        assert!(matches!(
+            reap(ca, Instant::now() - Duration::from_millis(1)),
+            Err(CoreError::Unavailable)
+        ));
+        assert!(matches!(
+            reap(cb, Instant::now() - Duration::from_millis(1)),
+            Err(CoreError::Unavailable)
+        ));
+        REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+
+        let entered1 = g1.wait_entered(Duration::from_secs(2));
+        let pb_gone1 = !Path::new(&format!("/proc/{pb}")).exists();
+        let mid1 = reaper_snapshot_for(Some(pa));
+        let conv1 = thread::spawn(move || {
+            wait_for_peer_reaped_and_target_sole_managed(pa, pb, None, Duration::from_secs(2))
+        });
+        thread::sleep(Duration::from_millis(25));
+        let still_waiting1 = !conv1.is_finished();
+        g1.release();
+        let snap_after1 = conv1.join().expect("wait helper 1 panicked");
+
+        assert!(entered1, "case 1 post-reap hook was not reached");
+        assert!(pb_gone1, "case 1 peer /proc/{pb} should already be gone");
+        assert_eq!(mid1.pending_reaps, 1);
+        assert_eq!(mid1.in_flight_reaps, 1);
+        assert_eq!(mid1.managed_reaps(), 2);
+        assert!(mid1.pid_in_pending);
+        assert!(
+            still_waiting1,
+            "case 1 wait helper returned while B still in flight"
+        );
+        assert_eq!(snap_after1.managed_reaps(), 1);
+        assert_eq!(snap_after1.reserved_children, 0);
+
+        REAP_WAIT_FAULT_PID.store(0, Ordering::Release);
+        wait_reaper_idle(Duration::from_secs(5));
+        let end1 = reaper_snapshot_for(None);
+        assert!(!Path::new(&format!("/proc/{pa}")).exists());
+        assert_eq!(end1.pending_reaps, 0);
+        assert_eq!(end1.in_flight_reaps, 0);
+        assert!(end1.is_stopped);
+
+        // Case 2: Stuck A + completed worker join + peer B paused post-try_wait.
+        let ca2 = direct_sleeper(60).spawn().expect("ca2 spawns");
+        let pa2 = ca2.id();
+        REAP_STUCK_PID.store(pa2, Ordering::Release);
+        REAP_STUCK_POLLS.store(0, Ordering::Release);
+        REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
+        assert!(matches!(
+            reap(ca2, Instant::now() - Duration::from_millis(1)),
+            Err(CoreError::Unavailable)
+        ));
+        REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+        let poll_bound = Instant::now() + Duration::from_secs(2);
+        while REAP_STUCK_POLLS.load(Ordering::Acquire) < 1 {
+            assert!(Instant::now() < poll_bound, "reaper did not poll stuck A2");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let before_joins = joined_workers_count();
+        let finished_worker = thread::spawn(|| {});
+        while !finished_worker.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        park_worker_join(finished_worker);
+        let join_bound = Instant::now() + Duration::from_secs(2);
+        while {
+            let s = reaper_snapshot_for(Some(pa2));
+            !(s.pending_joins == 0
+                && s.in_flight_joins == 0
+                && s.joined_workers == before_joins + 1)
+        } {
+            assert!(Instant::now() < join_bound, "worker join did not complete");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let cb2 = controlled("sleep 0.04; exit 0")
+            .spawn()
+            .expect("cb2 spawns");
+        let pb2 = cb2.id();
+        let g2 = Arc::new(BoundedPauseGate::new());
+        let _r2 = GateReleaseGuard(Arc::clone(&g2));
+        let h2 = Arc::clone(&g2);
+        REAP_AFTER_SUCCESS_PID.store(pb2, Ordering::Release);
+        set_reaper_after_reap_hook(move || {
+            let _ = h2.enter_and_wait(Duration::from_secs(2));
+        });
+        REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
+        assert!(matches!(
+            reap(cb2, Instant::now() - Duration::from_millis(1)),
+            Err(CoreError::Unavailable)
+        ));
+        REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+
+        let entered2 = g2.wait_entered(Duration::from_secs(2));
+        let pb_gone2 = !Path::new(&format!("/proc/{pb2}")).exists();
+        let mid2 = reaper_snapshot_for(Some(pa2));
+        let conv2 = thread::spawn(move || {
+            wait_for_peer_reaped_and_target_sole_managed(
+                pa2,
+                pb2,
+                Some(before_joins + 1),
+                Duration::from_secs(2),
+            )
+        });
+        thread::sleep(Duration::from_millis(25));
+        let still_waiting2 = !conv2.is_finished();
+        g2.release();
+        let snap_after2 = conv2.join().expect("wait helper 2 panicked");
+
+        assert!(entered2, "case 2 post-reap hook was not reached");
+        assert!(pb_gone2, "case 2 peer /proc/{pb2} should already be gone");
+        assert_eq!(mid2.pending_reaps, 1);
+        assert_eq!(mid2.in_flight_reaps, 1);
+        assert_eq!(mid2.managed_reaps(), 2);
+        assert_eq!(mid2.joined_workers, before_joins + 1);
+        assert!(
+            still_waiting2,
+            "case 2 wait helper returned while B2 still in flight"
+        );
+        assert_eq!(snap_after2.managed_reaps(), 1);
+        assert_eq!(snap_after2.joined_workers, before_joins + 1);
+
+        REAP_STUCK_PID.store(0, Ordering::Release);
+        wait_reaper_idle(Duration::from_secs(5));
+        let end2 = reaper_snapshot_for(None);
+        assert!(!Path::new(&format!("/proc/{pa2}")).exists());
+        assert_eq!(end2.pending_reaps, 0);
+        assert_eq!(end2.in_flight_reaps, 0);
+        assert_eq!(end2.pending_joins, 0);
+        assert_eq!(end2.in_flight_joins, 0);
+        assert_eq!(end2.outstanding_children(), 0);
+        assert_eq!(conversion_workers_in_flight(), baseline);
+        assert!(end2.is_stopped);
+
+        // Case 3: BoundedPauseGate timeout & GateReleaseGuard unwind-drop non-deadlock.
+        let g_to = Arc::new(BoundedPauseGate::new());
+        let g_to_worker = Arc::clone(&g_to);
+        let t_to = Instant::now();
+        let h_to = thread::spawn(move || g_to_worker.enter_and_wait(Duration::from_millis(30)));
+        assert!(g_to.wait_entered(Duration::from_secs(1)));
+        assert!(!h_to.join().expect("timeout thread panicked"));
+        assert!(t_to.elapsed() < Duration::from_millis(500));
+
+        let g_drop = Arc::new(BoundedPauseGate::new());
+        let guard_drop = GateReleaseGuard(Arc::clone(&g_drop));
+        let g_drop_worker = Arc::clone(&g_drop);
+        let t_drop = Instant::now();
+        let h_drop = thread::spawn(move || g_drop_worker.enter_and_wait(Duration::from_secs(10)));
+        assert!(g_drop.wait_entered(Duration::from_secs(1)));
+        drop(guard_drop);
+        assert!(h_drop.join().expect("unwind guard thread panicked"));
+        assert!(t_drop.elapsed() < Duration::from_millis(500));
+
+        println!(
+            "ROUND11_REAP_SYNC ok case1_mid=2->1 case2_mid=2->1 timeout_unblocked=true unwind_released=true pending=0 in_flight=0 joins=0 stopped=true"
         );
     }
 }
