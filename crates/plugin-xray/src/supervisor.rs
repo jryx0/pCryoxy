@@ -14,9 +14,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::sync::Mutex;
+use std::collections::VecDeque;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+use std::sync::atomic::AtomicU32;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use plugin_sdk::error::CoreError;
 use serde_json::Value;
@@ -764,6 +768,29 @@ fn drain_capped<R: Read>(mut source: R) -> (crate::SecretBuf, ReadOutcome) {
     (output, outcome)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn parse_product_within_deadline(
+    product: Zeroizing<Vec<u8>>,
+    deadline: Instant,
+) -> Result<(Zeroizing<Vec<u8>>, crate::rpc::ConvertedConfig), CoreError> {
+    if Instant::now() >= deadline {
+        return Err(CoreError::Unavailable);
+    }
+    let converted =
+        crate::rpc::ConvertedConfig::parse(&product).map_err(|_| CoreError::InvalidConfig)?;
+    #[cfg(test)]
+    {
+        let ms = PAUSE_AFTER_PARSE_MS.swap(0, Ordering::AcqRel);
+        if ms > 0 {
+            thread::sleep(Duration::from_millis(ms as u64));
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(CoreError::Unavailable);
+    }
+    Ok((product, converted))
+}
+
 /// Single-pass Linux conversion: runs the verified child, parses the
 /// protobuf once, and returns both bytes and parsed structure without
 /// mutating any global capability state (G 2026-12-16 §08: remove
@@ -779,11 +806,12 @@ pub(crate) fn convert_parsed(
         return Err(CoreError::Unavailable);
     }
     let mut command = core.command(&["convert", "pb", "-o", "/proc/self/fd/2", "stdin:"])?;
+    if Instant::now() >= deadline {
+        return Err(CoreError::Unavailable);
+    }
     command.stderr(Stdio::piped());
     let product = run_conversion(command, json, deadline)?;
-    let converted =
-        crate::rpc::ConvertedConfig::parse(&product).map_err(|_| CoreError::InvalidConfig)?;
-    Ok((product, converted))
+    parse_product_within_deadline(product, deadline)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1000,25 +1028,84 @@ fn read_pipe_bounded(
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-static PENDING_REAPS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+const MAX_PENDING_REAPS: usize = 64;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-static REAPER_ACTIVE: AtomicBool = AtomicBool::new(false);
+struct PendingReap {
+    child: Child,
+    attempts: u32,
+    next_retry: Instant,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct PendingJoin {
+    handle: thread::JoinHandle<()>,
+    next_retry: Instant,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct ReaperState {
+    pending: VecDeque<PendingReap>,
+    pending_joins: VecDeque<PendingJoin>,
+    active_conversions: usize,
+    reaper_running: bool,
+    joined_workers: usize,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static REAPER: OnceLock<(Mutex<ReaperState>, Condvar)> = OnceLock::new();
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn reaper_sync() -> &'static (Mutex<ReaperState>, Condvar) {
+    REAPER.get_or_init(|| {
+        (
+            Mutex::new(ReaperState {
+                pending: VecDeque::new(),
+                pending_joins: VecDeque::new(),
+                active_conversions: 0,
+                reaper_running: false,
+                joined_workers: 0,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn reaper_backoff(attempts: u32) -> Duration {
+    Duration::from_millis(10 * (1u64 << attempts.min(4))).min(Duration::from_millis(250))
+}
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAP_KILL_FAULT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAP_KILL_FAULT_PID: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAP_TRY_WAIT_FAULT: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAPER_SPAWN_FAULT: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAP_WAIT_FAULT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAP_WAIT_FAULT_PID: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAPER_EXIT_PAUSE_MS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static PAUSE_BEFORE_WAIT_MS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static PAUSE_AFTER_PARSE_MS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn kill_child(child: &mut Child) -> std::io::Result<()> {
     #[cfg(test)]
-    if REAP_KILL_FAULT.load(Ordering::Acquire) {
-        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    {
+        if REAP_KILL_FAULT.load(Ordering::Acquire) {
+            return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        }
+        let fault_pid = REAP_KILL_FAULT_PID.load(Ordering::Acquire);
+        if fault_pid != 0 && fault_pid == child.id() {
+            return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        }
     }
     child.kill()
 }
@@ -1035,8 +1122,14 @@ fn try_wait_child(child: &mut Child) -> std::io::Result<Option<std::process::Exi
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn wait_child(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(test)]
-    if REAP_WAIT_FAULT.load(Ordering::Acquire) {
-        return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+    {
+        if REAP_WAIT_FAULT.load(Ordering::Acquire) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+        }
+        let fault_pid = REAP_WAIT_FAULT_PID.load(Ordering::Acquire);
+        if fault_pid != 0 && fault_pid == child.id() {
+            return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+        }
     }
     child.wait()
 }
@@ -1056,122 +1149,292 @@ where
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn ensure_reaper_running() {
-    if REAPER_ACTIVE
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
+struct ConversionReaperGuard;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ConversionReaperGuard {
+    fn acquire() -> Result<Self, CoreError> {
+        let (mutex, cvar) = reaper_sync();
+        let mut state = mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pending.len() >= MAX_PENDING_REAPS {
+            return Err(CoreError::Unavailable);
+        }
+        state.active_conversions += 1;
+        let need_spawn = if !state.reaper_running {
+            state.reaper_running = true;
+            true
+        } else {
+            false
+        };
+        drop(state);
+
+        if need_spawn && spawn_reaper_thread(reaper_loop).is_err() {
+            let mut state = mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.active_conversions -= 1;
+            state.reaper_running = false;
+            cvar.notify_all();
+            return Err(CoreError::Unavailable);
+        }
+        Ok(Self)
     }
-    if spawn_reaper_thread(reaper_loop).is_err() {
-        REAPER_ACTIVE.store(false, Ordering::Release);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for ConversionReaperGuard {
+    fn drop(&mut self) {
+        let (mutex, cvar) = reaper_sync();
+        let mut state = mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active_conversions = state.active_conversions.saturating_sub(1);
+        cvar.notify_all();
     }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn park_for_reap(child: Child) {
-    {
-        let mut pending = PENDING_REAPS
+    let (mutex, cvar) = reaper_sync();
+    let mut state = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.pending.push_back(PendingReap {
+        child,
+        attempts: 0,
+        next_retry: Instant::now(),
+    });
+    let need_spawn = if !state.reaper_running {
+        state.reaper_running = true;
+        true
+    } else {
+        false
+    };
+    cvar.notify_all();
+    drop(state);
+
+    if need_spawn && spawn_reaper_thread(reaper_loop).is_err() {
+        let mut state = mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.push(child);
+        state.reaper_running = false;
+        cvar.notify_all();
     }
-    ensure_reaper_running();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn park_worker_join(handle: thread::JoinHandle<()>) {
+    let (mutex, cvar) = reaper_sync();
+    let mut state = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.pending_joins.push_back(PendingJoin {
+        handle,
+        next_retry: Instant::now(),
+    });
+    let need_spawn = if !state.reaper_running {
+        state.reaper_running = true;
+        true
+    } else {
+        false
+    };
+    cvar.notify_all();
+    drop(state);
+
+    if need_spawn && spawn_reaper_thread(reaper_loop).is_err() {
+        let mut state = mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.reaper_running = false;
+        cvar.notify_all();
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn reaper_loop() {
-    struct ActiveGuard;
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            REAPER_ACTIVE.store(false, Ordering::Release);
-        }
-    }
-    let _guard = ActiveGuard;
+    let (mutex, cvar) = reaper_sync();
+    let mut state = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     loop {
-        let next = {
-            let mut pending = PENDING_REAPS
+        let now = Instant::now();
+
+        // 1. Sweep finished worker handles whose retry time is due.
+        if let Some(idx) = state
+            .pending_joins
+            .iter()
+            .position(|entry| entry.next_retry <= now)
+        {
+            let mut entry = state.pending_joins.remove(idx).expect("index valid");
+            if entry.handle.is_finished() {
+                drop(state);
+                let _ = entry.handle.join();
+                state = mutex
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.joined_workers += 1;
+            } else {
+                entry.next_retry = Instant::now() + Duration::from_millis(10);
+                state.pending_joins.push_back(entry);
+            }
+            continue;
+        }
+
+        // 2. Pop the first pending child whose retry time is due.
+        if let Some(idx) = state
+            .pending
+            .iter()
+            .position(|entry| entry.next_retry <= now)
+        {
+            let mut entry = state.pending.remove(idx).expect("index valid");
+            drop(state);
+
+            let kill_ok = match kill_child(&mut entry.child) {
+                Ok(()) => true,
+                Err(err) if err.raw_os_error() == Some(libc::ESRCH) => true,
+                Err(_) => false,
+            };
+            let reaped = if kill_ok {
+                match wait_child(&mut entry.child) {
+                    Ok(_) => true,
+                    Err(err) if err.raw_os_error() == Some(libc::ECHILD) => true,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+
+            state = mutex
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            pending.pop()
-        };
-        let Some(mut child) = next else {
-            break;
-        };
-        match kill_child(&mut child) {
-            Ok(()) => {}
-            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(_) => {
-                let mut pending = PENDING_REAPS
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                pending.push(child);
-                break;
+            if !reaped {
+                entry.attempts = entry.attempts.saturating_add(1);
+                entry.next_retry = Instant::now() + reaper_backoff(entry.attempts);
+                state.pending.push_back(entry);
             }
+            continue;
         }
-        match wait_child(&mut child) {
-            Ok(_) => {}
-            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
-            Err(_) => {
-                let mut pending = PENDING_REAPS
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                pending.push(child);
-                break;
-            }
-        }
-    }
-}
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn drain_pending_reaps() {
-    let batch = {
-        let mut pending = PENDING_REAPS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if pending.is_empty() {
+        // 3. Atomic exit check or timed condvar wait.
+        if state.pending.is_empty()
+            && state.pending_joins.is_empty()
+            && state.active_conversions == 0
+        {
+            #[cfg(test)]
+            {
+                let pause_ms = REAPER_EXIT_PAUSE_MS.swap(0, Ordering::AcqRel);
+                if pause_ms > 0 {
+                    drop(state);
+                    thread::sleep(Duration::from_millis(pause_ms as u64));
+                    state = mutex
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
+            }
+            state.reaper_running = false;
+            cvar.notify_all();
             return;
         }
-        std::mem::take(&mut *pending)
-    };
-    let mut still_pending = Vec::new();
-    for mut child in batch {
-        match kill_child(&mut child) {
-            Ok(()) => {}
-            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(_) => {
-                still_pending.push(child);
-                continue;
+
+        let earliest = state
+            .pending
+            .iter()
+            .map(|e| e.next_retry)
+            .chain(state.pending_joins.iter().map(|e| e.next_retry))
+            .min();
+        match earliest {
+            Some(at) => {
+                let wait_dur = at.saturating_duration_since(Instant::now());
+                if !wait_dur.is_zero() {
+                    let (guard, _) = cvar
+                        .wait_timeout(state, wait_dur)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = guard;
+                }
+            }
+            None => {
+                state = cvar
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         }
-        match try_wait_child(&mut child) {
-            Ok(Some(_)) => {}
-            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
-            Ok(None) | Err(_) => still_pending.push(child),
-        }
-    }
-    if !still_pending.is_empty() {
-        let mut pending = PENDING_REAPS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.extend(still_pending);
-        drop(pending);
-        ensure_reaper_running();
     }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn pending_reaps_len() -> usize {
-    PENDING_REAPS
+    let (mutex, _) = reaper_sync();
+    mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pending
         .len()
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn pending_joins_len() -> usize {
+    let (mutex, _) = reaper_sync();
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pending_joins
+        .len()
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn reaper_is_running() -> bool {
+    let (mutex, _) = reaper_sync();
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .reaper_running
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn joined_workers_count() -> usize {
+    let (mutex, _) = reaper_sync();
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .joined_workers
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn wait_reaper_idle(bound: Duration) {
+    let (mutex, cvar) = reaper_sync();
+    let deadline = Instant::now() + bound;
+    let mut state = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while state.reaper_running
+        || !state.pending.is_empty()
+        || !state.pending_joins.is_empty()
+        || state.active_conversions > 0
+    {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            panic!(
+                "reaper did not become idle: running={}, pending={}, joins={}, active={}",
+                state.reaper_running,
+                state.pending.len(),
+                state.pending_joins.len(),
+                state.active_conversions
+            );
+        }
+        let (guard, _) = cvar
+            .wait_timeout(state, rem)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = guard;
+    }
+}
+
 /// Kill and reap `child` within `deadline`. Every non-confirmed path
-/// transfers ownership of `Child` into `PENDING_REAPS` (never dropping
-/// an unreaped `Child`) and returns `Err(CoreError::Unavailable)`
+/// transfers ownership of `Child` into `ReaperState::pending` (never
+/// dropping an unreaped `Child`) and returns `Err(CoreError::Unavailable)`
 /// without extending `deadline`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn reap(mut child: Child, deadline: Instant) -> Result<(), CoreError> {
@@ -1215,7 +1478,15 @@ fn join_worker_bounded(handle: thread::JoinHandle<()>, deadline: Instant) {
         thread::yield_now();
     }
     if handle.is_finished() {
-        let _ = handle.join();
+        if handle.join().is_ok() {
+            let (mutex, _) = reaper_sync();
+            let mut state = mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.joined_workers += 1;
+        }
+    } else {
+        park_worker_join(handle);
     }
 }
 
@@ -1227,11 +1498,11 @@ fn run_conversion(
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     use std::sync::Arc;
 
-    drain_pending_reaps();
     let now = Instant::now();
     if now >= deadline {
         return Err(CoreError::Unavailable);
     }
+    let _reaper_guard = ConversionReaperGuard::acquire()?;
     let remaining = deadline.saturating_duration_since(now);
     let cleanup_reserve = Duration::from_millis(15).min(remaining / 4);
     let io_deadline = deadline.checked_sub(cleanup_reserve).unwrap_or(deadline);
@@ -1345,15 +1616,37 @@ fn run_conversion(
         None => unreachable!("the reader outcome decided the loop"),
     }
 
+    #[cfg(test)]
+    {
+        let ms = PAUSE_BEFORE_WAIT_MS.swap(0, Ordering::AcqRel);
+        if ms > 0 {
+            thread::sleep(Duration::from_millis(ms as u64));
+        }
+    }
+    if Instant::now() >= deadline {
+        cancel_io(&cancelled, &cancel);
+        let reap_res = reap(child, deadline);
+        join_worker_bounded(writer, deadline);
+        join_worker_bounded(reader, deadline);
+        reap_res?;
+        return Err(CoreError::Unavailable);
+    }
+
     match wait_with_deadline(&mut child, deadline) {
-        Some(status) if status.success() => {}
-        Some(_) => {
+        WaitOutcome::Exited(status) if status.success() => {}
+        WaitOutcome::Exited(_) => {
             cancel_io(&cancelled, &cancel);
             join_worker_bounded(writer, deadline);
             join_worker_bounded(reader, deadline);
             return Err(CoreError::InvalidConfig);
         }
-        None => {
+        WaitOutcome::ExitedPastDeadline => {
+            cancel_io(&cancelled, &cancel);
+            join_worker_bounded(writer, deadline);
+            join_worker_bounded(reader, deadline);
+            return Err(CoreError::Unavailable);
+        }
+        WaitOutcome::TimedOut => {
             cancel_io(&cancelled, &cancel);
             let reap_res = reap(child, deadline);
             join_worker_bounded(writer, deadline);
@@ -1365,19 +1658,30 @@ fn run_conversion(
 
     let writer_result = match writer_outcome {
         Some(outcome) => outcome,
-        None => match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Report::Writer(outcome)) => outcome,
-            Ok(Report::Reader(..)) => unreachable!("the reader already reported"),
-            Err(_) => {
+        None => {
+            if Instant::now() >= deadline {
                 cancel_io(&cancelled, &cancel);
                 join_worker_bounded(writer, deadline);
                 join_worker_bounded(reader, deadline);
                 return Err(CoreError::Unavailable);
             }
-        },
+            match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Report::Writer(outcome)) => outcome,
+                Ok(Report::Reader(..)) => unreachable!("the reader already reported"),
+                Err(_) => {
+                    cancel_io(&cancelled, &cancel);
+                    join_worker_bounded(writer, deadline);
+                    join_worker_bounded(reader, deadline);
+                    return Err(CoreError::Unavailable);
+                }
+            }
+        }
     };
     join_worker_bounded(writer, deadline);
     join_worker_bounded(reader, deadline);
+    if Instant::now() >= deadline {
+        return Err(CoreError::Unavailable);
+    }
     match writer_result {
         WriteOutcome::Done => {}
         WriteOutcome::BrokenPipe => return Err(CoreError::InvalidConfig),
@@ -1391,18 +1695,33 @@ fn run_conversion(
     }
 }
 
-/// Waits for the child to exit, polling with the 5 ms poll interval until
-/// `deadline`; `None` means the deadline passed without an exit.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn wait_with_deadline(child: &mut Child, deadline: Instant) -> Option<std::process::ExitStatus> {
+enum WaitOutcome {
+    Exited(std::process::ExitStatus),
+    ExitedPastDeadline,
+    TimedOut,
+}
+
+/// Waits for the child to exit until `deadline`. Never returns
+/// `WaitOutcome::Exited` once `Instant::now() >= deadline`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn wait_with_deadline(child: &mut Child, deadline: Instant) -> WaitOutcome {
     loop {
+        if Instant::now() >= deadline {
+            return WaitOutcome::TimedOut;
+        }
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
+            Ok(Some(status)) => {
+                if Instant::now() >= deadline {
+                    return WaitOutcome::ExitedPastDeadline;
+                }
+                return WaitOutcome::Exited(status);
+            }
             Ok(None) if Instant::now() < deadline => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(POLL.min(remaining));
             }
-            _ => return None,
+            Ok(None) | Err(_) => return WaitOutcome::TimedOut,
         }
     }
 }
@@ -2248,8 +2567,8 @@ mod tests {
             self.0.as_mut()
         }
 
-        fn take(&mut self) -> Option<Child> {
-            self.0.take()
+        fn disarm(&mut self) {
+            self.0 = None;
         }
 
         fn cleanup_now(&mut self) {
@@ -2285,28 +2604,55 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn wait_and_classify_broken_pipe(
+    fn wait_and_classify_broken_pipe_with<FTry, FWait>(
         guard: &mut ChildCleanupGuard,
         wait_bound: Duration,
-    ) -> BrokenPipeExit {
+        mut try_wait_fn: FTry,
+        mut wait_fn: FWait,
+    ) -> BrokenPipeExit
+    where
+        FTry: FnMut(&mut Child) -> std::io::Result<Option<std::process::ExitStatus>>,
+        FWait: FnMut(&mut Child) -> std::io::Result<std::process::ExitStatus>,
+    {
         use std::os::unix::process::ExitStatusExt;
 
-        let mut child = guard.take().expect("child must be owned by guard");
-        let pid = child.id();
+        let pid = guard.pid().expect("child must be owned by guard");
         let reap_bound = Instant::now() + wait_bound;
         let outcome = loop {
-            if let Some(status) = child.try_wait().expect("try_wait") {
-                if let Some(signal) = status.signal() {
-                    if signal == 13 {
-                        break BrokenPipeExit::Sigpipe;
+            let status_res = try_wait_fn(guard.child_mut().expect("child must be owned by guard"));
+            match status_res {
+                Ok(Some(status)) => {
+                    guard.disarm();
+                    if let Some(signal) = status.signal() {
+                        if signal == 13 {
+                            break BrokenPipeExit::Sigpipe;
+                        }
+                        break BrokenPipeExit::OtherSignal(signal);
                     }
-                    break BrokenPipeExit::OtherSignal(signal);
+                    break BrokenPipeExit::NonSignalExit(status.code().unwrap_or(-1));
                 }
-                break BrokenPipeExit::NonSignalExit(status.code().unwrap_or(-1));
+                Ok(None) => {}
+                Err(err) => {
+                    guard.cleanup_now();
+                    panic!("try_wait failed after cleanup: {err}");
+                }
             }
             if Instant::now() >= reap_bound {
-                let _ = child.kill();
-                let killed = child.wait().expect("final wait after kill");
+                let _ = guard
+                    .child_mut()
+                    .expect("child must be owned by guard")
+                    .kill();
+                let killed = match wait_fn(guard.child_mut().expect("child must be owned by guard"))
+                {
+                    Ok(status) => {
+                        guard.disarm();
+                        status
+                    }
+                    Err(err) => {
+                        guard.cleanup_now();
+                        panic!("final wait failed after cleanup: {err}");
+                    }
+                };
                 break BrokenPipeExit::TimedOutKilled(killed.signal());
             }
             thread::sleep(Duration::from_millis(10));
@@ -2316,6 +2662,14 @@ mod tests {
             "child {pid} must be reaped before asserting broken-pipe behavior"
         );
         outcome
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn wait_and_classify_broken_pipe(
+        guard: &mut ChildCleanupGuard,
+        wait_bound: Duration,
+    ) -> BrokenPipeExit {
+        wait_and_classify_broken_pipe_with(guard, wait_bound, Child::try_wait, Child::wait)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2372,6 +2726,42 @@ mod tests {
             !Path::new(&format!("/proc/{early_pid}")).exists(),
             "ChildCleanupGuard::drop must kill and reap on early failure"
         );
+
+        // 5. Injected try_wait failure cleans up child BEFORE panicking.
+        let err_try = direct_sleeper(10).spawn().expect("spawns");
+        let err_try_pid = err_try.id();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = ChildCleanupGuard::new(err_try);
+            let _ = wait_and_classify_broken_pipe_with(
+                &mut guard,
+                Duration::from_secs(1),
+                |_| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+                Child::wait,
+            );
+        }));
+        assert!(panicked.is_err(), "try_wait error must panic");
+        assert!(
+            !Path::new(&format!("/proc/{err_try_pid}")).exists(),
+            "try_wait failure must clean up child {err_try_pid} before panicking"
+        );
+
+        // 6. Injected final wait failure cleans up child BEFORE panicking.
+        let err_wait = direct_sleeper(10).spawn().expect("spawns");
+        let err_wait_pid = err_wait.id();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = ChildCleanupGuard::new(err_wait);
+            let _ = wait_and_classify_broken_pipe_with(
+                &mut guard,
+                Duration::from_millis(10),
+                |_| Ok(None),
+                |_| Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+            );
+        }));
+        assert!(panicked.is_err(), "wait error must panic");
+        assert!(
+            !Path::new(&format!("/proc/{err_wait_pid}")).exists(),
+            "wait failure must clean up child {err_wait_pid} before panicking"
+        );
     }
 
     #[test]
@@ -2401,10 +2791,21 @@ mod tests {
             Err(_) => panic!("the production command must build (the control re-hash passed)"),
         };
         command.stderr(Stdio::piped());
-        let mut child = command.spawn().expect("the converter spawns");
-        let mut stdin = child.stdin.take().expect("stdin is piped");
-        let mut stderr = Some(child.stderr.take().expect("stderr is piped"));
-        let mut guard = ChildCleanupGuard::new(child);
+        let mut guard = ChildCleanupGuard::new(command.spawn().expect("the converter spawns"));
+        let mut stdin = guard
+            .child_mut()
+            .expect("child present")
+            .stdin
+            .take()
+            .expect("stdin is piped");
+        let mut stderr = Some(
+            guard
+                .child_mut()
+                .expect("child present")
+                .stderr
+                .take()
+                .expect("stderr is piped"),
+        );
 
         // ③ Bounded write; clean up child BEFORE panicking on failure.
         let write_bound = Instant::now() + Duration::from_secs(20);
@@ -2755,19 +3156,23 @@ mod tests {
         impl Drop for FaultReset {
             fn drop(&mut self) {
                 REAP_KILL_FAULT.store(false, Ordering::Release);
+                REAP_KILL_FAULT_PID.store(0, Ordering::Release);
                 REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
                 REAPER_SPAWN_FAULT.store(false, Ordering::Release);
                 REAP_WAIT_FAULT.store(false, Ordering::Release);
-                drain_pending_reaps();
+                REAP_WAIT_FAULT_PID.store(0, Ordering::Release);
+                REAPER_EXIT_PAUSE_MS.store(0, Ordering::Release);
+                wait_reaper_idle(Duration::from_secs(5));
             }
         }
 
         let _lock = conversion_test_lock();
         let _reset = FaultReset;
-        drain_pending_reaps();
+        wait_reaper_idle(Duration::from_secs(5));
 
-        // 1. kill() failure + reaper spawn failure: child stays in PENDING_REAPS,
-        //    original deadline is not extended, and later drain reaps it.
+        // 1. kill() failure + reaper spawn failure: child stays in pending queue,
+        //    original deadline is not extended. Once faults clear, park_for_reap on next
+        //    or Condvar-supervised reaper reaps it.
         REAP_KILL_FAULT.store(true, Ordering::Release);
         REAPER_SPAWN_FAULT.store(true, Ordering::Release);
         let c1 = direct_sleeper(60).spawn().expect("c1 spawns");
@@ -2781,37 +3186,27 @@ mod tests {
         REAP_KILL_FAULT.store(false, Ordering::Release);
         REAPER_SPAWN_FAULT.store(false, Ordering::Release);
 
-        // 2. try_wait() failure + wait() failure: child stays in PENDING_REAPS,
-        //    not dropped or lost when reaper_loop's wait() fails.
+        // 2. try_wait() failure + wait() failure: child stays in pending queue,
+        //    backed off and automatically reaped once fault clears (NO new traffic!).
         REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
         REAP_WAIT_FAULT.store(true, Ordering::Release);
         let c2 = direct_sleeper(60).spawn().expect("c2 spawns");
         let p2 = c2.id();
         let d2 = Instant::now() + Duration::from_millis(40);
         assert!(matches!(reap(c2, d2), Err(CoreError::Unavailable)));
-        // Give reaper_loop a brief moment to hit REAP_WAIT_FAULT and re-park c2.
-        thread::sleep(Duration::from_millis(30));
+        thread::sleep(Duration::from_millis(40));
         assert!(
             pending_reaps_len() >= 1,
-            "failed wait must re-park child in PENDING_REAPS"
+            "failed wait must re-park child in pending queue"
         );
         REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
         REAP_WAIT_FAULT.store(false, Ordering::Release);
 
-        // Clear faults and drain until both p1 and p2 are confirmed reaped.
-        let wait_bound = Instant::now() + Duration::from_secs(5);
-        while pending_reaps_len() > 0
-            || Path::new(&format!("/proc/{p1}")).exists()
-            || Path::new(&format!("/proc/{p2}")).exists()
-        {
-            drain_pending_reaps();
-            assert!(
-                Instant::now() < wait_bound,
-                "pending_reaps never drained p1/p2"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        // Clear faults and wait for supervised reaper to drain automatically (NO manual drain!).
+        wait_reaper_idle(Duration::from_secs(5));
         assert_eq!(pending_reaps_len(), 0);
+        assert!(!Path::new(&format!("/proc/{p1}")).exists());
+        assert!(!Path::new(&format!("/proc/{p2}")).exists());
     }
 
     /// G's case 1: the child silently holds both pipes for far longer
@@ -3176,7 +3571,7 @@ mod tests {
         }
 
         let _lock = conversion_test_lock();
-        drain_pending_reaps();
+        wait_reaper_idle(Duration::from_secs(5));
         let dir_id = random_id().ok().unwrap();
         let dir = std::env::temp_dir().join(format!("pc08a-holders-{dir_id}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3234,12 +3629,8 @@ mod tests {
                 "holder {holder_pid} must still be alive, got stat: {stat}"
             );
         }
-        // 2. All 3 direct children exited and were reaped.
-        let reap_wait = Instant::now() + Duration::from_millis(200);
-        while pending_reaps_len() > 0 && Instant::now() < reap_wait {
-            drain_pending_reaps();
-            thread::sleep(Duration::from_millis(5));
-        }
+        // 2. All 3 direct children exited and were reaped automatically.
+        wait_reaper_idle(Duration::from_secs(2));
         assert_eq!(
             pending_reaps_len(),
             0,
@@ -3612,5 +4003,254 @@ mod tests {
                 IN_FLIGHT.fetch_sub(self.0, Ordering::AcqRel);
             }
         }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn reaper_exit_race_does_not_strand_new_child_without_new_traffic() {
+        let _lock = conversion_test_lock();
+        wait_reaper_idle(Duration::from_secs(5));
+
+        // Force reaper to spawn, drain c0, then pause right before exit check.
+        REAPER_EXIT_PAUSE_MS.store(100, Ordering::Release);
+        let c0 = direct_sleeper(60).spawn().expect("c0 spawns");
+        let _ = reap(c0, Instant::now() - Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(20));
+
+        // Park a short-lived child while reaper is paused before exit check.
+        REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
+        let c1 = controlled("exit 0").spawn().expect("c1 spawns");
+        let p1 = c1.id();
+        thread::sleep(Duration::from_millis(20));
+        let _ = reap(c1, Instant::now() - Duration::from_millis(1));
+        REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+
+        // ZERO new traffic and ZERO manual drain: reaper re-checks under the same lock
+        // and reaps p1 before exiting cleanly.
+        wait_reaper_idle(Duration::from_secs(5));
+        assert_eq!(pending_reaps_len(), 0);
+        assert!(!reaper_is_running());
+        assert!(!Path::new(&format!("/proc/{p1}")).exists());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn reaper_recovers_after_wait_and_kill_faults_without_new_traffic_and_without_blocking_peers() {
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                REAP_WAIT_FAULT_PID.store(0, Ordering::Release);
+                REAP_KILL_FAULT_PID.store(0, Ordering::Release);
+                REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+                wait_reaper_idle(Duration::from_secs(5));
+            }
+        }
+
+        let _lock = conversion_test_lock();
+        let _cleanup = Cleanup;
+        wait_reaper_idle(Duration::from_secs(5));
+
+        // 1. Wait fault on child A must NOT block peer child B, and A recovers
+        //    automatically after fault clears with ZERO new traffic.
+        let ca = direct_sleeper(60).spawn().expect("ca spawns");
+        let pa = ca.id();
+        let cb = direct_sleeper(60).spawn().expect("cb spawns");
+        let pb = cb.id();
+        REAP_WAIT_FAULT_PID.store(pa, Ordering::Release);
+        REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
+        assert!(matches!(
+            reap(ca, Instant::now() - Duration::from_millis(1)),
+            Err(CoreError::Unavailable)
+        ));
+        assert!(matches!(
+            reap(cb, Instant::now() - Duration::from_millis(1)),
+            Err(CoreError::Unavailable)
+        ));
+        REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
+
+        // Peer B is reaped even while A is still faulted!
+        let peer_bound = Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{pb}")).exists() {
+            assert!(
+                Instant::now() < peer_bound,
+                "peer B was blocked by faulted A"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pending_reaps_len() >= 1);
+
+        // Clear fault on A with ZERO new traffic -> A is automatically reaped.
+        REAP_WAIT_FAULT_PID.store(0, Ordering::Release);
+        wait_reaper_idle(Duration::from_secs(5));
+        assert_eq!(pending_reaps_len(), 0);
+        assert!(!Path::new(&format!("/proc/{pa}")).exists());
+
+        // 2. Kill fault on child C recovers automatically after fault clears.
+        let cc = direct_sleeper(60).spawn().expect("cc spawns");
+        let pc = cc.id();
+        REAP_KILL_FAULT_PID.store(pc, Ordering::Release);
+        assert!(matches!(
+            reap(cc, Instant::now() - Duration::from_millis(1)),
+            Err(CoreError::Unavailable)
+        ));
+        thread::sleep(Duration::from_millis(50));
+        assert!(pending_reaps_len() >= 1);
+        REAP_KILL_FAULT_PID.store(0, Ordering::Release);
+        wait_reaper_idle(Duration::from_secs(5));
+        assert_eq!(pending_reaps_len(), 0);
+        assert!(!Path::new(&format!("/proc/{pc}")).exists());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn reaper_spawn_fault_refuses_before_spawn_and_pending_cap_blocks_admission() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REAPER_SPAWN_FAULT.store(false, Ordering::Release);
+                wait_reaper_idle(Duration::from_secs(5));
+            }
+        }
+
+        let _lock = conversion_test_lock();
+        let _reset = Reset;
+        wait_reaper_idle(Duration::from_secs(5));
+
+        let dir_id = random_id().ok().unwrap();
+        let dir = std::env::temp_dir().join(format!("pc08a-cap-{dir_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let script = format!("printf x > {}; exit 0", marker.display());
+
+        // 1. Pre-spawn reaper thread creation failure refuses before spawning child.
+        REAPER_SPAWN_FAULT.store(true, Ordering::Release);
+        let res = run_conversion(
+            controlled(&script),
+            b"{}",
+            Instant::now() + Duration::from_secs(2),
+        );
+        REAPER_SPAWN_FAULT.store(false, Ordering::Release);
+        assert!(matches!(res, Err(CoreError::Unavailable)));
+        assert!(
+            !marker.exists(),
+            "reaper spawn failure must not spawn child"
+        );
+        assert_eq!(pending_reaps_len(), 0);
+
+        // 2. Pending reap capacity cap blocks admission before spawning child.
+        let mut children = Vec::new();
+        {
+            let (mutex, _) = reaper_sync();
+            let mut state = mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for _ in 0..MAX_PENDING_REAPS {
+                let c = direct_sleeper(60).spawn().expect("dummy sleeper spawns");
+                state.pending.push_back(PendingReap {
+                    child: c,
+                    attempts: 0,
+                    next_retry: Instant::now() + Duration::from_secs(60),
+                });
+            }
+        }
+        let cap_res = run_conversion(
+            controlled(&script),
+            b"{}",
+            Instant::now() + Duration::from_secs(2),
+        );
+        {
+            let (mutex, cvar) = reaper_sync();
+            let mut state = mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while let Some(entry) = state.pending.pop_front() {
+                children.push(entry.child);
+            }
+            cvar.notify_all();
+        }
+        for mut c in children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(matches!(cap_res, Err(CoreError::Unavailable)));
+        assert!(
+            !marker.exists(),
+            "pending cap must refuse before spawning child"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn join_worker_bounded_tracks_and_joins_unfinished_handle_after_deadline() {
+        let _lock = conversion_test_lock();
+        wait_reaper_idle(Duration::from_secs(5));
+
+        let before = joined_workers_count();
+        let handle = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(60));
+        });
+        let started = Instant::now();
+        join_worker_bounded(handle, Instant::now() + Duration::from_millis(5));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "join_worker_bounded must not extend deadline"
+        );
+        assert!(
+            pending_joins_len() >= 1,
+            "unfinished handle must be parked in pending_joins"
+        );
+
+        wait_reaper_idle(Duration::from_secs(5));
+        assert_eq!(pending_joins_len(), 0);
+        assert_eq!(joined_workers_count(), before + 1);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn expired_success_is_rejected_before_wait_after_wait_and_after_parse() {
+        let _lock = conversion_test_lock();
+        wait_reaper_idle(Duration::from_secs(5));
+
+        // 1. wait_with_deadline entered past budget must return TimedOut (never Exited).
+        let mut c1 = controlled("sleep 0.1").spawn().expect("c1 spawns");
+        let d1 = Instant::now() + Duration::from_millis(20);
+        thread::sleep(Duration::from_millis(250));
+        assert!(matches!(
+            wait_with_deadline(&mut c1, d1),
+            WaitOutcome::TimedOut
+        ));
+        let _ = c1.kill();
+        let _ = c1.wait();
+
+        // 2. run_conversion paused past deadline after ReadOutcome::Done returns Unavailable.
+        let baseline = conversion_workers_in_flight();
+        PAUSE_BEFORE_WAIT_MS.store(90, Ordering::Release);
+        let res = run_conversion(
+            controlled("printf 'ok' >&2; exit 0"),
+            b"{}",
+            Instant::now() + Duration::from_millis(50),
+        );
+        assert!(
+            matches!(res, Err(CoreError::Unavailable)),
+            "expired conversion must be rejected as Unavailable"
+        );
+        wait_reaper_idle(Duration::from_secs(5));
+        assert_eq!(conversion_workers_in_flight(), baseline);
+
+        // 3. parse_product_within_deadline rejects both pre-parse and post-parse expiration.
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert!(matches!(
+            parse_product_within_deadline(Zeroizing::new(Vec::new()), expired),
+            Err(CoreError::Unavailable)
+        ));
+        PAUSE_AFTER_PARSE_MS.store(30, Ordering::Release);
+        assert!(matches!(
+            parse_product_within_deadline(
+                Zeroizing::new(b"\x28\x01".to_vec()),
+                Instant::now() + Duration::from_millis(10)
+            ),
+            Err(CoreError::Unavailable)
+        ));
     }
 }
