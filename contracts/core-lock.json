@@ -23,7 +23,12 @@
       "filename": "Xray-linux-64.zip",
       "source": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip",
       "size": 16754078,
-      "sha256": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+      "sha256": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+      "executable": {
+        "path": "xray",
+        "size": 35434620,
+        "sha256": "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
+      }
     },
     {
       "platform": "windows",

@@ -586,19 +586,82 @@ fn real_core_lock_baseline_matches_supervisor_and_enforces_target_pins() {
         .expect("windows lock candidate passes");
     assert!(valid_id(&decision.summary.version_id));
 
-    // Linux x86_64 in core-lock.json has abi=unknown and no executable pin -> rejected
+    // Independent unpinned minimal Linux fixture -> still rejected with MissingExecutablePin
     let lt_unknown = HostTarget {
         platform: TargetPlatform::Linux,
         architecture: "x86_64".into(),
         abi: "unknown".into(),
         libc: None,
     };
-    let err = lock
+    let unpinned_linux_json = br#"{
+        "schemaVersion": 1,
+        "releaseChannel": "stable",
+        "upstream": {
+            "repository": "https://github.com/XTLS/Xray-core",
+            "tag": "v26.11.9",
+            "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+            "publishedAt": "2026-11-09T05:31:16Z"
+        },
+        "bridge": {
+            "name": "pcryoxy-bridge",
+            "version": "0.0.1",
+            "protocol": "pcryoxy.bridge.v1",
+            "status": "baseline-declared",
+            "xrayCommit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+            "patchSet": []
+        },
+        "assets": [
+            {
+                "platform": "linux",
+                "architecture": "x86_64",
+                "abi": "unknown",
+                "filename": "Xray-linux-64.zip",
+                "size": 16754078,
+                "sha256": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+            }
+        ]
+    }"#;
+    let unpinned_lock =
+        CoreLock::from_json(unpinned_linux_json).expect("minimal unpinned linux lock validates");
+    let err = unpinned_lock
         .to_candidate(&lt_unknown, default_compat(), default_trust("PC-00"))
         .err()
         .expect("linux missing executable pin must fail");
     assert_eq!(Error(err.code()), Error(ErrorCode::IncompatibleVersion));
     assert_eq!(err.reason(), RejectionReason::MissingExecutablePin);
+
+    // Real core-lock.json Linux x86_64 executable pin + abi=unknown upgrade admission refusal
+    let linux_cand = lock
+        .to_candidate(
+            &lt_unknown,
+            default_compat(),
+            default_trust("PC-08a-linux1"),
+        )
+        .expect("real lock linux x86_64 executable candidate");
+    assert!(
+        linux_cand.target.platform == TargetPlatform::Linux,
+        "expected Linux target platform"
+    );
+    assert_eq!(linux_cand.target.architecture, "x86_64");
+    assert_eq!(linux_cand.target.abi, "unknown");
+    assert_eq!(linux_cand.executable_name, "xray");
+    assert_eq!(linux_cand.executable_pin.size, 35_434_620);
+    assert_eq!(
+        linux_cand.executable_pin.sha256,
+        "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
+    );
+
+    let linux_host = default_host(linux_target("x86_64-unknown-linux-gnu", true));
+    assert!(
+        validate_host_profile(&linux_host).is_ok(),
+        "known-ABI libc-verified linux host must pass host pre-check"
+    );
+    let err = linux_cand
+        .evaluate_admission(&linux_host, PrereleaseSetting::Disabled, &snap, &verifier)
+        .err()
+        .expect("candidate with abi=unknown must be rejected for upgrade admission");
+    assert_eq!(Error(err.code()), Error(ErrorCode::IncompatibleVersion));
+    assert_eq!(err.reason(), RejectionReason::UnknownOrMismatchedAbi);
 
     // Bridge mode with baseline-declared status -> rejected
     let mut bridge_host = default_host(win_target());
