@@ -183,8 +183,22 @@ fn a_silent_core_is_deadlined_without_blocking_on_read() {
                 4000,
                 "an Ok product must carry the requested 4000 outbounds (a late or partial success is not a beat-the-deadline success)"
             );
+            let tags: std::collections::HashSet<&str> =
+                parsed.outbounds.iter().map(|o| o.tag()).collect();
+            assert_eq!(
+                tags.len(),
+                4000,
+                "an Ok product must carry 4000 distinct requested outbound tags"
+            );
+            for i in 0..4000 {
+                let expected = format!("pool/t/{i}");
+                assert!(
+                    tags.contains(expected.as_str()),
+                    "missing requested outbound tag {expected}"
+                );
+            }
             println!(
-                "real-core phase report: pre-check {precheck:?}, natural {natural:?}, budget {budget:?}, returned Ok in {elapsed:?} with 4000 outbounds (the core beat the deadline — valid on a fast host)"
+                "real-core phase report: pre-check {precheck:?}, natural {natural:?}, budget {budget:?}, returned Ok in {elapsed:?} with 4000 verified outbounds (the core beat the deadline — valid on a fast host)"
             );
             return;
         }
@@ -198,8 +212,9 @@ fn a_silent_core_is_deadlined_without_blocking_on_read() {
     // phase (it did not fail at spawn — measured against the
     // pre-check's own duration) and returned at its deadline rather
     // than at the natural exit.
+    let overshoot = elapsed.saturating_sub(budget);
     println!(
-        "real-core phase report: pre-check {precheck:?}, natural {natural:?}, budget {budget:?}, deadlined return {elapsed:?}"
+        "real-core phase report: pre-check {precheck:?}, natural {natural:?}, budget {budget:?}, deadlined return {elapsed:?}, overshoot {overshoot:?}"
     );
     assert!(
         elapsed >= budget / 2,
