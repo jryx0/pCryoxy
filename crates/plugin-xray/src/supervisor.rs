@@ -9452,11 +9452,16 @@ mod tests {
             Echild,
             TimedOut,
             WaitError(Option<i32>),
+            SkippedParentUnreaped,
         }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(super) enum ParentFinalStatus {
             Reaped {
+                raw_status: libc::c_int,
+                decoded: DecodedWaitStatus,
+            },
+            TimedOutReaped {
                 raw_status: libc::c_int,
                 decoded: DecodedWaitStatus,
             },
@@ -9493,12 +9498,25 @@ mod tests {
                         ..
                     } if s == libc::SIGKILL => {}
                     ParentFinalStatus::Reaped { .. } => c.push("parent_not_sigkill"),
+                    ParentFinalStatus::TimedOutReaped { decoded, .. } => {
+                        c.push("parent_timed_out");
+                        if decoded != DecodedWaitStatus::Signaled(libc::SIGKILL) {
+                            c.push("parent_not_sigkill");
+                        }
+                    }
+                    ParentFinalStatus::WaitFailed("timed_out") => {
+                        c.push("parent_timed_out");
+                        c.push("parent_wait_failed");
+                    }
                     ParentFinalStatus::WaitFailed(_) => c.push("parent_wait_failed"),
                 }
                 match self.loop_end {
                     AdoptLoopEnd::Echild => {}
                     AdoptLoopEnd::TimedOut => c.push("adopt_timed_out"),
                     AdoptLoopEnd::WaitError(_) => c.push("adopt_wait_error"),
+                    AdoptLoopEnd::SkippedParentUnreaped => {
+                        c.push("adopt_skipped_parent_unreaped");
+                    }
                 }
                 if !self.wait_errors.is_empty()
                     && !matches!(self.loop_end, AdoptLoopEnd::WaitError(_))
@@ -9557,6 +9575,10 @@ mod tests {
                         raw_status,
                         decoded,
                     } => format!("Reaped(raw={raw_status}, decoded={decoded:?})"),
+                    ParentFinalStatus::TimedOutReaped {
+                        raw_status,
+                        decoded,
+                    } => format!("TimedOutReaped(raw={raw_status}, decoded={decoded:?})"),
                     ParentFinalStatus::WaitFailed(e) => format!("WaitFailed({e})"),
                 };
                 let adopted_desc: Vec<String> = self
@@ -9605,17 +9627,32 @@ mod tests {
             let mut adopted = Vec::new();
             let mut wait_errors = Vec::new();
             loop {
+                if ops.timed_out() {
+                    return (adopted, wait_errors, AdoptLoopEnd::TimedOut);
+                }
                 match ops.poll_any_nohang() {
                     AdoptPoll::Reaped { pid, raw_status } => {
+                        let expired = ops.timed_out();
                         adopted.push(AdoptedReapEntry {
                             pid,
                             raw_status,
                             decoded: decode_wait_status(raw_status),
                         });
+                        if expired {
+                            return (adopted, wait_errors, AdoptLoopEnd::TimedOut);
+                        }
                     }
-                    AdoptPoll::Echild => return (adopted, wait_errors, AdoptLoopEnd::Echild),
+                    AdoptPoll::Echild => {
+                        if ops.timed_out() {
+                            return (adopted, wait_errors, AdoptLoopEnd::TimedOut);
+                        }
+                        return (adopted, wait_errors, AdoptLoopEnd::Echild);
+                    }
                     AdoptPoll::Error(errno) => {
                         wait_errors.push(errno);
+                        if ops.timed_out() {
+                            return (adopted, wait_errors, AdoptLoopEnd::TimedOut);
+                        }
                         return (adopted, wait_errors, AdoptLoopEnd::WaitError(errno));
                     }
                     AdoptPoll::Pending => {
@@ -9658,7 +9695,10 @@ mod tests {
             }
 
             fn pause(&mut self) {
-                thread::sleep(Duration::from_millis(10));
+                let rem = self.deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    thread::sleep(Duration::from_millis(10).min(rem));
+                }
             }
         }
 
@@ -9671,19 +9711,88 @@ mod tests {
             collect_adopted_children(&mut ops)
         }
 
-        pub(super) fn parent_status_from_wait(
-            res: Result<ExitStatus, &'static str>,
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum ParentPoll {
+            Reaped(libc::c_int),
+            Pending,
+            Error,
+        }
+
+        pub(super) trait ParentWaitOps {
+            fn try_wait_raw(&mut self) -> ParentPoll;
+            fn timed_out(&self) -> bool;
+            fn pause(&mut self);
+        }
+
+        pub(super) fn wait_parent_within_deadline<O: ParentWaitOps>(
+            ops: &mut O,
         ) -> ParentFinalStatus {
-            match res {
-                Ok(st) => {
-                    let raw = st.into_raw();
-                    ParentFinalStatus::Reaped {
-                        raw_status: raw,
-                        decoded: decode_wait_status(raw),
+            loop {
+                if ops.timed_out() {
+                    return ParentFinalStatus::WaitFailed("timed_out");
+                }
+                match ops.try_wait_raw() {
+                    ParentPoll::Reaped(raw_status) => {
+                        let decoded = decode_wait_status(raw_status);
+                        if ops.timed_out() {
+                            return ParentFinalStatus::TimedOutReaped {
+                                raw_status,
+                                decoded,
+                            };
+                        }
+                        return ParentFinalStatus::Reaped {
+                            raw_status,
+                            decoded,
+                        };
+                    }
+                    ParentPoll::Error => {
+                        if ops.timed_out() {
+                            return ParentFinalStatus::WaitFailed("timed_out");
+                        }
+                        return ParentFinalStatus::WaitFailed("wait_error");
+                    }
+                    ParentPoll::Pending => {
+                        if ops.timed_out() {
+                            return ParentFinalStatus::WaitFailed("timed_out");
+                        }
+                        ops.pause();
                     }
                 }
-                Err(e) => ParentFinalStatus::WaitFailed(e),
             }
+        }
+
+        struct RealParentWaitOps<'a> {
+            child: &'a mut Child,
+            deadline: Instant,
+        }
+
+        impl ParentWaitOps for RealParentWaitOps<'_> {
+            fn try_wait_raw(&mut self) -> ParentPoll {
+                match self.child.try_wait() {
+                    Ok(Some(st)) => ParentPoll::Reaped(st.into_raw()),
+                    Ok(None) => ParentPoll::Pending,
+                    Err(_) => ParentPoll::Error,
+                }
+            }
+
+            fn timed_out(&self) -> bool {
+                Instant::now() >= self.deadline
+            }
+
+            fn pause(&mut self) {
+                let rem = self.deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    thread::sleep(Duration::from_millis(10).min(rem));
+                }
+            }
+        }
+
+        pub(super) fn wait_parent_real(child: &mut Child, bound: Duration) -> ParentFinalStatus {
+            let mut ops = RealParentWaitOps {
+                child,
+                deadline: Instant::now() + bound,
+            };
+            wait_parent_within_deadline(&mut ops)
         }
 
         // ---- Deterministic decision tests: no process is spawned or signalled. ----
@@ -9959,6 +10068,327 @@ mod tests {
             r.target_pid = Some(6001);
             r.target_proc_gone = Some(false);
             assert_eq!(r.failure_classes(), vec!["target_proc_still_present"]);
+        }
+
+        #[test]
+        fn observer_s2b1_late_reap_and_late_echild_after_deadline_fail() {
+            // G counterexample row 1: Pending -> pause expires -> Reaped(42, 9) -> Echild.
+            let r_late_reap = model_s2b1_report(
+                vec![
+                    AdoptPoll::Pending,
+                    AdoptPoll::Reaped {
+                        pid: 42,
+                        raw_status: libc::SIGKILL,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                1,
+            );
+            assert!(!r_late_reap.passed());
+            assert_eq!(r_late_reap.loop_end, AdoptLoopEnd::TimedOut);
+            assert!(r_late_reap.adopted.is_empty());
+            assert_eq!(
+                r_late_reap.failure_classes(),
+                vec!["adopt_timed_out", "no_adopted_child"]
+            );
+
+            // G counterexample row 2: Reaped(42, 9) -> Pending -> pause expires -> Echild.
+            let r_late_echild = model_s2b1_report(
+                vec![
+                    AdoptPoll::Reaped {
+                        pid: 42,
+                        raw_status: libc::SIGKILL,
+                    },
+                    AdoptPoll::Pending,
+                    AdoptPoll::Echild,
+                ],
+                1,
+            );
+            assert!(!r_late_echild.passed());
+            assert_eq!(r_late_echild.loop_end, AdoptLoopEnd::TimedOut);
+            assert_eq!(r_late_echild.adopted.len(), 1);
+            assert_eq!(r_late_echild.adopted[0].raw_status, libc::SIGKILL);
+            assert_eq!(
+                r_late_echild.adopted[0].decoded,
+                DecodedWaitStatus::Signaled(libc::SIGKILL)
+            );
+            assert_eq!(r_late_echild.failure_classes(), vec!["adopt_timed_out"]);
+
+            // Virtual-clock AdoptWaitOps checking settlement crossing (now_ms crosses 5000).
+            struct ClockAdoptOps {
+                now_ms: u64,
+                budget_ms: u64,
+                steps: VecDeque<(u64, AdoptPoll)>,
+            }
+            impl AdoptWaitOps for ClockAdoptOps {
+                fn poll_any_nohang(&mut self) -> AdoptPoll {
+                    let (advance_ms, poll) =
+                        self.steps.pop_front().unwrap_or((0, AdoptPoll::Pending));
+                    self.now_ms += advance_ms;
+                    poll
+                }
+                fn timed_out(&self) -> bool {
+                    self.now_ms >= self.budget_ms
+                }
+                fn pause(&mut self) {
+                    self.now_ms += 10;
+                }
+            }
+            let run_clock = |now_ms: u64, steps: Vec<(u64, AdoptPoll)>| {
+                let mut ops = ClockAdoptOps {
+                    now_ms,
+                    budget_ms: 5000,
+                    steps: steps.into(),
+                };
+                let (adopted, wait_errors, loop_end) = collect_adopted_children(&mut ops);
+                ObserverReapReport {
+                    scenario: "s2b_1".to_owned(),
+                    handshake: "UNREPORTED".to_owned(),
+                    parent_pid: 4000,
+                    parent_final: ParentFinalStatus::Reaped {
+                        raw_status: libc::SIGKILL,
+                        decoded: decode_wait_status(libc::SIGKILL),
+                    },
+                    target_pid: None,
+                    adopted,
+                    wait_errors,
+                    loop_end,
+                    target_proc_gone: None,
+                }
+            };
+
+            let r_cross_reap = run_clock(
+                4999,
+                vec![(
+                    2,
+                    AdoptPoll::Reaped {
+                        pid: 42,
+                        raw_status: libc::SIGKILL,
+                    },
+                )],
+            );
+            assert!(!r_cross_reap.passed());
+            assert_eq!(r_cross_reap.loop_end, AdoptLoopEnd::TimedOut);
+            assert_eq!(r_cross_reap.adopted.len(), 1);
+            assert_eq!(r_cross_reap.adopted[0].raw_status, libc::SIGKILL);
+            assert_eq!(
+                r_cross_reap.adopted[0].decoded,
+                DecodedWaitStatus::Signaled(libc::SIGKILL)
+            );
+            assert_eq!(r_cross_reap.failure_classes(), vec!["adopt_timed_out"]);
+
+            let r_cross_echild = run_clock(
+                4995,
+                vec![
+                    (
+                        0,
+                        AdoptPoll::Reaped {
+                            pid: 42,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (6, AdoptPoll::Echild),
+                ],
+            );
+            assert!(!r_cross_echild.passed());
+            assert_eq!(r_cross_echild.loop_end, AdoptLoopEnd::TimedOut);
+            assert_eq!(r_cross_echild.adopted.len(), 1);
+            assert_eq!(r_cross_echild.failure_classes(), vec!["adopt_timed_out"]);
+
+            let r_before = run_clock(
+                4990,
+                vec![
+                    (
+                        0,
+                        AdoptPoll::Reaped {
+                            pid: 42,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (5, AdoptPoll::Echild),
+                ],
+            );
+            assert!(r_before.passed(), "{}", r_before.summary());
+            assert_eq!(r_before.loop_end, AdoptLoopEnd::Echild);
+        }
+
+        #[test]
+        fn observer_parent_final_deadline_boundary_and_before_deadline_controls() {
+            struct ModelParentOps {
+                now_ms: u64,
+                budget_ms: u64,
+                ready_at_ms: u64,
+                poll_cost_ms: u64,
+            }
+            impl ParentWaitOps for ModelParentOps {
+                fn try_wait_raw(&mut self) -> ParentPoll {
+                    self.now_ms += self.poll_cost_ms;
+                    if self.now_ms >= self.ready_at_ms {
+                        ParentPoll::Reaped(libc::SIGKILL)
+                    } else {
+                        ParentPoll::Pending
+                    }
+                }
+                fn timed_out(&self) -> bool {
+                    self.now_ms >= self.budget_ms
+                }
+                fn pause(&mut self) {
+                    if self.now_ms == 4990 {
+                        self.now_ms += 13;
+                    } else {
+                        self.now_ms += 10;
+                    }
+                }
+            }
+            let make_report = |parent_final: ParentFinalStatus| ObserverReapReport {
+                scenario: "s2b_1".to_owned(),
+                handshake: "UNREPORTED".to_owned(),
+                parent_pid: 4000,
+                parent_final,
+                target_pid: None,
+                adopted: vec![AdoptedReapEntry {
+                    pid: 5010,
+                    raw_status: libc::SIGKILL,
+                    decoded: DecodedWaitStatus::Signaled(libc::SIGKILL),
+                }],
+                wait_errors: Vec::new(),
+                loop_end: AdoptLoopEnd::Echild,
+                target_proc_gone: None,
+            };
+
+            let mut ok_ops = ModelParentOps {
+                now_ms: 4990,
+                budget_ms: 5000,
+                ready_at_ms: 4990,
+                poll_cost_ms: 0,
+            };
+            let ok_status = wait_parent_within_deadline(&mut ok_ops);
+            assert_eq!(ok_ops.now_ms, 4990);
+            assert_eq!(
+                ok_status,
+                ParentFinalStatus::Reaped {
+                    raw_status: libc::SIGKILL,
+                    decoded: DecodedWaitStatus::Signaled(libc::SIGKILL),
+                }
+            );
+            assert!(make_report(ok_status).passed());
+
+            // G counterexample: ready at 5001 ms while pause at 4990 ms advances to 5003 ms.
+            let mut late_5001 = ModelParentOps {
+                now_ms: 4990,
+                budget_ms: 5000,
+                ready_at_ms: 5001,
+                poll_cost_ms: 0,
+            };
+            let s_5001 = wait_parent_within_deadline(&mut late_5001);
+            assert_eq!(late_5001.now_ms, 5003);
+            assert_eq!(s_5001, ParentFinalStatus::WaitFailed("timed_out"));
+            let r_5001 = make_report(s_5001);
+            assert!(!r_5001.passed());
+            assert_eq!(
+                r_5001.failure_classes(),
+                vec!["parent_timed_out", "parent_wait_failed"]
+            );
+
+            let mut late_5020 = ModelParentOps {
+                now_ms: 4990,
+                budget_ms: 5000,
+                ready_at_ms: 5020,
+                poll_cost_ms: 0,
+            };
+            let s_5020 = wait_parent_within_deadline(&mut late_5020);
+            assert_eq!(late_5020.now_ms, 5003);
+            assert_eq!(s_5020, ParentFinalStatus::WaitFailed("timed_out"));
+
+            // Settlement crossing: try_wait_raw itself crosses 5000 ms while returning SIGKILL.
+            let mut cross_ops = ModelParentOps {
+                now_ms: 4999,
+                budget_ms: 5000,
+                ready_at_ms: 5001,
+                poll_cost_ms: 2,
+            };
+            let s_cross = wait_parent_within_deadline(&mut cross_ops);
+            assert_eq!(
+                s_cross,
+                ParentFinalStatus::TimedOutReaped {
+                    raw_status: libc::SIGKILL,
+                    decoded: DecodedWaitStatus::Signaled(libc::SIGKILL),
+                }
+            );
+            let r_cross = make_report(s_cross);
+            assert!(!r_cross.passed());
+            assert_eq!(r_cross.failure_classes(), vec!["parent_timed_out"]);
+            assert!(r_cross.summary().contains("TimedOutReaped(raw=9"));
+        }
+
+        #[test]
+        fn observer_timeout_is_not_overwritten_by_subsequent_cleanup() {
+            use super::isolated_group::{
+                IsolatedGroupOps, KillCmd, PgrpScan, drive_isolated_group,
+            };
+
+            struct OuterCleanOps {
+                exit_code: i32,
+            }
+            impl IsolatedGroupOps for OuterCleanOps {
+                fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()> {
+                    Ok(Some(ExitStatus::from_raw(self.exit_code << 8)))
+                }
+                fn timed_out(&self) -> bool {
+                    false
+                }
+                fn pause(&mut self) {}
+                fn scan(&mut self) -> PgrpScan {
+                    PgrpScan::Empty
+                }
+                fn kill_group(&mut self, _deadline: Instant) -> KillCmd {
+                    KillCmd::Exited(Some(0))
+                }
+                fn reap_direct_bounded(
+                    &mut self,
+                    _bound: Duration,
+                ) -> Result<ExitStatus, &'static str> {
+                    Ok(ExitStatus::from_raw(libc::SIGKILL))
+                }
+                fn verify_empty(&mut self, _deadline: Instant) -> PgrpScan {
+                    PgrpScan::Empty
+                }
+                fn reap_sentinel(&mut self, _bound: Duration) -> Result<ExitStatus, &'static str> {
+                    Ok(ExitStatus::from_raw(libc::SIGKILL))
+                }
+            }
+
+            let inner_adopt_to = model_s2b1_report(
+                vec![
+                    AdoptPoll::Pending,
+                    AdoptPoll::Reaped {
+                        pid: 42,
+                        raw_status: libc::SIGKILL,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                1,
+            );
+            assert!(!inner_adopt_to.passed());
+            let mut outer_to = OuterCleanOps { exit_code: 101 };
+            let outer_to_report = drive_isolated_group(&mut outer_to);
+            assert!(!outer_to_report.passed());
+            assert_eq!(outer_to_report.failure_classes(), vec!["child_failed"]);
+
+            let inner_ok = model_s2b1_report(
+                vec![
+                    AdoptPoll::Reaped {
+                        pid: 42,
+                        raw_status: libc::SIGKILL,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                5,
+            );
+            assert!(inner_ok.passed());
+            let mut outer_ok = OuterCleanOps { exit_code: 0 };
+            let outer_ok_report = drive_isolated_group(&mut outer_ok);
+            assert!(outer_ok_report.passed());
         }
     }
 
@@ -10339,19 +10769,21 @@ mod tests {
 
                 let mut p = p_guard.p.take().unwrap();
                 let _ = p.kill();
-                let p_wait_res = wait_child_bounded(&mut p, Duration::from_secs(5));
-                let parent_final = parent_death_obs::parent_status_from_wait(p_wait_res);
-                let (adopted, wait_errors, loop_end) = if matches!(
-                    parent_final,
+                let parent_final =
+                    parent_death_obs::wait_parent_real(&mut p, Duration::from_secs(5));
+                let (adopted, wait_errors, loop_end) = match parent_final {
                     parent_death_obs::ParentFinalStatus::Reaped { .. }
-                ) {
-                    parent_death_obs::collect_adopted_real(Duration::from_secs(5))
-                } else {
-                    (
-                        Vec::new(),
-                        Vec::new(),
-                        parent_death_obs::AdoptLoopEnd::WaitError(None),
-                    )
+                    | parent_death_obs::ParentFinalStatus::TimedOutReaped { .. } => {
+                        parent_death_obs::collect_adopted_real(Duration::from_secs(5))
+                    }
+                    parent_death_obs::ParentFinalStatus::WaitFailed(_) => {
+                        p_guard.p = Some(p);
+                        (
+                            Vec::new(),
+                            Vec::new(),
+                            parent_death_obs::AdoptLoopEnd::SkippedParentUnreaped,
+                        )
+                    }
                 };
                 let target_proc_gone =
                     target_pid.map(|cp| !Path::new(&format!("/proc/{cp}")).exists());
