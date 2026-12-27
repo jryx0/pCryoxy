@@ -7869,7 +7869,6 @@ mod tests {
         struct ParseJoinGuard {
             release_tx: Option<std::sync::mpsc::Sender<()>>,
             handle: Option<thread::JoinHandle<ParsedConvertResult>>,
-            dir: PathBuf,
         }
         impl Drop for ParseJoinGuard {
             fn drop(&mut self) {
@@ -7880,13 +7879,19 @@ mod tests {
                 if let Some(h) = self.handle.take() {
                     let _ = h.join();
                 }
-                let _ = std::fs::remove_dir_all(&self.dir);
             }
         }
 
         let elf_id = random_id().ok().unwrap();
         let elf_dir = std::env::temp_dir().join(format!("pc08a-parse-elf-{elf_id}"));
         std::fs::create_dir_all(&elf_dir).unwrap();
+        struct ElfDirGuard(PathBuf);
+        impl Drop for ElfDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _elf_dir_guard = ElfDirGuard(elf_dir.clone());
         let elf_path = elf_dir.join("tiny_invalid_pb");
         let elf_bytes = tiny_linux_x86_64_invalid_pb_elf();
         std::fs::write(&elf_path, &elf_bytes).unwrap();
@@ -7930,7 +7935,6 @@ mod tests {
         let mut parse_guard = ParseJoinGuard {
             release_tx: Some(p_release_tx),
             handle: Some(parse_h),
-            dir: elf_dir,
         };
         p_entered_rx
             .recv_timeout(Duration::from_secs(2))
@@ -8624,204 +8628,740 @@ mod tests {
         }
     }
 
+    /// O-side bounded and decidable failure cleanup for isolated observer topologies.
+    ///
+    /// * The isolated group is pinned by a sentinel: O first spawns `sleep` with
+    ///   `process_group(0)` and keeps it unreaped, then places the observer into that
+    ///   group. While the sentinel is an unreaped child of O its pid (== pgid) can not be
+    ///   recycled, so the single group `SIGKILL` can never reach an unrelated process.
+    ///   The sentinel is reaped only after the group signal and the verification scan.
+    /// * Every exit (success, non-zero, timeout, `try_wait` error) runs the same cleanup:
+    ///   group signal (bounded command wait, timer started before the command), bounded
+    ///   direct-child reap where still unreaped, bounded verification scan, bounded
+    ///   sentinel reap. Residuals found after a successful exit are cleaned first and are
+    ///   still reported as a failure; cleanup never upgrades a run to passed.
+    /// * Scans distinguish `Empty`, `Residual { live, unreaped }` (zombies still in the
+    ///   group are "not yet collected", not "gone") and `Unavailable` (unreadable or
+    ///   malformed `/proc`); a process vanishing between readdir and read is treated as
+    ///   gone.
+    /// * Nested groups: production code and every fixture under these topologies never
+    ///   call `setpgid`/`setsid` (only this harness calls `process_group`), and R is a
+    ///   child subreaper that only exits 0 after `ECHILD`, so on success no descendant of
+    ///   R can survive outside the pinned group. Escapes into other groups or sessions in
+    ///   the worst case are covered by the independent verification outer layer (a
+    ///   dedicated cgroup scope or PID namespace whose membership is checked empty and
+    ///   killed as a whole), not by this single group id.
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
         target_env = "gnu",
         target_pointer_width = "64"
     ))]
-    fn pgrp_live_pids(pgid: u32) -> Vec<u32> {
-        let mut live = Vec::new();
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return live;
-        };
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Ok(pid) = name.parse::<u32>() else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some(rparen) = stat.rfind(')') else {
-                continue;
-            };
-            let rest: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
-            let Some(state_ch) = rest.first().and_then(|s| s.chars().next()) else {
-                continue;
-            };
-            let Some(proc_pgid) = rest.get(2).and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            if proc_pgid == pgid && state_ch != 'Z' {
-                live.push(pid);
-            }
-        }
-        live
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu",
-        target_pointer_width = "64"
-    ))]
-    fn kill_and_verify_pgrp_empty(pgid: u32, bound: Duration) -> bool {
-        let _ = Command::new("/bin/kill")
-            .args(["-9", &format!("-{pgid}")])
-            .status();
-        let deadline = Instant::now() + bound;
-        loop {
-            if pgrp_live_pids(pgid).is_empty() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu",
-        target_pointer_width = "64"
-    ))]
-    fn join_handle_bounded(handle: thread::JoinHandle<()>, bound: Duration) {
-        let deadline = Instant::now() + bound;
-        while !handle.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        if handle.is_finished() {
-            let _ = handle.join();
-        }
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu",
-        target_pointer_width = "64"
-    ))]
-    type ReadKeepResult<R> = Result<(Vec<u8>, R), (&'static str, thread::JoinHandle<()>)>;
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu",
-        target_pointer_width = "64"
-    ))]
-    fn read_exact_keeping_bounded<R: std::io::Read + Send + 'static>(
-        mut reader: R,
-        len: usize,
-        timeout: Duration,
-    ) -> ReadKeepResult<R> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            let mut buf = vec![0u8; len];
-            let res = reader.read_exact(&mut buf).map(|()| (buf, reader));
-            let _ = tx.send(res);
-        });
-        match rx.recv_timeout(timeout) {
-            Ok(Ok((buf, r))) => {
-                let _ = handle.join();
-                Ok((buf, r))
-            }
-            Ok(Err(_)) => {
-                let _ = handle.join();
-                Err(("eof_or_io_error", thread::spawn(|| {})))
-            }
-            Err(_) => Err(("timed_out", handle)),
-        }
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu",
-        target_pointer_width = "64"
-    ))]
-    fn read_to_end_bounded<R: std::io::Read + Send + 'static>(
-        mut reader: R,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, (&'static str, thread::JoinHandle<()>)> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let res = reader.read_to_end(&mut buf).map(|_| buf);
-            let _ = tx.send(res);
-        });
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(buf)) => {
-                let _ = handle.join();
-                Ok(buf)
-            }
-            Ok(Err(_)) => {
-                let _ = handle.join();
-                Err(("eof_or_io_error", thread::spawn(|| {})))
-            }
-            Err(_) => Err(("timed_out", handle)),
-        }
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu",
-        target_pointer_width = "64"
-    ))]
-    fn wait_child_bounded(
-        child: &mut Child,
-        timeout: Duration,
-    ) -> Result<std::process::ExitStatus, &'static str> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(st)) => return Ok(st),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                Ok(None) => return Err("timed_out"),
-                Err(_) => return Err("wait_error"),
-            }
-        }
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu",
-        target_pointer_width = "64"
-    ))]
-    fn run_child_bounded(cmd: &mut Command, timeout: Duration) -> std::process::ExitStatus {
+    mod isolated_group {
+        use super::*;
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-        let mut child = cmd.spawn().expect("isolated child spawns");
-        let pgid = child.id();
-        let deadline = Instant::now() + timeout;
-        loop {
-            match child.try_wait().expect("try_wait child") {
-                Some(st) => {
-                    if !st.success() {
-                        let _ = kill_and_verify_pgrp_empty(pgid, Duration::from_secs(3));
-                    } else {
-                        assert!(
-                            pgrp_live_pids(pgid).is_empty(),
-                            "isolated process group {pgid} left live descendants after success"
-                        );
+        use std::process::ExitStatus;
+
+        const CLEANUP_BOUND: Duration = Duration::from_secs(3);
+        const REAP_BOUND: Duration = Duration::from_secs(2);
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) enum PgrpScan {
+            Empty,
+            Residual { live: Vec<u32>, unreaped: Vec<u32> },
+            Unavailable(&'static str),
+        }
+
+        /// Returns `(state, ppid, pgid)` from a `/proc/<pid>/stat` line.
+        pub(super) fn parse_proc_stat(stat: &str) -> Option<(char, u32, u32)> {
+            let rparen = stat.rfind(')')?;
+            let mut rest = stat.get(rparen + 1..)?.split_whitespace();
+            let state = rest.next()?.chars().next()?;
+            let ppid = rest.next()?.parse().ok()?;
+            let pgid = rest.next()?.parse().ok()?;
+            Some((state, ppid, pgid))
+        }
+
+        /// Members of `pgid` under `proc_root`, excluding the pinning `sentinel`.
+        pub(super) fn pgrp_scan_at(proc_root: &Path, pgid: u32, sentinel: u32) -> PgrpScan {
+            let Ok(entries) = std::fs::read_dir(proc_root) else {
+                return PgrpScan::Unavailable("proc_root_unreadable");
+            };
+            let mut live = Vec::new();
+            let mut unreaped = Vec::new();
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return PgrpScan::Unavailable("proc_entry_error");
+                };
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+                    Ok(s) => s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            || e.raw_os_error() == Some(libc::ESRCH) =>
+                    {
+                        continue;
                     }
-                    return st;
+                    Err(_) => return PgrpScan::Unavailable("proc_stat_unreadable"),
+                };
+                let Some((state, _ppid, proc_pgid)) = parse_proc_stat(&stat) else {
+                    return PgrpScan::Unavailable("proc_stat_malformed");
+                };
+                if proc_pgid != pgid || pid == sentinel {
+                    continue;
                 }
-                None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                None => {
-                    let _ = kill_and_verify_pgrp_empty(pgid, Duration::from_secs(3));
-                    let _ = child.wait();
-                    panic!("isolated child exceeded {timeout:?}");
+                if state == 'Z' {
+                    unreaped.push(pid);
+                } else {
+                    live.push(pid);
+                }
+            }
+            live.sort_unstable();
+            unreaped.sort_unstable();
+            if live.is_empty() && unreaped.is_empty() {
+                PgrpScan::Empty
+            } else {
+                PgrpScan::Residual { live, unreaped }
+            }
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) enum KillCmd {
+            Exited(Option<i32>),
+            SpawnFailed,
+            TimedOut,
+            WaitError,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) struct PgrpCleanup {
+            pub(super) kill: KillCmd,
+            pub(super) direct: Option<Result<ExitStatus, &'static str>>,
+            pub(super) after: PgrpScan,
+            pub(super) sentinel: Result<ExitStatus, &'static str>,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) enum DirectExit {
+            Exited(ExitStatus),
+            TimedOut,
+            WaitError,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) struct IsolatedRunReport {
+            pub(super) exit: DirectExit,
+            pub(super) before_cleanup: PgrpScan,
+            pub(super) cleanup: PgrpCleanup,
+        }
+
+        impl IsolatedRunReport {
+            pub(super) fn failure_classes(&self) -> Vec<&'static str> {
+                let mut c = Vec::new();
+                match &self.exit {
+                    DirectExit::Exited(st) if st.success() => {}
+                    DirectExit::Exited(_) => c.push("child_failed"),
+                    DirectExit::TimedOut => c.push("timed_out"),
+                    DirectExit::WaitError => c.push("wait_error"),
+                }
+                match &self.before_cleanup {
+                    PgrpScan::Empty => {}
+                    PgrpScan::Residual { live, unreaped } => {
+                        if !live.is_empty() {
+                            c.push("residual_live");
+                        }
+                        if !unreaped.is_empty() {
+                            c.push("residual_unreaped");
+                        }
+                    }
+                    PgrpScan::Unavailable(_) => c.push("scan_unavailable"),
+                }
+                match &self.cleanup.kill {
+                    KillCmd::Exited(Some(0)) => {}
+                    KillCmd::Exited(_) => c.push("kill_cmd_nonzero"),
+                    KillCmd::SpawnFailed | KillCmd::TimedOut | KillCmd::WaitError => {
+                        c.push("kill_cmd_failed")
+                    }
+                }
+                if matches!(self.cleanup.direct, Some(Err(_))) {
+                    c.push("direct_unreaped");
+                }
+                if self.cleanup.after != PgrpScan::Empty {
+                    c.push("cleanup_failed");
+                }
+                if self.cleanup.sentinel.is_err() {
+                    c.push("sentinel_unreaped");
+                }
+                c
+            }
+
+            pub(super) fn passed(&self) -> bool {
+                self.failure_classes().is_empty()
+            }
+        }
+
+        /// System operations behind [`drive_isolated_group`]; replaced by a deterministic
+        /// model in the decision tests so no signal is ever sent there.
+        pub(super) trait IsolatedGroupOps {
+            fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()>;
+            fn timed_out(&self) -> bool;
+            fn pause(&mut self);
+            fn scan(&mut self) -> PgrpScan;
+            fn kill_group(&mut self, deadline: Instant) -> KillCmd;
+            fn reap_direct_bounded(&mut self, bound: Duration) -> Result<ExitStatus, &'static str>;
+            fn verify_empty(&mut self, deadline: Instant) -> PgrpScan;
+            fn reap_sentinel(&mut self, bound: Duration) -> Result<ExitStatus, &'static str>;
+        }
+
+        fn cleanup_group<O: IsolatedGroupOps>(ops: &mut O, direct_unreaped: bool) -> PgrpCleanup {
+            let deadline = Instant::now() + CLEANUP_BOUND;
+            let kill = ops.kill_group(deadline);
+            let direct = direct_unreaped.then(|| ops.reap_direct_bounded(REAP_BOUND));
+            let after = ops.verify_empty(deadline);
+            let sentinel = ops.reap_sentinel(REAP_BOUND);
+            PgrpCleanup {
+                kill,
+                direct,
+                after,
+                sentinel,
+            }
+        }
+
+        pub(super) fn drive_isolated_group<O: IsolatedGroupOps>(ops: &mut O) -> IsolatedRunReport {
+            loop {
+                let (exit, direct_unreaped) = match ops.try_wait() {
+                    Ok(Some(st)) => (DirectExit::Exited(st), false),
+                    Ok(None) if !ops.timed_out() => {
+                        ops.pause();
+                        continue;
+                    }
+                    Ok(None) => (DirectExit::TimedOut, true),
+                    Err(()) => (DirectExit::WaitError, true),
+                };
+                let before_cleanup = ops.scan();
+                let cleanup = cleanup_group(ops, direct_unreaped);
+                return IsolatedRunReport {
+                    exit,
+                    before_cleanup,
+                    cleanup,
+                };
+            }
+        }
+
+        pub(super) fn wait_child_bounded(
+            child: &mut Child,
+            timeout: Duration,
+        ) -> Result<ExitStatus, &'static str> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => return Ok(st),
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Ok(None) => return Err("timed_out"),
+                    Err(_) => return Err("wait_error"),
                 }
             }
         }
+
+        /// Bounded reap of an own direct child: wait, then `SIGKILL` that pid (still
+        /// unreaped, hence not recyclable) and wait again, both bounded.
+        /// `SIGKILL` an own unreaped direct child, then bounded reap.
+        pub(super) fn kill_reap_bounded(
+            child: &mut Child,
+            bound: Duration,
+        ) -> Result<ExitStatus, &'static str> {
+            let _ = child.kill();
+            wait_child_bounded(child, bound)
+        }
+
+        pub(super) fn reap_child_bounded(
+            child: &mut Child,
+            bound: Duration,
+        ) -> Result<ExitStatus, &'static str> {
+            match wait_child_bounded(child, bound) {
+                Ok(st) => Ok(st),
+                Err(_) => {
+                    let _ = child.kill();
+                    wait_child_bounded(child, bound)
+                }
+            }
+        }
+
+        struct RealIsolatedGroup {
+            child: Child,
+            sentinel: Child,
+            pgid: u32,
+            deadline: Instant,
+        }
+
+        impl IsolatedGroupOps for RealIsolatedGroup {
+            fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()> {
+                self.child.try_wait().map_err(|_| ())
+            }
+
+            fn timed_out(&self) -> bool {
+                Instant::now() >= self.deadline
+            }
+
+            fn pause(&mut self) {
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            fn scan(&mut self) -> PgrpScan {
+                pgrp_scan_at(Path::new("/proc"), self.pgid, self.pgid)
+            }
+
+            fn kill_group(&mut self, deadline: Instant) -> KillCmd {
+                // The unreaped sentinel pins `pgid`; see the module docs.
+                let spawned = Command::new("/bin/kill")
+                    .args(["-9", &format!("-{}", self.pgid)])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                let Ok(mut k) = spawned else {
+                    return KillCmd::SpawnFailed;
+                };
+                match wait_child_bounded(&mut k, deadline.saturating_duration_since(Instant::now()))
+                {
+                    Ok(st) => KillCmd::Exited(st.code()),
+                    Err(e) => {
+                        let _ = reap_child_bounded(&mut k, Duration::from_secs(1));
+                        if e == "timed_out" {
+                            KillCmd::TimedOut
+                        } else {
+                            KillCmd::WaitError
+                        }
+                    }
+                }
+            }
+
+            fn reap_direct_bounded(&mut self, bound: Duration) -> Result<ExitStatus, &'static str> {
+                reap_child_bounded(&mut self.child, bound)
+            }
+
+            fn verify_empty(&mut self, deadline: Instant) -> PgrpScan {
+                loop {
+                    let s = self.scan();
+                    match s {
+                        PgrpScan::Residual { .. } if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        _ => return s,
+                    }
+                }
+            }
+
+            fn reap_sentinel(&mut self, bound: Duration) -> Result<ExitStatus, &'static str> {
+                reap_child_bounded(&mut self.sentinel, bound)
+            }
+        }
+
+        /// Runs `cmd` inside a sentinel-pinned process group and always returns a full
+        /// report; callers must assert `passed()`.
+        pub(super) fn run_child_bounded(cmd: &mut Command, timeout: Duration) -> IsolatedRunReport {
+            let mut sentinel = Command::new("sleep")
+                .arg("3600")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("process group sentinel spawns");
+            let pgid = sentinel.id();
+            let pgid_i32 = i32::try_from(pgid).expect("pgid fits i32");
+            let child = match cmd.process_group(pgid_i32).spawn() {
+                Ok(c) => c,
+                Err(_) => {
+                    let sentinel_reap = reap_child_bounded(&mut sentinel, REAP_BOUND);
+                    panic!("isolated child failed to spawn; sentinel={sentinel_reap:?}");
+                }
+            };
+            let mut ops = RealIsolatedGroup {
+                child,
+                sentinel,
+                pgid,
+                deadline: Instant::now() + timeout,
+            };
+            drive_isolated_group(&mut ops)
+        }
+
+        pub(super) enum JoinOutcome {
+            Joined,
+            Panicked,
+            NotFinished(thread::JoinHandle<()>),
+        }
+
+        impl JoinOutcome {
+            pub(super) fn label(&self) -> &'static str {
+                match self {
+                    JoinOutcome::Joined => "joined",
+                    JoinOutcome::Panicked => "panicked",
+                    JoinOutcome::NotFinished(_) => "not_finished",
+                }
+            }
+        }
+
+        /// Bounded join; an unfinished helper is handed back so callers can decide.
+        pub(super) fn join_handle_bounded(
+            handle: thread::JoinHandle<()>,
+            bound: Duration,
+        ) -> JoinOutcome {
+            let deadline = Instant::now() + bound;
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !handle.is_finished() {
+                return JoinOutcome::NotFinished(handle);
+            }
+            match handle.join() {
+                Ok(()) => JoinOutcome::Joined,
+                Err(_) => JoinOutcome::Panicked,
+            }
+        }
+
+        /// Failed bounded read; always carries the original reader thread handle.
+        pub(super) struct ReadFail {
+            pub(super) reason: &'static str,
+            pending: thread::JoinHandle<()>,
+        }
+
+        impl ReadFail {
+            /// Call after every writer has been closed (child killed and reaped).
+            pub(super) fn settle(self, bound: Duration) -> String {
+                let reader = join_handle_bounded(self.pending, bound);
+                format!("reason={} reader={}", self.reason, reader.label())
+            }
+        }
+
+        pub(super) type ReadKeepResult<R> = Result<(Vec<u8>, R), ReadFail>;
+
+        pub(super) fn read_exact_keeping_bounded<R: std::io::Read + Send + 'static>(
+            mut reader: R,
+            len: usize,
+            timeout: Duration,
+        ) -> ReadKeepResult<R> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = thread::spawn(move || {
+                let mut buf = vec![0u8; len];
+                let res = reader.read_exact(&mut buf).map(|()| (buf, reader));
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(timeout) {
+                Ok(Ok((buf, r))) => {
+                    let _ = handle.join();
+                    Ok((buf, r))
+                }
+                Ok(Err(_)) => Err(ReadFail {
+                    reason: "eof_or_io_error",
+                    pending: handle,
+                }),
+                Err(_) => Err(ReadFail {
+                    reason: "timed_out",
+                    pending: handle,
+                }),
+            }
+        }
+
+        pub(super) fn read_to_end_bounded<R: std::io::Read + Send + 'static>(
+            mut reader: R,
+            timeout: Duration,
+        ) -> Result<Vec<u8>, ReadFail> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = thread::spawn(move || {
+                let mut buf = Vec::new();
+                let res = reader.read_to_end(&mut buf).map(|_| buf);
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(timeout) {
+                Ok(Ok(buf)) => {
+                    let _ = handle.join();
+                    Ok(buf)
+                }
+                Ok(Err(_)) => Err(ReadFail {
+                    reason: "eof_or_io_error",
+                    pending: handle,
+                }),
+                Err(_) => Err(ReadFail {
+                    reason: "timed_out",
+                    pending: handle,
+                }),
+            }
+        }
+
+        // ---- Deterministic decision tests: no process is spawned or signalled. ----
+
+        struct ModelOps {
+            waits: std::collections::VecDeque<Result<Option<ExitStatus>, ()>>,
+            polls_before_timeout: usize,
+            polls: usize,
+            scan: PgrpScan,
+            verify: PgrpScan,
+            direct: Result<ExitStatus, &'static str>,
+            calls: Vec<&'static str>,
+        }
+
+        impl ModelOps {
+            fn new(waits: Vec<Result<Option<ExitStatus>, ()>>) -> Self {
+                Self {
+                    waits: waits.into(),
+                    polls_before_timeout: usize::MAX,
+                    polls: 0,
+                    scan: PgrpScan::Empty,
+                    verify: PgrpScan::Empty,
+                    direct: Ok(model_signal(libc::SIGKILL)),
+                    calls: Vec::new(),
+                }
+            }
+
+            fn count(&self, call: &str) -> usize {
+                self.calls.iter().filter(|c| **c == call).count()
+            }
+        }
+
+        impl IsolatedGroupOps for ModelOps {
+            fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()> {
+                self.calls.push("try_wait");
+                self.waits.pop_front().unwrap_or(Ok(None))
+            }
+
+            fn timed_out(&self) -> bool {
+                self.polls >= self.polls_before_timeout
+            }
+
+            fn pause(&mut self) {
+                self.polls += 1;
+            }
+
+            fn scan(&mut self) -> PgrpScan {
+                self.calls.push("scan");
+                self.scan.clone()
+            }
+
+            fn kill_group(&mut self, _deadline: Instant) -> KillCmd {
+                self.calls.push("kill_group");
+                KillCmd::Exited(Some(0))
+            }
+
+            fn reap_direct_bounded(
+                &mut self,
+                _bound: Duration,
+            ) -> Result<ExitStatus, &'static str> {
+                self.calls.push("reap_direct");
+                self.direct
+            }
+
+            fn verify_empty(&mut self, _deadline: Instant) -> PgrpScan {
+                self.calls.push("verify");
+                self.verify.clone()
+            }
+
+            fn reap_sentinel(&mut self, _bound: Duration) -> Result<ExitStatus, &'static str> {
+                self.calls.push("reap_sentinel");
+                Ok(model_signal(libc::SIGKILL))
+            }
+        }
+
+        fn model_exit(code: i32) -> ExitStatus {
+            std::os::unix::process::ExitStatusExt::from_raw(code << 8)
+        }
+
+        fn model_signal(sig: i32) -> ExitStatus {
+            std::os::unix::process::ExitStatusExt::from_raw(sig)
+        }
+
+        const CLEANUP_SEQ: [&str; 4] = ["scan", "kill_group", "verify", "reap_sentinel"];
+
+        #[test]
+        fn isolated_group_success_with_residual_is_cleaned_then_fails() {
+            let mut m = ModelOps::new(vec![Ok(Some(model_exit(0)))]);
+            m.scan = PgrpScan::Residual {
+                live: vec![4242],
+                unreaped: vec![],
+            };
+            let report = drive_isolated_group(&mut m);
+            assert!(!report.passed());
+            assert_eq!(report.failure_classes(), vec!["residual_live"]);
+            assert_eq!(m.count("kill_group"), 1);
+            assert_eq!(&m.calls[1..], &CLEANUP_SEQ);
+            assert_eq!(report.cleanup.after, PgrpScan::Empty);
+        }
+
+        #[test]
+        fn isolated_group_nonzero_exit_reports_failed_cleanup() {
+            let mut m = ModelOps::new(vec![Ok(Some(model_exit(3)))]);
+            m.verify = PgrpScan::Residual {
+                live: vec![],
+                unreaped: vec![77],
+            };
+            let report = drive_isolated_group(&mut m);
+            assert_eq!(report.exit, DirectExit::Exited(model_exit(3)));
+            assert_eq!(
+                report.failure_classes(),
+                vec!["child_failed", "cleanup_failed"]
+            );
+            assert_eq!(m.count("kill_group"), 1);
+            assert_eq!(m.count("reap_direct"), 0);
+        }
+
+        #[test]
+        fn isolated_group_timeout_cleans_then_reaps_direct_bounded() {
+            let mut m = ModelOps::new(vec![]);
+            m.polls_before_timeout = 2;
+            m.scan = PgrpScan::Residual {
+                live: vec![9, 10],
+                unreaped: vec![],
+            };
+            m.verify = PgrpScan::Residual {
+                live: vec![10],
+                unreaped: vec![],
+            };
+            m.direct = Err("timed_out");
+            let report = drive_isolated_group(&mut m);
+            assert_eq!(report.exit, DirectExit::TimedOut);
+            assert_eq!(
+                report.failure_classes(),
+                vec![
+                    "timed_out",
+                    "residual_live",
+                    "direct_unreaped",
+                    "cleanup_failed"
+                ]
+            );
+            assert_eq!(
+                &m.calls[3..],
+                &[
+                    "scan",
+                    "kill_group",
+                    "reap_direct",
+                    "verify",
+                    "reap_sentinel"
+                ]
+            );
+            assert_eq!(m.count("reap_direct"), 1);
+        }
+
+        #[test]
+        fn isolated_group_wait_error_still_cleans() {
+            let mut m = ModelOps::new(vec![Err(())]);
+            let report = drive_isolated_group(&mut m);
+            assert_eq!(report.failure_classes(), vec!["wait_error"]);
+            assert_eq!(m.count("kill_group"), 1);
+            assert_eq!(m.count("reap_direct"), 1);
+        }
+
+        #[test]
+        fn isolated_group_scan_unavailable_never_passes() {
+            let mut m = ModelOps::new(vec![Ok(Some(model_exit(0)))]);
+            m.scan = PgrpScan::Unavailable("proc_root_unreadable");
+            let report = drive_isolated_group(&mut m);
+            assert_eq!(report.failure_classes(), vec!["scan_unavailable"]);
+        }
+
+        #[test]
+        fn isolated_group_clean_success_passes() {
+            let mut m = ModelOps::new(vec![Ok(None), Ok(Some(model_exit(0)))]);
+            let report = drive_isolated_group(&mut m);
+            assert!(report.passed(), "{report:?}");
+            assert_eq!(&m.calls[2..], &CLEANUP_SEQ);
+        }
+
+        #[test]
+        fn pgrp_scan_distinguishes_unavailable_live_unreaped_and_gone() {
+            let missing =
+                std::env::temp_dir().join(format!("pc08a-noproc-{}", random_id().ok().unwrap()));
+            assert_eq!(
+                pgrp_scan_at(&missing, 500, 500),
+                PgrpScan::Unavailable("proc_root_unreadable")
+            );
+
+            let root =
+                std::env::temp_dir().join(format!("pc08a-fakeproc-{}", random_id().ok().unwrap()));
+            struct RootGuard(PathBuf);
+            impl Drop for RootGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _root_guard = RootGuard(root.clone());
+            let put = |pid: &str, stat: Option<&str>| {
+                let d = root.join(pid);
+                std::fs::create_dir_all(&d).unwrap();
+                if let Some(s) = stat {
+                    std::fs::write(d.join("stat"), s).unwrap();
+                }
+            };
+            put("100", Some("100 (sleep) S 1 500 500 0 -1"));
+            put("101", Some("101 (a) b) Z 1 500 500 0 -1"));
+            put("102", Some("102 (other) R 1 600 600 0 -1"));
+            put("500", Some("500 (sleep) S 1 500 500 0 -1"));
+            put("103", None);
+            put("self", None);
+            assert_eq!(
+                pgrp_scan_at(&root, 500, 500),
+                PgrpScan::Residual {
+                    live: vec![100],
+                    unreaped: vec![101],
+                }
+            );
+            assert_eq!(pgrp_scan_at(&root, 700, 700), PgrpScan::Empty);
+            put("104", Some("garbage"));
+            assert_eq!(
+                pgrp_scan_at(&root, 500, 500),
+                PgrpScan::Unavailable("proc_stat_malformed")
+            );
+        }
+
+        #[test]
+        fn join_handle_bounded_hands_back_blocked_helper() {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let h = thread::spawn(move || {
+                let _ = rx.recv();
+            });
+            let JoinOutcome::NotFinished(h) = join_handle_bounded(h, Duration::from_millis(20))
+            else {
+                panic!("blocked helper must be handed back unfinished");
+            };
+            tx.send(()).unwrap();
+            assert_eq!(
+                join_handle_bounded(h, Duration::from_secs(2)).label(),
+                "joined"
+            );
+        }
+
+        #[test]
+        fn pipe_holding_reader_times_out_then_settles_after_writer_close() {
+            let (r, w) = std::io::pipe().unwrap();
+            let Err(fail) = read_exact_keeping_bounded(r, 1, Duration::from_millis(30)) else {
+                panic!("reader without writer data must time out");
+            };
+            assert_eq!(fail.reason, "timed_out");
+            drop(w);
+            assert_eq!(
+                fail.settle(Duration::from_secs(2)),
+                "reason=timed_out reader=joined"
+            );
+        }
     }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    use isolated_group::{
+        join_handle_bounded, kill_reap_bounded, read_exact_keeping_bounded, read_to_end_bounded,
+        run_child_bounded, wait_child_bounded,
+    };
 
     #[cfg(all(
         target_os = "linux",
@@ -8857,9 +9397,10 @@ mod tests {
     ))]
     impl Drop for ObserverChildGuard {
         fn drop(&mut self) {
-            if let Some(mut p) = self.p.take() {
-                let _ = p.kill();
-                let _ = p.wait();
+            if let Some(mut p) = self.p.take()
+                && kill_reap_bounded(&mut p, Duration::from_secs(3)).is_err()
+            {
+                std::process::exit(1);
             }
             if !self.passed && !reap_all_adopted_bounded(Duration::from_secs(3)) {
                 std::process::exit(1);
@@ -8950,10 +9491,13 @@ mod tests {
             }
             Err(_) => {
                 let _ = p.kill();
-                let _ = p.wait();
-                join_handle_bounded(handle, Duration::from_secs(1));
-                let _ = reap_all_adopted_bounded(Duration::from_secs(3));
-                panic!("timed out waiting for PCRY_MSG from P");
+                let p_reap = wait_child_bounded(p, Duration::from_secs(3));
+                let reader = join_handle_bounded(handle, Duration::from_secs(1));
+                let adopted_reaped = reap_all_adopted_bounded(Duration::from_secs(3));
+                panic!(
+                    "timed out waiting for PCRY_MSG from P; p_reap={p_reap:?} reader={} adopted_reaped={adopted_reaped}",
+                    reader.label()
+                );
             }
         }
     }
@@ -9141,13 +9685,13 @@ mod tests {
                     let (f_byte, _fork_r) =
                         match read_exact_keeping_bounded(fork_r, 1, Duration::from_secs(5)) {
                             Ok(ok) => ok,
-                            Err((reason, handle)) => {
-                                if let Some(mut p) = p_guard.p.take() {
+                            Err(fail) => {
+                                let p_reap = p_guard.p.take().map(|mut p| {
                                     let _ = p.kill();
-                                    let _ = p.wait();
-                                }
-                                join_handle_bounded(handle, Duration::from_secs(1));
-                                panic!("C forked signal failed: {reason}");
+                                    wait_child_bounded(&mut p, Duration::from_secs(3))
+                                });
+                                let settled = fail.settle(Duration::from_secs(1));
+                                panic!("C forked signal failed: {settled} p_reap={p_reap:?}");
                             }
                         };
                     assert_eq!(f_byte, vec![b'F']);
@@ -9278,6 +9822,13 @@ mod tests {
         let dir_id = random_id().ok().unwrap();
         let dir = std::env::temp_dir().join(format!("pc08a-pdeath-{dir_id}"));
         std::fs::create_dir_all(&dir).unwrap();
+        struct PdeathDirGuard(PathBuf);
+        impl Drop for PdeathDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _dir_guard = PdeathDirGuard(dir.clone());
         let m_s2a = dir.join("s2a.marker");
         let m_s2b2 = dir.join("s2b2.marker");
 
@@ -9290,10 +9841,11 @@ mod tests {
                 .env("PCRY_PARENT_DEATH_SCENARIO", scenario)
                 .env("PCRY_S2A_MARKER", &m_s2a)
                 .env("PCRY_S2B2_MARKER", &m_s2b2);
-            let st = run_child_bounded(&mut cmd, Duration::from_secs(30));
+            let report = run_child_bounded(&mut cmd, Duration::from_secs(30));
             assert!(
-                st.success(),
-                "isolated parent-death scenario {scenario} failed"
+                report.passed(),
+                "isolated parent-death scenario {scenario} failed: classes={:?} report={report:?}",
+                report.failure_classes()
             );
         }
         assert!(!m_s2a.exists(), "s2a must _exit(127) before execve");
@@ -9315,19 +9867,17 @@ mod tests {
         let s1_neg_err = match s1_neg_res {
             Ok((_, r)) => {
                 drop(r);
-                let _ = s1_neg.kill();
-                let _ = s1_neg.wait();
-                panic!("s1 zero-input unexpectedly reported ready");
+                let reap = kill_reap_bounded(&mut s1_neg, Duration::from_secs(3));
+                panic!("s1 zero-input unexpectedly reported ready; reap={reap:?}");
             }
-            Err((reason, handle)) => {
+            Err(fail) => {
                 drop(_s1_neg_stdin);
-                let _ = s1_neg.kill();
-                let _ = s1_neg.wait();
-                join_handle_bounded(handle, Duration::from_secs(1));
-                reason
+                let reap = kill_reap_bounded(&mut s1_neg, Duration::from_secs(3));
+                assert!(reap.is_ok(), "s1 zero-input child not reaped: {reap:?}");
+                fail.settle(Duration::from_secs(1))
             }
         };
-        assert_eq!(s1_neg_err, "timed_out");
+        assert_eq!(s1_neg_err, "reason=timed_out reader=joined");
 
         // S5: Short-lived caller thread submits via real pcryoxy-spawner and exits
         //     completely while child /proc/<pid> is alive at S5_READY -> main thread
@@ -9336,8 +9886,7 @@ mod tests {
         impl Drop for ChildKillGuard {
             fn drop(&mut self) {
                 if let Some(mut c) = self.0.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    let _ = kill_reap_bounded(&mut c, Duration::from_secs(3));
                 }
             }
         }
@@ -9365,10 +9914,13 @@ mod tests {
             match read_exact_keeping_bounded(s5_stderr, "S5_READY\n".len(), Duration::from_secs(2))
             {
                 Ok(ok) => ok,
-                Err((reason, handle)) => {
-                    drop(s5_kill);
-                    join_handle_bounded(handle, Duration::from_secs(1));
-                    panic!("s5 READY failed: {reason}");
+                Err(fail) => {
+                    let reap = s5_kill
+                        .0
+                        .take()
+                        .map(|mut c| kill_reap_bounded(&mut c, Duration::from_secs(3)));
+                    let settled = fail.settle(Duration::from_secs(1));
+                    panic!("s5 READY failed: {settled} reap={reap:?}");
                 }
             };
         assert_eq!(s5_ready, b"S5_READY\n");
@@ -9380,18 +9932,20 @@ mod tests {
         drop(s5_stdin);
         let s5_out = match read_to_end_bounded(s5_stderr, Duration::from_secs(2)) {
             Ok(out) => out,
-            Err((reason, handle)) => {
-                drop(s5_kill);
-                join_handle_bounded(handle, Duration::from_secs(1));
-                panic!("s5 read s5_ok failed: {reason}");
+            Err(fail) => {
+                let reap = s5_kill
+                    .0
+                    .take()
+                    .map(|mut c| kill_reap_bounded(&mut c, Duration::from_secs(3)));
+                let settled = fail.settle(Duration::from_secs(1));
+                panic!("s5 read s5_ok failed: {settled} reap={reap:?}");
             }
         };
         assert_eq!(s5_out, b"s5_ok");
         let mut s5_child = s5_kill.0.take().unwrap();
         let st_s5 = wait_child_bounded(&mut s5_child, Duration::from_secs(2)).unwrap_or_else(|e| {
-            let _ = s5_child.kill();
-            let _ = s5_child.wait();
-            panic!("s5 wait failed: {e}");
+            let reap = kill_reap_bounded(&mut s5_child, Duration::from_secs(3));
+            panic!("s5 wait failed: {e} reap={reap:?}");
         });
         assert!(st_s5.success());
         drop(s5_guard);
@@ -9487,20 +10041,23 @@ mod tests {
         let (_, early_stderr) =
             match read_exact_keeping_bounded(early_stderr, 1, Duration::from_secs(2)) {
                 Ok(ok) => ok,
-                Err((reason, handle)) => {
-                    drop(early_kill);
-                    join_handle_bounded(handle, Duration::from_secs(1));
-                    panic!("early close read 1 failed: {reason}");
+                Err(fail) => {
+                    let reap = early_kill
+                        .0
+                        .take()
+                        .map(|mut c| kill_reap_bounded(&mut c, Duration::from_secs(3)));
+                    let settled = fail.settle(Duration::from_secs(1));
+                    panic!("early close read 1 failed: {settled} reap={reap:?}");
                 }
             };
-        // Close output read-end while parent stays alive -> child receives SIGPIPE.
+        // Close output read-end while parent stays alive; only non-success is asserted
+        // (the terminating signal is not claimed here).
         drop(early_stderr);
         let mut early_child = early_kill.0.take().unwrap();
         let early_st =
             wait_child_bounded(&mut early_child, Duration::from_secs(2)).unwrap_or_else(|e| {
-                let _ = early_child.kill();
-                let _ = early_child.wait();
-                panic!("early close wait failed: {e}");
+                let reap = kill_reap_bounded(&mut early_child, Duration::from_secs(3));
+                panic!("early close wait failed: {e} reap={reap:?}");
             });
         assert!(!early_st.success());
 
@@ -9693,8 +10250,12 @@ mod tests {
             .arg("--ignored")
             .arg("--nocapture")
             .env("PCRY_REAL_S3_ROLE", "observer");
-        let st = run_child_bounded(&mut cmd_o, Duration::from_secs(60));
-        assert!(st.success());
+        let report = run_child_bounded(&mut cmd_o, Duration::from_secs(60));
+        assert!(
+            report.passed(),
+            "real-core S3 isolated topology failed: classes={:?} report={report:?}",
+            report.failure_classes()
+        );
 
         let path = PathBuf::from(
             std::env::var("PC07_XRAY_BIN").expect("PC07_XRAY_BIN must name the pinned core"),
