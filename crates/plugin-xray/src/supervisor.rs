@@ -147,6 +147,8 @@ impl VerifiedCore {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn still_matches_before(&self, deadline: Instant) -> Result<(), CoreError> {
         use std::os::unix::fs::FileExt;
+        #[cfg(test)]
+        REHASH_CALL_COUNT.fetch_add(1, Ordering::AcqRel);
         if Instant::now() >= deadline {
             return Err(CoreError::Unavailable);
         }
@@ -546,8 +548,16 @@ impl VerifiedCore {
         if let Some(assets) = &self.asset_dir {
             command.env("XRAY_LOCATION_ASSET", assets);
         }
-        let expected_ppid = std::process::id() as libc::pid_t;
-        pdeathsig_spawn::install_pdeathsig(&mut command, expected_ppid);
+        #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
+        {
+            let expected_ppid = std::process::id() as libc::pid_t;
+            pdeathsig_spawn::install_pdeathsig(&mut command, expected_ppid);
+        }
+        #[cfg(not(all(target_env = "gnu", target_pointer_width = "64")))]
+        {
+            let _ = &mut command;
+            return Err(CoreError::UnsupportedCapability);
+        }
         Ok(OwnedSpawnCommand {
             _executable_handle: Some(Arc::clone(&self.held)),
             command,
@@ -852,7 +862,12 @@ fn drain_capped<R: Read>(mut source: R) -> (crate::SecretBuf, ReadOutcome) {
     (output, outcome)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_env = "gnu",
+    target_pointer_width = "64"
+))]
 mod pdeathsig_spawn {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -987,6 +1002,7 @@ impl Drop for ConversionRequestGuard {
 struct BufferSlotGuard {
     trace: Option<Arc<ReapTrace>>,
     handed_off: bool,
+    allocated: bool,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -999,8 +1015,13 @@ impl BufferSlotGuard {
             .map(|_| Self {
                 trace,
                 handed_off: false,
+                allocated: false,
             })
             .map_err(|_| CoreError::Unavailable)
+    }
+
+    fn mark_allocated(&mut self) {
+        self.allocated = true;
     }
 }
 
@@ -1009,6 +1030,7 @@ impl Drop for BufferSlotGuard {
     fn drop(&mut self) {
         ACTIVE_PLAINTEXT_BUFFERS.fetch_sub(1, Ordering::AcqRel);
         if !self.handed_off
+            && self.allocated
             && let Some(trace) = &self.trace
         {
             trace.record_buffer_zeroized();
@@ -1077,6 +1099,7 @@ enum ConversionStopReason {
 enum ChildExecStage {
     NotForked,
     ForkedNotExeced,
+    SpawnedAwaitingTargetEvidence,
     Execed,
     SpawnIndeterminateAtReturn,
     FinallyReaped,
@@ -1169,6 +1192,19 @@ impl ReapTrace {
         if matches!(
             d.exec_stage,
             ChildExecStage::NotForked | ChildExecStage::SpawnIndeterminateAtReturn
+        ) {
+            d.exec_stage = ChildExecStage::SpawnedAwaitingTargetEvidence;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn record_target_execed(&self) {
+        let mut d = self.data.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(
+            d.exec_stage,
+            ChildExecStage::NotForked
+                | ChildExecStage::SpawnedAwaitingTargetEvidence
+                | ChildExecStage::SpawnIndeterminateAtReturn
         ) {
             d.exec_stage = ChildExecStage::Execed;
         }
@@ -1305,6 +1341,22 @@ fn convert_parsed_traced(
         }
         return Err(CoreError::Unavailable);
     }
+    let Ok(_req_guard) = ConversionRequestGuard::try_acquire() else {
+        if let Some(t) = &trace {
+            let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
+            d.stop_reason = Some(ConversionStopReason::ConcurrentCapRejected);
+            d.t_return = Some(Instant::now());
+        }
+        return Err(CoreError::Unavailable);
+    };
+    let Ok(buffer_slot) = BufferSlotGuard::try_acquire(trace.as_ref().map(Arc::clone)) else {
+        if let Some(t) = &trace {
+            let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
+            d.stop_reason = Some(ConversionStopReason::PlaintextBufferCapRejected);
+            d.t_return = Some(Instant::now());
+        }
+        return Err(CoreError::Unavailable);
+    };
     if let Some(t) = &trace {
         let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
         d.t_rehash_start = Some(Instant::now());
@@ -1341,7 +1393,13 @@ fn convert_parsed_traced(
         }
         return Err(CoreError::Unavailable);
     }
-    let guarded = run_conversion_owned(owned, json, deadline, trace.as_ref().map(Arc::clone))?;
+    let guarded = run_conversion_owned_with_guards(
+        owned,
+        json,
+        deadline,
+        buffer_slot,
+        trace.as_ref().map(Arc::clone),
+    )?;
     let res = parse_product_within_deadline(guarded, deadline, trace.as_ref());
     if let Some(t) = &trace {
         let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
@@ -1566,6 +1624,10 @@ fn read_pipe_bounded(
             );
         };
         let mut output = crate::SecretBuf::with_capacity(1 << 16);
+        let mut slot = slot;
+        slot.mark_allocated();
+        #[cfg(test)]
+        maybe_pause_reader_for_test();
         let mut chunk = Zeroizing::new([0u8; 1 << 14]);
         loop {
             match wait_pipe_ready(io_deadline, cancelled, cancel, || rx.readable()).await {
@@ -1613,9 +1675,34 @@ struct PendingReap {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct WorkerJoinTracker {
+    remaining: AtomicUsize,
+    trace: Option<Arc<ReapTrace>>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl WorkerJoinTracker {
+    fn new(count: usize, trace: Option<Arc<ReapTrace>>) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: AtomicUsize::new(count),
+            trace,
+        })
+    }
+
+    fn mark_one_joined(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(trace) = &self.trace
+        {
+            trace.record_workers_joined();
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct PendingJoin {
     handle: thread::JoinHandle<()>,
     next_retry: Instant,
+    join_tracker: Option<Arc<WorkerJoinTracker>>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1705,6 +1792,41 @@ static REAP_TRY_WAIT_FAULT: AtomicBool = AtomicBool::new(false);
 static REAPER_SPAWN_FAULT: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAPER_SPAWN_FAULT_ONCE: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAPER_SPAWN_FAIL_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REHASH_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+type ReaderPauseGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static READER_PAUSE_GATES: OnceLock<Mutex<VecDeque<ReaderPauseGate>>> = OnceLock::new();
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn push_reader_pause_gate(gate: ReaderPauseGate) {
+    READER_PAUSE_GATES
+        .get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push_back(gate);
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn clear_reader_pause_gates() {
+    if let Some(cell) = READER_PAUSE_GATES.get() {
+        cell.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn maybe_pause_reader_for_test() {
+    let gate = READER_PAUSE_GATES
+        .get()
+        .and_then(|cell| cell.lock().unwrap_or_else(|p| p.into_inner()).pop_front());
+    if let Some((entered_tx, release_rx)) = gate {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }
+}
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAP_WAIT_FAULT: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -1857,6 +1979,11 @@ where
         }
         if REAPER_SPAWN_FAULT.load(Ordering::Acquire)
             || REAPER_SPAWN_FAULT_ONCE.swap(false, Ordering::AcqRel)
+            || REAPER_SPAWN_FAIL_COUNT
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n > 0).then_some(n - 1)
+                })
+                .is_ok()
         {
             return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
         }
@@ -2026,8 +2153,15 @@ fn reaper_recovery_loop() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn ensure_recovery_driver_running(deadline: Instant) -> Result<(), CoreError> {
-    let (mutex, cvar) = reaper_sync();
+fn ensure_recovery_driver_running_on<F>(
+    sync: &(Mutex<ReaperState>, Condvar),
+    deadline: Instant,
+    mut spawn_fn: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let (mutex, cvar) = sync;
     let mut state = mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2049,7 +2183,7 @@ fn ensure_recovery_driver_running(deadline: Instant) -> Result<(), CoreError> {
             RecoveryDriverState::NotStarted => {
                 state.recovery_driver = RecoveryDriverState::Starting;
                 drop(state);
-                let spawned = spawn_recovery_driver_thread(reaper_recovery_loop);
+                let spawned = spawn_fn();
                 state = mutex
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2075,6 +2209,13 @@ fn ensure_recovery_driver_running(deadline: Instant) -> Result<(), CoreError> {
             }
         }
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn ensure_recovery_driver_running(deadline: Instant) -> Result<(), CoreError> {
+    ensure_recovery_driver_running_on(reaper_sync(), deadline, || {
+        spawn_recovery_driver_thread(reaper_recovery_loop).map(|_| ())
+    })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2259,7 +2400,10 @@ fn park_for_reap_guarded(
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn park_worker_join(handle: thread::JoinHandle<()>) {
+fn park_worker_join_tracked(
+    handle: thread::JoinHandle<()>,
+    join_tracker: Option<Arc<WorkerJoinTracker>>,
+) {
     let (mutex, cvar) = reaper_sync();
     let mut state = mutex
         .lock()
@@ -2267,8 +2411,15 @@ fn park_worker_join(handle: thread::JoinHandle<()>) {
     state.pending_joins.push_back(PendingJoin {
         handle,
         next_retry: Instant::now(),
+        join_tracker,
     });
     notify_reaper_after_park_locked(&mut state, cvar);
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn park_worker_join(handle: thread::JoinHandle<()>) {
+    let _ = ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2));
+    park_worker_join_tracked(handle, None);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2364,8 +2515,11 @@ fn reaper_loop(my_gen: u64) {
                 state.in_flight_joins += 1;
                 let mut step_guard = JoinStepGuard(Some(entry));
                 drop(state);
-                let handle = step_guard.0.take().expect("entry present").handle;
-                let _ = handle.join();
+                let taken = step_guard.0.take().expect("entry present");
+                let _ = taken.handle.join();
+                if let Some(tracker) = &taken.join_tracker {
+                    tracker.mark_one_joined();
+                }
                 state = mutex
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2784,6 +2938,9 @@ fn wait_reaper_idle(bound: Duration) {
     {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
+            if std::thread::panicking() {
+                return;
+            }
             panic!(
                 "reaper did not become idle: status_stopped={}, pending={}, joins={}, active={}, reserved={}, in_flight_reaps={}, in_flight_joins={}",
                 state.status == ReaperStatus::Stopped,
@@ -2844,6 +3001,7 @@ fn reap_with_guard_traced(
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn reap(child: Child, deadline: Instant) -> Result<(), CoreError> {
+    let _ = ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2));
     reap_with_guard_traced(child, deadline, None, None)
 }
 
@@ -2854,7 +3012,11 @@ fn cancel_io(cancelled: &AtomicBool, cancel: &tokio::sync::Notify) {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn join_worker_bounded(handle: thread::JoinHandle<()>, deadline: Instant) {
+fn join_worker_bounded(
+    handle: thread::JoinHandle<()>,
+    deadline: Instant,
+    join_tracker: Option<Arc<WorkerJoinTracker>>,
+) {
     while !handle.is_finished() && Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         thread::sleep(Duration::from_millis(1).min(remaining));
@@ -2870,8 +3032,11 @@ fn join_worker_bounded(handle: thread::JoinHandle<()>, deadline: Instant) {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.joined_workers += 1;
         }
+        if let Some(tracker) = &join_tracker {
+            tracker.mark_one_joined();
+        }
     } else {
-        park_worker_join(handle);
+        park_worker_join_tracked(handle, join_tracker);
     }
 }
 
@@ -3230,7 +3395,7 @@ fn cancel_spawn_request(
     slot_res
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn run_conversion_owned(
     owned: OwnedSpawnCommand,
     json: &[u8],
@@ -3261,6 +3426,25 @@ fn run_conversion_owned(
         }
         return Err(CoreError::Unavailable);
     };
+    run_conversion_owned_with_guards(owned, json, deadline, buffer_slot, trace)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_conversion_owned_with_guards(
+    owned: OwnedSpawnCommand,
+    json: &[u8],
+    deadline: Instant,
+    buffer_slot: BufferSlotGuard,
+    trace: Option<Arc<ReapTrace>>,
+) -> Result<GuardedSecretBuf, CoreError> {
+    if Instant::now() >= deadline {
+        if let Some(t) = &trace {
+            let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
+            d.stop_reason = Some(ConversionStopReason::InvalidBudget);
+            d.t_return = Some(Instant::now());
+        }
+        return Err(CoreError::Unavailable);
+    }
     let reaper_guard = match ConversionReaperGuard::acquire(deadline) {
         Ok(g) => g,
         Err(err) => {
@@ -3378,7 +3562,13 @@ fn run_conversion_owned(
                     drop(mc);
                     if let Some(t) = &trace {
                         let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
-                        d.exec_stage = ChildExecStage::SpawnIndeterminateAtReturn;
+                        if matches!(
+                            d.exec_stage,
+                            ChildExecStage::NotForked
+                                | ChildExecStage::SpawnedAwaitingTargetEvidence
+                        ) {
+                            d.exec_stage = ChildExecStage::SpawnIndeterminateAtReturn;
+                        }
                         d.stop_reason = Some(ConversionStopReason::TimedOutWhileSpawning);
                         d.t_return = Some(Instant::now());
                     }
@@ -3511,11 +3701,11 @@ fn run_conversion_owned(
             cancel_io(&cancelled, &cancel);
             drop(receiver);
             IN_FLIGHT.fetch_sub(1, Ordering::Release);
+            let join_tracker = WorkerJoinTracker::new(1, trace.as_ref().map(Arc::clone));
             let reap_res =
                 reap_with_guard_traced(child, deadline, Some(&mut reaper_guard), child_trace);
-            join_worker_bounded(writer, deadline);
+            join_worker_bounded(writer, deadline, Some(join_tracker));
             if let Some(t) = &trace {
-                t.record_workers_joined();
                 let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                 d.stop_reason = Some(ConversionStopReason::PostSpawnWorkerSetupFailed);
                 d.t_return = Some(Instant::now());
@@ -3525,6 +3715,7 @@ fn run_conversion_owned(
         }
     };
 
+    let join_tracker = WorkerJoinTracker::new(2, trace.as_ref().map(Arc::clone));
     let mut reader_output: Option<GuardedSecretBuf> = None;
     let mut reader_outcome: Option<ReadOutcome> = None;
     let mut writer_outcome: Option<WriteOutcome> = None;
@@ -3550,10 +3741,9 @@ fn run_conversion_owned(
         drop(receiver);
         let reap_res =
             reap_with_guard_traced(child, deadline, Some(&mut reaper_guard), child_trace);
-        join_worker_bounded(writer, deadline);
-        join_worker_bounded(reader, deadline);
+        join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+        join_worker_bounded(reader, deadline, Some(join_tracker));
         if let Some(t) = &trace {
-            t.record_workers_joined();
             let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
             d.stop_reason = Some(ConversionStopReason::RuntimeIoDeadlineExpired);
             d.t_return = Some(Instant::now());
@@ -3568,10 +3758,9 @@ fn run_conversion_owned(
             cancel_io(&cancelled, &cancel);
             let reap_res =
                 reap_with_guard_traced(child, deadline, Some(&mut reaper_guard), child_trace);
-            join_worker_bounded(writer, deadline);
-            join_worker_bounded(reader, deadline);
+            join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+            join_worker_bounded(reader, deadline, Some(join_tracker));
             if let Some(t) = &trace {
-                t.record_workers_joined();
                 let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                 d.stop_reason = Some(ConversionStopReason::RuntimeOverLimit);
                 d.t_return = Some(Instant::now());
@@ -3584,10 +3773,9 @@ fn run_conversion_owned(
             cancel_io(&cancelled, &cancel);
             let reap_res =
                 reap_with_guard_traced(child, deadline, Some(&mut reaper_guard), child_trace);
-            join_worker_bounded(writer, deadline);
-            join_worker_bounded(reader, deadline);
+            join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+            join_worker_bounded(reader, deadline, Some(join_tracker));
             if let Some(t) = &trace {
-                t.record_workers_joined();
                 let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                 d.stop_reason = Some(ConversionStopReason::RuntimeIoDeadlineExpired);
                 d.t_return = Some(Instant::now());
@@ -3600,10 +3788,9 @@ fn run_conversion_owned(
             cancel_io(&cancelled, &cancel);
             let reap_res =
                 reap_with_guard_traced(child, deadline, Some(&mut reaper_guard), child_trace);
-            join_worker_bounded(writer, deadline);
-            join_worker_bounded(reader, deadline);
+            join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+            join_worker_bounded(reader, deadline, Some(join_tracker));
             if let Some(t) = &trace {
-                t.record_workers_joined();
                 let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                 d.stop_reason = Some(ConversionStopReason::RuntimeReaderFailed);
                 d.t_return = Some(Instant::now());
@@ -3626,10 +3813,9 @@ fn run_conversion_owned(
         cancel_io(&cancelled, &cancel);
         let reap_res =
             reap_with_guard_traced(child, deadline, Some(&mut reaper_guard), child_trace);
-        join_worker_bounded(writer, deadline);
-        join_worker_bounded(reader, deadline);
+        join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+        join_worker_bounded(reader, deadline, Some(join_tracker));
         if let Some(t) = &trace {
-            t.record_workers_joined();
             let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
             d.stop_reason = Some(ConversionStopReason::ChildWaitDeadlineExpired);
             d.t_return = Some(Instant::now());
@@ -3641,6 +3827,7 @@ fn run_conversion_owned(
     match wait_with_deadline(&mut child, deadline) {
         WaitOutcome::Exited(status) if status.success() => {
             if let Some(t) = &child_trace {
+                t.record_target_execed();
                 t.record_actual_reap_status();
             }
         }
@@ -3650,10 +3837,9 @@ fn run_conversion_owned(
             }
             drop(reader_output);
             cancel_io(&cancelled, &cancel);
-            join_worker_bounded(writer, deadline);
-            join_worker_bounded(reader, deadline);
+            join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+            join_worker_bounded(reader, deadline, Some(join_tracker));
             if let Some(t) = &trace {
-                t.record_workers_joined();
                 let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                 d.stop_reason = Some(ConversionStopReason::ChildNonZeroExit);
                 d.t_return = Some(Instant::now());
@@ -3666,10 +3852,9 @@ fn run_conversion_owned(
             }
             drop(reader_output);
             cancel_io(&cancelled, &cancel);
-            join_worker_bounded(writer, deadline);
-            join_worker_bounded(reader, deadline);
+            join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+            join_worker_bounded(reader, deadline, Some(join_tracker));
             if let Some(t) = &trace {
-                t.record_workers_joined();
                 let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                 d.stop_reason = Some(ConversionStopReason::ChildExitedPastDeadline);
                 d.t_return = Some(Instant::now());
@@ -3681,10 +3866,9 @@ fn run_conversion_owned(
             cancel_io(&cancelled, &cancel);
             let reap_res =
                 reap_with_guard_traced(child, deadline, Some(&mut reaper_guard), child_trace);
-            join_worker_bounded(writer, deadline);
-            join_worker_bounded(reader, deadline);
+            join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+            join_worker_bounded(reader, deadline, Some(join_tracker));
             if let Some(t) = &trace {
-                t.record_workers_joined();
                 let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                 d.stop_reason = Some(ConversionStopReason::ChildWaitDeadlineExpired);
                 d.t_return = Some(Instant::now());
@@ -3700,10 +3884,9 @@ fn run_conversion_owned(
             if Instant::now() >= deadline {
                 drop(reader_output);
                 cancel_io(&cancelled, &cancel);
-                join_worker_bounded(writer, deadline);
-                join_worker_bounded(reader, deadline);
+                join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+                join_worker_bounded(reader, deadline, Some(join_tracker));
                 if let Some(t) = &trace {
-                    t.record_workers_joined();
                     let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                     d.stop_reason = Some(ConversionStopReason::ChildWaitDeadlineExpired);
                     d.t_return = Some(Instant::now());
@@ -3716,10 +3899,9 @@ fn run_conversion_owned(
                 Err(_) => {
                     drop(reader_output);
                     cancel_io(&cancelled, &cancel);
-                    join_worker_bounded(writer, deadline);
-                    join_worker_bounded(reader, deadline);
+                    join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+                    join_worker_bounded(reader, deadline, Some(join_tracker));
                     if let Some(t) = &trace {
-                        t.record_workers_joined();
                         let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                         d.stop_reason = Some(ConversionStopReason::ChildWaitDeadlineExpired);
                         d.t_return = Some(Instant::now());
@@ -3729,11 +3911,8 @@ fn run_conversion_owned(
             }
         }
     };
-    join_worker_bounded(writer, deadline);
-    join_worker_bounded(reader, deadline);
-    if let Some(t) = &trace {
-        t.record_workers_joined();
-    }
+    join_worker_bounded(writer, deadline, Some(Arc::clone(&join_tracker)));
+    join_worker_bounded(reader, deadline, Some(join_tracker));
     if Instant::now() >= deadline {
         drop(reader_output);
         if let Some(t) = &trace {
@@ -3764,6 +3943,9 @@ fn run_conversion_owned(
     }
     let output = reader_output.expect("the reader reported");
     if output.buf.len() > 0 {
+        if let Some(t) = &trace {
+            t.record_target_execed();
+        }
         Ok(output)
     } else {
         if let Some(t) = &trace {
@@ -3781,8 +3963,16 @@ fn run_conversion(
     json: &[u8],
     deadline: Instant,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    let expected_ppid = std::process::id() as libc::pid_t;
-    pdeathsig_spawn::install_pdeathsig(&mut command, expected_ppid);
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
+    {
+        let expected_ppid = std::process::id() as libc::pid_t;
+        pdeathsig_spawn::install_pdeathsig(&mut command, expected_ppid);
+    }
+    #[cfg(not(all(target_env = "gnu", target_pointer_width = "64")))]
+    {
+        let _ = (&mut command, json, deadline);
+        return Err(CoreError::UnsupportedCapability);
+    }
     let owned = OwnedSpawnCommand {
         _executable_handle: None,
         command,
@@ -4052,6 +4242,8 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    use std::sync::Barrier;
 
     const LOCK: &str = r#"{"assets":[
         {"platform":"windows","architecture":"x86_64-msvc","filename":"a.zip","size":9,
@@ -6370,8 +6562,10 @@ mod tests {
             worker_gate.wait_entered(Duration::from_secs(2)),
             "worker thread did not enter gate"
         );
+        ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("recovery driver should start"));
         let started = Instant::now();
-        join_worker_bounded(handle, Instant::now() + Duration::from_millis(5));
+        join_worker_bounded(handle, Instant::now() + Duration::from_millis(5), None);
         let elapsed = started.elapsed();
         let snap = reaper_snapshot_for(None);
         worker_gate.release();
@@ -6454,7 +6648,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn reaper_startup_failure_blocks_concurrent_conversion_and_leaves_no_orphan() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::Arc;
 
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
@@ -6667,6 +6861,8 @@ mod tests {
         }
 
         // Park peer child B (40ms natural exit) and an already-finished worker handle while A is stuck.
+        ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("recovery driver should start"));
         let before_joins = joined_workers_count();
         let cb = controlled("sleep 0.04; exit 0").spawn().expect("cb spawns");
         let pb = cb.id();
@@ -6720,7 +6916,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn reaper_capacity_reserves_admitted_and_in_flight_entries_strictly_at_cap() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::Arc;
 
         struct Cleanup {
             dir: PathBuf,
@@ -7027,6 +7223,8 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
 
+        ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("recovery driver should start"));
         let before_joins = joined_workers_count();
         let finished_worker = thread::spawn(|| {});
         while !finished_worker.is_finished() {
@@ -7146,7 +7344,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn buffer_lifetime_delayed_reader_holds_cap_across_return_and_recovers() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::Arc;
 
         let _lock = conversion_test_lock();
         wait_reaper_idle(Duration::from_secs(5));
@@ -7155,54 +7353,63 @@ mod tests {
 
         // 1. Simulate 32 delayed readers holding GuardedSecretBuf across caller return
         //    (writer exited, child reaped, request returned). Capacity stays 32!
-        let release_gate = Arc::new(BoundedPauseGate::new());
-        let _release_guard = GateReleaseGuard(Arc::clone(&release_gate));
-        let mut traces = Vec::with_capacity(MAX_ACTIVE_PLAINTEXT_BUFFERS);
-        let mut handles = Vec::with_capacity(MAX_ACTIVE_PLAINTEXT_BUFFERS);
-        let ready = Arc::new(Barrier::new(MAX_ACTIVE_PLAINTEXT_BUFFERS + 1));
-
+        let mut held: Vec<(GuardedSecretBuf, Arc<ReapTrace>)> =
+            Vec::with_capacity(MAX_ACTIVE_PLAINTEXT_BUFFERS);
         for _ in 0..MAX_ACTIVE_PLAINTEXT_BUFFERS {
             let t = ReapTrace::new(Instant::now());
-            let slot = BufferSlotGuard::try_acquire(Some(Arc::clone(&t)))
-                .unwrap_or_else(|_| panic!("slot within 32 should succeed"));
-            let mut sb = crate::SecretBuf::with_capacity(128);
-            sb.extend(b"delayed-reader-secret");
-            let guarded = GuardedSecretBuf::new(sb, slot);
-            let gate = Arc::clone(&release_gate);
-            let ready_clone = Arc::clone(&ready);
-            traces.push(t);
-            handles.push(thread::spawn(move || {
-                let _held = guarded;
-                ready_clone.wait();
-                let _ = gate.enter_and_wait(Duration::from_secs(5));
-                drop(_held);
-            }));
+            let guarded = run_conversion_owned(
+                OwnedSpawnCommand {
+                    _executable_handle: None,
+                    command: controlled(
+                        "cat >/dev/null; printf 'delayed-reader-secret' >&2; exit 0",
+                    ),
+                },
+                b"{}",
+                Instant::now() + Duration::from_secs(5),
+                Some(Arc::clone(&t)),
+            )
+            .unwrap_or_else(|_| panic!("conversion within 32 should succeed"));
+            held.push((guarded, t));
         }
-        ready.wait();
         assert_eq!(
             active_plaintext_buffers_count(),
             MAX_ACTIVE_PLAINTEXT_BUFFERS
         );
         assert_eq!(concurrent_conversions_count(), 0);
 
-        // 2. 33rd conversion is immediately refused with PlaintextBufferCapRejected
-        //    (zero child created, zero 33rd SecretBuf).
+        // 2. 33rd conversion via convert_parsed_traced is immediately refused with
+        //    PlaintextBufferCapRejected (0 re-hash, zero child created, zero 33rd SecretBuf).
         let dir_id = random_id().ok().unwrap();
         let dir = std::env::temp_dir().join(format!("pc08a-bufcap-{dir_id}"));
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("should-not-spawn");
-        let cmd = OwnedSpawnCommand {
-            _executable_handle: None,
-            command: controlled(&format!("printf x > {}; exit 0", marker.display())),
-        };
+        let dummy_file = sealed_memfd::create_memfd(
+            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+        )
+        .unwrap();
+        let dummy_core = VerifiedCore::from_parts_for_test(
+            Path::new("/bin/true"),
+            None,
+            dummy_file,
+            CorePin {
+                size: 0,
+                sha256: [0u8; 32],
+            },
+        );
+        REHASH_CALL_COUNT.store(0, Ordering::Release);
         let trace_33 = ReapTrace::new(Instant::now());
-        let res_33 = run_conversion_owned(
-            cmd,
+        let res_33 = convert_parsed_traced(
+            &dummy_core,
             b"{}",
-            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
             Some(Arc::clone(&trace_33)),
         );
         assert!(matches!(res_33, Err(CoreError::Unavailable)));
+        assert_eq!(
+            REHASH_CALL_COUNT.load(Ordering::Acquire),
+            0,
+            "full buffer cap must refuse before rehash"
+        );
         assert!(!marker.exists(), "full buffer cap must refuse before spawn");
         assert_eq!(
             active_plaintext_buffers_count(),
@@ -7218,14 +7425,16 @@ mod tests {
             assert_eq!(d.buffer_disposition, BufferDisposition::NotAllocated);
         }
 
-        // 3. Release delayed readers -> slots drop after zeroization; 34th succeeds!
-        release_gate.release();
-        for h in handles {
-            h.join().unwrap();
-        }
-        assert_eq!(active_plaintext_buffers_count(), 0);
-        for t in &traces {
-            let d = t.data.lock().unwrap_or_else(|p| p.into_inner());
+        // 3. Release strictly 1 held buffer -> 31 remain, 34th succeeds while 31 stay held,
+        //    then release remaining 31 -> 0!
+        let (first_buf, first_trace) = held.remove(0);
+        drop(first_buf);
+        assert_eq!(
+            active_plaintext_buffers_count(),
+            MAX_ACTIVE_PLAINTEXT_BUFFERS - 1
+        );
+        {
+            let d = first_trace.data.lock().unwrap_or_else(|p| p.into_inner());
             assert_eq!(d.buffer_disposition, BufferDisposition::ZeroizedAndReleased);
             assert!(d.t_buffer_released.is_some());
         }
@@ -7235,6 +7444,16 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
         );
         assert!(matches!(ok, Ok(ref p) if p.as_slice() == b"ok"));
+        assert_eq!(
+            active_plaintext_buffers_count(),
+            MAX_ACTIVE_PLAINTEXT_BUFFERS - 1
+        );
+        for (buf, t) in held {
+            drop(buf);
+            let d = t.data.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(d.buffer_disposition, BufferDisposition::ZeroizedAndReleased);
+            assert!(d.t_buffer_released.is_some());
+        }
         assert_eq!(active_plaintext_buffers_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7246,6 +7465,8 @@ mod tests {
         impl Drop for Reset {
             fn drop(&mut self) {
                 THREAD_SPAWN_FAULT.store(0, Ordering::Release);
+                PAUSE_AFTER_PARSE_MS.store(0, Ordering::Release);
+                clear_reader_pause_gates();
                 clear_spawner_before_spawn_hook();
                 wait_reaper_idle(Duration::from_secs(5));
             }
@@ -7289,7 +7510,7 @@ mod tests {
                 Some(ConversionStopReason::CancelledInSpawnQueue)
             );
             assert_eq!(d.exec_stage, ChildExecStage::NotForked);
-            assert_eq!(d.buffer_disposition, BufferDisposition::ZeroizedAndReleased);
+            assert_eq!(d.buffer_disposition, BufferDisposition::NotAllocated);
         }
         gate.release();
         assert!(h1.join().unwrap().is_ok());
@@ -7343,7 +7564,120 @@ mod tests {
         clear_spawner_after_pop_hook();
         let _ = std::fs::remove_dir_all(&pop_dir);
 
-        // 2. Partial worker-spawn failure (writer fault=1, reader fault=2) releases slot to 0.
+        // 2. Writer early exit while reader is paused holding SecretBuf, plus parse pause
+        //    releasing slot on unwind/completion -> returns to 0.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        push_reader_pause_gate((entered_tx, release_rx));
+        let t_writer_exit = ReapTrace::new(Instant::now());
+        let t_writer_exit_c = std::sync::Arc::clone(&t_writer_exit);
+        let writer_exit_h = thread::spawn(move || {
+            run_conversion_owned(
+                OwnedSpawnCommand {
+                    _executable_handle: None,
+                    command: controlled("exec 0<&-; printf 'partial' >&2; exit 0"),
+                },
+                b"{}",
+                Instant::now() + Duration::from_secs(2),
+                Some(t_writer_exit_c),
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader paused holding SecretBuf");
+        assert_eq!(active_plaintext_buffers_count(), 1);
+        assert_eq!(concurrent_conversions_count(), 1);
+        let _ = release_tx.send(());
+        let _ = writer_exit_h.join().unwrap();
+        assert_eq!(active_plaintext_buffers_count(), 0);
+        assert_eq!(concurrent_conversions_count(), 0);
+
+        // 2b. Timed-out delayed reader: caller returns Err(Unavailable) while reader is still
+        //     paused -> t_workers_joined stays None until parked worker actually joins!
+        let (to_entered_tx, to_entered_rx) = std::sync::mpsc::channel();
+        let (to_release_tx, to_release_rx) = std::sync::mpsc::channel();
+        push_reader_pause_gate((to_entered_tx, to_release_rx));
+        let t_delayed = ReapTrace::new(Instant::now());
+        let t_delayed_c = std::sync::Arc::clone(&t_delayed);
+        let delayed_h = thread::spawn(move || {
+            run_conversion_owned(
+                OwnedSpawnCommand {
+                    _executable_handle: None,
+                    command: controlled("cat >/dev/null; sleep 5"),
+                },
+                b"{}",
+                Instant::now() + Duration::from_millis(60),
+                Some(t_delayed_c),
+            )
+        });
+        to_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("timed-out reader paused");
+        let delayed_res = delayed_h.join().unwrap();
+        assert!(matches!(delayed_res, Err(CoreError::Unavailable)));
+        assert_eq!(active_plaintext_buffers_count(), 1);
+        assert_eq!(concurrent_conversions_count(), 0);
+        assert!(t_delayed.data.lock().unwrap().t_workers_joined.is_none());
+        let _ = to_release_tx.send(());
+        wait_reaper_idle(Duration::from_secs(5));
+        assert_eq!(active_plaintext_buffers_count(), 0);
+        {
+            let d = t_delayed.data.lock().unwrap();
+            assert!(d.t_workers_joined.is_some());
+            assert_eq!(d.buffer_disposition, BufferDisposition::ZeroizedAndReleased);
+        }
+
+        // 2c. ConcurrentRequestGuard cap of 32 rejects 33rd convert_parsed_traced before rehash.
+        let mut req_guards = Vec::with_capacity(MAX_CONCURRENT_CONVERSIONS);
+        for _ in 0..MAX_CONCURRENT_CONVERSIONS {
+            req_guards.push(
+                ConversionRequestGuard::try_acquire()
+                    .unwrap_or_else(|_| panic!("req guard within 32 should acquire")),
+            );
+        }
+        let dummy_file = sealed_memfd::create_memfd(
+            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+        )
+        .unwrap();
+        let dummy_core = VerifiedCore::from_parts_for_test(
+            Path::new("/bin/true"),
+            None,
+            dummy_file,
+            CorePin {
+                size: 0,
+                sha256: [0u8; 32],
+            },
+        );
+        REHASH_CALL_COUNT.store(0, Ordering::Release);
+        let t_req_cap = ReapTrace::new(Instant::now());
+        let req_cap_res = convert_parsed_traced(
+            &dummy_core,
+            b"{}",
+            Duration::from_secs(1),
+            Some(std::sync::Arc::clone(&t_req_cap)),
+        );
+        assert!(matches!(req_cap_res, Err(CoreError::Unavailable)));
+        assert_eq!(REHASH_CALL_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(
+            t_req_cap.data.lock().unwrap().stop_reason,
+            Some(ConversionStopReason::ConcurrentCapRejected)
+        );
+        drop(req_guards);
+
+        PAUSE_AFTER_PARSE_MS.store(30, Ordering::Release);
+        let parse_slot =
+            BufferSlotGuard::try_acquire(None).unwrap_or_else(|_| panic!("slot acquires"));
+        let parse_buf = crate::SecretBuf::with_capacity(0);
+        let t_parse_pause = ReapTrace::new(Instant::now());
+        let _ = parse_product_within_deadline(
+            GuardedSecretBuf::new(parse_buf, parse_slot),
+            Instant::now() + Duration::from_millis(10),
+            Some(&t_parse_pause),
+        );
+        PAUSE_AFTER_PARSE_MS.store(0, Ordering::Release);
+        assert_eq!(active_plaintext_buffers_count(), 0);
+
+        // 3. Partial worker-spawn failure (writer fault=1, reader fault=2) releases slot to 0.
         for fault in [1usize, 2usize] {
             THREAD_SPAWN_FAULT.store(fault, Ordering::Release);
             let res = run_conversion(
@@ -7529,6 +7863,7 @@ mod tests {
                 REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
                 REAP_WAIT_FAULT.store(false, Ordering::Release);
                 REAPER_SPAWN_FAULT.store(false, Ordering::Release);
+                REAPER_SPAWN_FAIL_COUNT.store(0, Ordering::Release);
                 RECOVERY_DRIVER_SPAWN_FAULT.store(false, Ordering::Release);
                 wait_reaper_idle(Duration::from_secs(5));
             }
@@ -7538,26 +7873,60 @@ mod tests {
         let _reset = Reset;
         wait_reaper_idle(Duration::from_secs(5));
 
-        // 0. Isolated RecoveryDriverState first-start failure test (does not depend
-        //    on global driver order).
-        let (iso_mutex, _) = (Mutex::new(RecoveryDriverState::NotStarted), Condvar::new());
-        {
-            let mut s = iso_mutex.lock().unwrap();
-            assert_eq!(*s, RecoveryDriverState::NotStarted);
-            *s = RecoveryDriverState::Starting;
-            RECOVERY_DRIVER_SPAWN_FAULT.store(true, Ordering::Release);
-            let res = spawn_recovery_driver_thread(|| {});
-            RECOVERY_DRIVER_SPAWN_FAULT.store(false, Ordering::Release);
-            assert!(res.is_err());
-            *s = RecoveryDriverState::NotStarted;
-            assert_eq!(*s, RecoveryDriverState::NotStarted);
-        }
+        // 0. Isolated RecoveryDriverState first-start failure & retry via real
+        //    ensure_recovery_driver_running_on (NotStarted -> Starting -> NotStarted -> Running).
+        let iso_sync = (
+            Mutex::new(ReaperState {
+                pending: VecDeque::new(),
+                pending_joins: VecDeque::new(),
+                active_conversions: 0,
+                reserved_children: 0,
+                in_flight_reaps: 0,
+                in_flight_joins: 0,
+                status: ReaperStatus::Stopped,
+                recovery_driver: RecoveryDriverState::NotStarted,
+                reaper_gen: 0,
+                recovery_attempts: 0,
+                next_recovery_at: None,
+                joined_workers: 0,
+            }),
+            Condvar::new(),
+        );
+        let mut attempts = 0usize;
+        let first_err = ensure_recovery_driver_running_on(
+            &iso_sync,
+            Instant::now() + Duration::from_secs(2),
+            || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+            },
+        );
+        assert!(matches!(first_err, Err(CoreError::Unavailable)));
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            iso_sync.0.lock().unwrap().recovery_driver,
+            RecoveryDriverState::NotStarted
+        );
+        let second_ok = ensure_recovery_driver_running_on(
+            &iso_sync,
+            Instant::now() + Duration::from_secs(2),
+            || {
+                attempts += 1;
+                Ok(())
+            },
+        );
+        assert!(second_ok.is_ok());
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            iso_sync.0.lock().unwrap().recovery_driver,
+            RecoveryDriverState::Running
+        );
 
         ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2))
             .unwrap_or_else(|_| panic!("recovery driver should start"));
 
-        // 1. pending = 1, zero new traffic -> self-heals to 0 & Stopped.
-        REAPER_SPAWN_FAULT.store(true, Ordering::Release);
+        // 1. pending = 1, zero new traffic -> self-heals to 0 & Stopped (auto-retry via count).
+        REAPER_SPAWN_FAIL_COUNT.store(2, Ordering::Release);
         REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
         let c1 = direct_sleeper(60).spawn().unwrap();
         let p1 = c1.id();
@@ -7567,7 +7936,6 @@ mod tests {
         ));
         assert!(reaper_snapshot_for(Some(p1)).is_recovery_backoff);
         REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
-        REAPER_SPAWN_FAULT.store(false, Ordering::Release);
         wait_reaper_idle(Duration::from_secs(5));
         assert!(!Path::new(&format!("/proc/{p1}")).exists());
 
@@ -7733,18 +8101,17 @@ mod tests {
         );
 
         // ChildWaitDeadlineExpired
-        PAUSE_BEFORE_WAIT_MS.store(60, Ordering::Release);
+        PAUSE_BEFORE_WAIT_MS.store(0, Ordering::Release);
         let t_wait = ReapTrace::new(Instant::now());
         let r_wait = run_conversion_owned(
             OwnedSpawnCommand {
                 _executable_handle: None,
-                command: controlled("cat >/dev/null; printf 'x' >&2; sleep 5"),
+                command: controlled("cat >/dev/null; printf 'x' >&2; exec 2>&-; sleep 5"),
             },
             b"{}",
-            Instant::now() + Duration::from_millis(50),
+            Instant::now() + Duration::from_millis(200),
             Some(std::sync::Arc::clone(&t_wait)),
         );
-        PAUSE_BEFORE_WAIT_MS.store(0, Ordering::Release);
         assert!(matches!(r_wait, Err(CoreError::Unavailable)));
         assert_eq!(
             t_wait.data.lock().unwrap().stop_reason,
@@ -7798,7 +8165,12 @@ mod tests {
         rest.get(19)?.parse::<u64>().ok()
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
     fn query_pipe_cap_bytes(fd: std::os::fd::BorrowedFd<'_>) -> libc::c_int {
         use std::os::fd::AsRawFd;
         // SAFETY (Plan I S3 test-only P pipe capacity query): pure `F_GETPIPE_SZ`
@@ -7819,15 +8191,57 @@ mod tests {
         Some((ppid, state_ch != 'Z'))
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn read_pcry_msg<R: std::io::BufRead>(reader: &mut R) -> String {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).expect("read_line from P");
-            assert!(n > 0, "EOF before PCRY_MSG from P");
-            if let Some(msg) = line.strip_prefix("PCRY_MSG:") {
-                return msg.trim_end_matches(['\r', '\n']).to_owned();
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn waitpid_any_nohang(status: &mut libc::c_int) -> libc::pid_t {
+        // SAFETY (Plan I isolated R waitpid): WNOHANG reap of adopted orphans.
+        unsafe { libc::waitpid(-1, status, libc::WNOHANG) }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn read_pcry_msg_bounded<R: std::io::Read + Send + 'static>(
+        stdout: R,
+        timeout: Duration,
+        p: &mut Child,
+    ) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match std::io::BufRead::read_line(&mut reader, &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some(msg) = line.strip_prefix("PCRY_MSG:") {
+                            let _ = tx.send(msg.trim_end_matches(['\r', '\n']).to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(msg) => msg,
+            Err(_) => {
+                let _ = p.kill();
+                let _ = p.wait();
+                loop {
+                    let mut status: libc::c_int = 0;
+                    if waitpid_any_nohang(&mut status) <= 0 {
+                        break;
+                    }
+                }
+                panic!("timed out waiting for PCRY_MSG from P");
             }
         }
     }
@@ -7837,7 +8251,12 @@ mod tests {
     /// when set to `"observer"` (`R`) or `"parent"` (`P`), executes that isolated
     /// role cleanly and exits.
     #[test]
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
     fn parent_death_pdeathsig_isolated_topology_s1_to_s6() {
         use std::os::fd::{AsFd, AsRawFd};
 
@@ -7862,7 +8281,7 @@ mod tests {
                         let _ = std::io::stdout().flush();
                     }
                     "s2b_1" => {
-                        let mut cmd = controlled("printf R >&2; sleep 60");
+                        let mut cmd = controlled("printf R >&2; exec sleep 60");
                         cmd.stderr(Stdio::piped());
                         pdeathsig_spawn::install_pdeathsig(
                             &mut cmd,
@@ -7871,7 +8290,8 @@ mod tests {
                         let mut child = cmd.spawn().expect("s2b_1 spawns");
                         let mut ready = [0u8; 1];
                         let mut stderr = child.stderr.take().unwrap();
-                        let _ = stderr.read_exact(&mut ready);
+                        stderr.read_exact(&mut ready).expect("s2b_1 ready byte");
+                        assert_eq!(ready, [b'R']);
                         let _ = std::io::stdout().write_all(b"PCRY_MSG:UNREPORTED\n");
                         let _ = std::io::stdout().flush();
                         let _ = child.wait();
@@ -7894,9 +8314,9 @@ mod tests {
                     }
                     "s1" | "s3_coreless" | "s4" => {
                         let script = match scenario.as_str() {
-                            "s1" => "cat >/dev/null; sleep 60",
-                            "s4" => "trap '' PIPE TERM; printf 'HEAD_' >&2; sleep 60",
-                            _ => "cat >/dev/null; head -c 2097152 /dev/zero >&2; sleep 60",
+                            "s1" => "printf '{\"partial\":1\\n' >&2; cat >/dev/null; sleep 60",
+                            "s4" => "trap '' PIPE TERM; printf 'HEAD_' >&2; while :; do :; done",
+                            _ => "IFS= read -r _; exec head -c 2097152 /dev/zero >&2",
                         };
                         let mut cmd = controlled(script);
                         cmd.stderr(Stdio::piped());
@@ -7908,13 +8328,23 @@ mod tests {
                         let c_pid = child.id();
                         let c_start = read_proc_starttime(c_pid).expect("proc starttime");
                         let mut pipe_cap = 0i32;
-                        let mut first_len = 0usize;
+                        let first_len;
+                        let _stdin_hold = child.stdin.take();
                         let stderr = child.stderr.take().unwrap();
                         if scenario == "s3_coreless" || scenario == "s4" {
+                            if scenario == "s3_coreless"
+                                && let Some(mut stdin) = _stdin_hold
+                            {
+                                let _ = stdin.write_all(b"go\n");
+                                drop(stdin);
+                            }
                             pipe_cap = query_pipe_cap_bytes(stderr.as_fd());
                             let mut buf = [0u8; 4096];
                             let mut r = stderr;
                             first_len = r.read(&mut buf).unwrap_or(0);
+                            if scenario == "s4" {
+                                assert!(first_len >= 5 && &buf[..5] == b"HEAD_");
+                            }
                             if scenario == "s3_coreless" {
                                 assert!(pipe_cap > 0, "F_GETPIPE_SZ must be > 0");
                                 assert!(first_len > 0 && first_len <= 4096);
@@ -7932,12 +8362,20 @@ mod tests {
                             let _ = child.wait();
                             drop(r);
                         } else {
+                            let mut part = [0u8; 64];
+                            let mut r = stderr;
+                            first_len = r.read(&mut part).unwrap_or(0);
+                            assert!(
+                                first_len > 0 && part[..first_len].starts_with(b"{\"partial\":1\n")
+                            );
                             let msg = format!(
                                 "PCRY_MSG:PID={c_pid};START={c_start};CAP={pipe_cap};FIRST={first_len}\n"
                             );
                             let _ = std::io::stdout().write_all(msg.as_bytes());
                             let _ = std::io::stdout().flush();
                             let _ = child.wait();
+                            drop(_stdin_hold);
+                            drop(r);
                         }
                     }
                     _ => panic!("unknown scenario {scenario}"),
@@ -7996,8 +8434,7 @@ mod tests {
                     let mut adopted_127 = 0usize;
                     loop {
                         let mut status: libc::c_int = 0;
-                        // SAFETY (Plan I isolated R waitpid): WNOHANG reap of adopted orphans.
-                        let w = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                        let w = waitpid_any_nohang(&mut status);
                         if w > 0 {
                             if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 127 {
                                 adopted_127 += 1;
@@ -8022,8 +8459,8 @@ mod tests {
                 cmd_p.stdout(Stdio::piped());
                 let mut p = cmd_p.spawn().unwrap();
                 let p_pid = p.id();
-                let mut reader = std::io::BufReader::new(p.stdout.take().unwrap());
-                let msg = read_pcry_msg(&mut reader);
+                let msg =
+                    read_pcry_msg_bounded(p.stdout.take().unwrap(), Duration::from_secs(5), &mut p);
                 if scenario == "s2a" {
                     let st = p.wait().unwrap();
                     assert!(st.success());
@@ -8059,8 +8496,7 @@ mod tests {
                 let mut target_killed_9 = false;
                 loop {
                     let mut status: libc::c_int = 0;
-                    // SAFETY (Plan I isolated R waitpid): WNOHANG reap of adopted orphans.
-                    let w = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                    let w = waitpid_any_nohang(&mut status);
                     if w > 0 {
                         if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
                             killed_9 += 1;
@@ -8126,34 +8562,98 @@ mod tests {
         assert!(!m_s2a.exists(), "s2a must _exit(127) before execve");
         assert!(!m_s2b2.exists(), "s2b_2 must _exit(127) before execve");
 
-        // S5: Short-lived caller thread exits after spawn -> child survives and exits 0.
-        let ok_s5 = thread::spawn(|| {
-            run_conversion(
-                controlled("sleep 0.08; printf 's5_ok' >&2; exit 0"),
-                b"{}",
-                Instant::now() + Duration::from_secs(2),
-            )
+        // S5: Short-lived caller thread submits via real pcryoxy-spawner and exits
+        //     completely while child /proc/<pid> is still alive -> child survives,
+        //     produces `s5_ok`, and exits 0.
+        let s5_reaper_guard =
+            ConversionReaperGuard::acquire(Instant::now() + Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("s5 reaper guard"));
+        let s5_mc = thread::spawn(move || {
+            ensure_spawner_running().unwrap_or_else(|_| panic!("s5 spawner running"));
+            let mut cmd = controlled("sleep 0.25; printf 's5_ok' >&2; exit 0");
+            cmd.stderr(Stdio::piped());
+            pdeathsig_spawn::install_pdeathsig(&mut cmd, std::process::id() as libc::pid_t);
+            let slot = Arc::new((Mutex::new(SpawnSlot::Queued), Condvar::new()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            {
+                let (q_mutex, q_cvar) = spawner_sync();
+                let mut q = q_mutex.lock().unwrap_or_else(|p| p.into_inner());
+                let id = q.next_id;
+                q.next_id = q.next_id.wrapping_add(1);
+                q.queue.push_back(SpawnRequest {
+                    id,
+                    owned: OwnedSpawnCommand {
+                        _executable_handle: None,
+                        command: cmd,
+                    },
+                    guard: s5_reaper_guard,
+                    deadline,
+                    slot: Arc::clone(&slot),
+                    trace: None,
+                });
+                q_cvar.notify_one();
+            }
+            let (s_mutex, s_cvar) = &*slot;
+            let mut s = s_mutex.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if let SpawnSlot::Ready(_) = *s {
+                    let taken = std::mem::replace(&mut *s, SpawnSlot::Taken);
+                    break match taken {
+                        SpawnSlot::Ready(Ok(mc)) => mc,
+                        _ => panic!("s5 spawn via pcryoxy-spawner failed"),
+                    };
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "s5 spawner wait timed out");
+                let (next, _) = s_cvar
+                    .wait_timeout(s, rem)
+                    .unwrap_or_else(|p| p.into_inner());
+                s = next;
+            }
         })
         .join()
         .unwrap();
-        assert!(matches!(ok_s5, Ok(ref p) if p.as_slice() == b"s5_ok"));
+        let (mut s5_child, s5_guard, _) = s5_mc.into_parts();
+        let s5_pid = s5_child.id();
+        let (_, s5_alive) =
+            read_proc_ppid_and_alive(s5_pid).expect("s5 child alive after caller exit");
+        assert!(s5_alive, "s5 child must survive caller thread exit");
+        let mut s5_out = Vec::new();
+        s5_child
+            .stderr
+            .take()
+            .expect("s5 stderr")
+            .read_to_end(&mut s5_out)
+            .expect("s5 read stderr");
+        assert_eq!(s5_out, b"s5_ok");
+        assert!(s5_child.wait().expect("s5 wait").success());
+        drop(s5_guard);
+        wait_reaper_idle(Duration::from_secs(5));
 
-        // S6: Multi-way concurrent conversions where 1 fails (OverLimit) while peers succeed.
-        let s6_ok1 = thread::spawn(|| {
+        // S6: Barrier-synchronized multi-way concurrent conversions where 1 fails (OverLimit)
+        //     while peers succeed, plus live-parent cancel & early-reader-close check.
+        let s6_barrier = Arc::new(std::sync::Barrier::new(3));
+        let b_ok1 = Arc::clone(&s6_barrier);
+        let b_over = Arc::clone(&s6_barrier);
+        let b_ok2 = Arc::clone(&s6_barrier);
+        let s6_ok1 = thread::spawn(move || {
+            b_ok1.wait();
             run_conversion(
                 controlled("cat >/dev/null; sleep 0.04; printf 'p1' >&2; exit 0"),
                 b"{}",
                 Instant::now() + Duration::from_secs(2),
             )
         });
-        let s6_over = thread::spawn(|| {
+        let s6_over = thread::spawn(move || {
+            b_over.wait();
             run_conversion(
                 controlled("cat >/dev/null; head -c 268435457 /dev/zero >&2"),
                 b"{}",
                 Instant::now() + Duration::from_secs(5),
             )
         });
-        let s6_ok2 = thread::spawn(|| {
+        let s6_ok2 = thread::spawn(move || {
+            b_ok2.wait();
             run_conversion(
                 controlled("cat >/dev/null; sleep 0.04; printf 'p2' >&2; exit 0"),
                 b"{}",
@@ -8166,7 +8666,24 @@ mod tests {
             Err(CoreError::InvalidConfig)
         ));
         assert!(matches!(s6_ok2.join().unwrap(), Ok(ref p) if p.as_slice() == b"p2"));
+
+        let t_early = ReapTrace::new(Instant::now());
+        let r_early = run_conversion_owned(
+            OwnedSpawnCommand {
+                _executable_handle: None,
+                command: controlled("exec 2>&-; sleep 5"),
+            },
+            b"{}",
+            Instant::now() + Duration::from_millis(120),
+            Some(Arc::clone(&t_early)),
+        );
+        assert!(matches!(r_early, Err(CoreError::Unavailable)));
+        assert_eq!(
+            t_early.data.lock().unwrap().stop_reason,
+            Some(ConversionStopReason::ChildWaitDeadlineExpired)
+        );
         wait_reaper_idle(Duration::from_secs(5));
+        assert_eq!(active_conversions_count(), 0);
         assert!(reaper_is_stopped());
 
         // Post-test service health verification in `O`.
@@ -8180,7 +8697,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
     #[ignore = "requires PC07_XRAY_BIN pointing to the pinned Xray core"]
     fn real_core_s3_parent_death_during_output_write_kills_verified_child() {
         use std::os::fd::AsFd;
@@ -8228,7 +8750,8 @@ mod tests {
                 );
                 assert!(matches!(child.try_wait(), Ok(None)));
                 let msg = format!(
-                    "PCRY_MSG:PID={c_pid};START={c_start};CAP={pipe_cap};FIRST={first_len}\n"
+                    "PCRY_MSG:PID={c_pid};START={c_start};CAP={pipe_cap};FIRST={first_len};TOTAL={}\n",
+                    control.len()
                 );
                 let _ = std::io::stdout().write_all(msg.as_bytes());
                 let _ = std::io::stdout().flush();
@@ -8258,17 +8781,33 @@ mod tests {
                     .stdout(Stdio::piped());
                 let mut p = cmd_p.spawn().unwrap();
                 let p_pid = p.id();
-                let mut reader = std::io::BufReader::new(p.stdout.take().unwrap());
-                let msg = read_pcry_msg(&mut reader);
+                let msg = read_pcry_msg_bounded(
+                    p.stdout.take().unwrap(),
+                    Duration::from_secs(30),
+                    &mut p,
+                );
                 let mut c_pid = 0u32;
                 let mut c_start = 0u64;
+                let mut pipe_cap = 0usize;
+                let mut first_len = 0usize;
+                let mut total_len = 0usize;
                 for kv in msg.split(';') {
                     if let Some(v) = kv.strip_prefix("PID=") {
                         c_pid = v.parse().unwrap();
                     } else if let Some(v) = kv.strip_prefix("START=") {
                         c_start = v.parse().unwrap();
+                    } else if let Some(v) = kv.strip_prefix("CAP=") {
+                        pipe_cap = v.parse().unwrap();
+                    } else if let Some(v) = kv.strip_prefix("FIRST=") {
+                        first_len = v.parse().unwrap();
+                    } else if let Some(v) = kv.strip_prefix("TOTAL=") {
+                        total_len = v.parse().unwrap();
                     }
                 }
+                assert!(c_pid > 0 && c_start > 0);
+                assert!(pipe_cap > 0);
+                assert!(first_len > 0 && first_len <= 4096);
+                assert!(total_len > first_len + pipe_cap);
                 assert_eq!(read_proc_starttime(c_pid), Some(c_start));
                 let (ppid, alive) = read_proc_ppid_and_alive(c_pid).expect("C alive");
                 assert_eq!(ppid, p_pid);
@@ -8283,8 +8822,7 @@ mod tests {
                 let mut target_killed_9 = false;
                 loop {
                     let mut status: libc::c_int = 0;
-                    // SAFETY (Plan I isolated R waitpid): WNOHANG reap of adopted orphan.
-                    let w = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                    let w = waitpid_any_nohang(&mut status);
                     if w > 0 {
                         if w as u32 == c_pid
                             && libc::WIFSIGNALED(status)
@@ -8380,9 +8918,27 @@ mod tests {
                     "fast-core Ok exceeded budget: {outer_elapsed:?} > {budget:?}"
                 );
                 assert_eq!(parsed.outbounds.len(), 4000);
+                let d = cut_trace.data.lock().unwrap_or_else(|p| p.into_inner());
+                assert_eq!(d.stop_reason, Some(ConversionStopReason::CompletedOk));
+                assert_eq!(d.buffer_disposition, BufferDisposition::HandedOffToCaller);
             }
             Err(CoreError::Unavailable) => {
-                let d = cut_trace.data.lock().unwrap_or_else(|p| p.into_inner());
+                let wait_bound = Instant::now() + Duration::from_secs(5);
+                let mut d = cut_trace.data.lock().unwrap_or_else(|p| p.into_inner());
+                while d.child_spawned
+                    && d.t_actual_reap_done.is_none()
+                    && !d.echild_no_waitable_child
+                {
+                    let rem = wait_bound.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = cut_trace
+                        .cvar
+                        .wait_timeout(d, rem)
+                        .unwrap_or_else(|p| p.into_inner());
+                    d = guard;
+                }
                 println!(
                     "REAL_CORE_PHASE_TRACE budget={budget:?} outer_elapsed={outer_elapsed:?} overshoot={overshoot:?} handoff={:?} actual_reap={:?}",
                     d.t_handoff_or_reap_end
