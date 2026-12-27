@@ -1086,6 +1086,7 @@ enum ConversionStopReason {
     RuntimeOverLimit,
     RuntimeWriterBrokenPipe,
     ChildNonZeroExit,
+    PreWaitDeadlineExpired,
     ChildWaitDeadlineExpired,
     ChildExitedPastDeadline,
     ParseInvalidConfig,
@@ -1142,6 +1143,7 @@ struct ReapTraceData {
     t_return: Option<Instant>,
     child_spawned: bool,
     exec_stage: ChildExecStage,
+    return_exec_stage: Option<ChildExecStage>,
     reap_mode: ReapMode,
     buffer_disposition: BufferDisposition,
     stop_reason: Option<ConversionStopReason>,
@@ -1175,6 +1177,7 @@ impl ReapTrace {
                 t_return: None,
                 child_spawned: false,
                 exec_stage: ChildExecStage::NotForked,
+                return_exec_stage: None,
                 reap_mode: ReapMode::NotSpawned,
                 buffer_disposition: BufferDisposition::NotAllocated,
                 stop_reason: None,
@@ -1207,6 +1210,18 @@ impl ReapTrace {
                 | ChildExecStage::SpawnIndeterminateAtReturn
         ) {
             d.exec_stage = ChildExecStage::Execed;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn record_return_indeterminate(&self) {
+        let mut d = self.data.lock().unwrap_or_else(|p| p.into_inner());
+        d.return_exec_stage = Some(ChildExecStage::SpawnIndeterminateAtReturn);
+        if matches!(
+            d.exec_stage,
+            ChildExecStage::NotForked | ChildExecStage::SpawnedAwaitingTargetEvidence
+        ) {
+            d.exec_stage = ChildExecStage::SpawnIndeterminateAtReturn;
         }
         self.cvar.notify_all();
     }
@@ -1282,6 +1297,8 @@ fn parse_product_within_deadline(
         }
         return Err(CoreError::Unavailable);
     }
+    #[cfg(test)]
+    maybe_pause_parse_for_test();
     let converted = match crate::rpc::ConvertedConfig::parse(guarded.buf.as_slice()) {
         Ok(c) => c,
         Err(_) => {
@@ -1795,11 +1812,26 @@ static REAPER_SPAWN_FAULT_ONCE: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAPER_SPAWN_FAIL_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAPER_SPAWN_FAILURE_TOTAL: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REHASH_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static SPAWNER_ENQUEUE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static SPAWNER_SPAWN_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 type ReaderPauseGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static READER_PAUSE_GATES: OnceLock<Mutex<VecDeque<ReaderPauseGate>>> = OnceLock::new();
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static PARSE_PAUSE_GATE: OnceLock<Mutex<Option<ReaderPauseGate>>> = OnceLock::new();
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn consume_reaper_spawn_fail_count(counter: &AtomicUsize) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
+}
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn push_reader_pause_gate(gate: ReaderPauseGate) {
@@ -1824,7 +1856,33 @@ fn maybe_pause_reader_for_test() {
         .and_then(|cell| cell.lock().unwrap_or_else(|p| p.into_inner()).pop_front());
     if let Some((entered_tx, release_rx)) = gate {
         let _ = entered_tx.send(());
-        let _ = release_rx.recv();
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn set_parse_pause_gate(gate: ReaderPauseGate) {
+    *PARSE_PAUSE_GATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(gate);
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn clear_parse_pause_gate() {
+    if let Some(cell) = PARSE_PAUSE_GATE.get() {
+        *cell.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn maybe_pause_parse_for_test() {
+    let gate = PARSE_PAUSE_GATE
+        .get()
+        .and_then(|cell| cell.lock().unwrap_or_else(|p| p.into_inner()).take());
+    if let Some((entered_tx, release_rx)) = gate {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
     }
 }
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -1979,12 +2037,9 @@ where
         }
         if REAPER_SPAWN_FAULT.load(Ordering::Acquire)
             || REAPER_SPAWN_FAULT_ONCE.swap(false, Ordering::AcqRel)
-            || REAPER_SPAWN_FAIL_COUNT
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n > 0).then_some(n - 1)
-                })
-                .is_ok()
+            || consume_reaper_spawn_fail_count(&REAPER_SPAWN_FAIL_COUNT)
         {
+            REAPER_SPAWN_FAILURE_TOTAL.fetch_add(1, Ordering::AcqRel);
             return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
         }
     }
@@ -2418,8 +2473,42 @@ fn park_worker_join_tracked(
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn park_worker_join(handle: thread::JoinHandle<()>) {
-    let _ = ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2));
+    ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2))
+        .unwrap_or_else(|_| panic!("recovery driver should start"));
     park_worker_join_tracked(handle, None);
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn wait_for_reaper_recovery_backoff(min_failures: usize, bound: Duration) -> (u64, u32) {
+    let (mutex, cvar) = reaper_sync();
+    let deadline = Instant::now() + bound;
+    let mut state = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if state.status == ReaperStatus::RecoveryBackoff
+            && REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire) >= min_failures
+            && state.recovery_attempts >= 1
+        {
+            return (state.reaper_gen, state.recovery_attempts);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            if std::thread::panicking() {
+                return (state.reaper_gen, state.recovery_attempts);
+            }
+            panic!(
+                "reaper did not enter RecoveryBackoff (status_backoff={}, failures={}, attempts={})",
+                state.status == ReaperStatus::RecoveryBackoff,
+                REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire),
+                state.recovery_attempts
+            );
+        }
+        let (guard, _) = cvar
+            .wait_timeout(state, rem)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = guard;
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3001,7 +3090,8 @@ fn reap_with_guard_traced(
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn reap(child: Child, deadline: Instant) -> Result<(), CoreError> {
-    let _ = ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2));
+    ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2))
+        .unwrap_or_else(|_| panic!("recovery driver should start"));
     reap_with_guard_traced(child, deadline, None, None)
 }
 
@@ -3274,6 +3364,8 @@ fn spawner_loop() {
         let mut in_flight = InFlightSpawnGuard {
             slot: Some(Arc::clone(&req.slot)),
         };
+        #[cfg(test)]
+        SPAWNER_SPAWN_COUNT.fetch_add(1, Ordering::AcqRel);
         let spawned = req.owned.command.spawn();
         let _keep_alive = req.owned._executable_handle.take();
         drop(_keep_alive);
@@ -3290,14 +3382,17 @@ fn spawner_loop() {
                 drop(req.guard);
                 if let Some(t) = &req.trace {
                     let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
-                    d.exec_stage = if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    ) {
-                        ChildExecStage::ForkedNotExeced
-                    } else {
-                        ChildExecStage::SpawnErrorUnknown
-                    };
+                    if d.exec_stage != ChildExecStage::FinallyReaped {
+                        d.exec_stage = if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                        ) {
+                            ChildExecStage::ForkedNotExeced
+                        } else {
+                            ChildExecStage::SpawnErrorUnknown
+                        };
+                    }
+                    t.cvar.notify_all();
                 }
                 Err(SpawnFailure::SpawnErr)
             }
@@ -3501,6 +3596,8 @@ fn run_conversion_owned_with_guards(
             let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
             d.t_spawn_req = Some(Instant::now());
         }
+        #[cfg(test)]
+        SPAWNER_ENQUEUE_COUNT.fetch_add(1, Ordering::AcqRel);
         q.queue.push_back(SpawnRequest {
             id,
             owned,
@@ -3561,20 +3658,17 @@ fn run_conversion_owned_with_guards(
                     // Drop outside locks; ManagedChild::drop kills & parks.
                     drop(mc);
                     if let Some(t) = &trace {
+                        t.record_return_indeterminate();
                         let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
-                        if matches!(
-                            d.exec_stage,
-                            ChildExecStage::NotForked
-                                | ChildExecStage::SpawnedAwaitingTargetEvidence
-                        ) {
-                            d.exec_stage = ChildExecStage::SpawnIndeterminateAtReturn;
-                        }
                         d.stop_reason = Some(ConversionStopReason::TimedOutWhileSpawning);
                         d.t_return = Some(Instant::now());
                     }
                 }
                 Err(fail) => {
                     if let Some(t) = &trace {
+                        if matches!(fail, SpawnFailure::SpawnerFailedIndeterminate) {
+                            t.record_return_indeterminate();
+                        }
                         let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
                         d.stop_reason = Some(match fail {
                             SpawnFailure::CancelledInQueue => {
@@ -3584,7 +3678,6 @@ fn run_conversion_owned_with_guards(
                                 ConversionStopReason::SpawnerDeadBeforeSpawn
                             }
                             SpawnFailure::SpawnerFailedIndeterminate => {
-                                d.exec_stage = ChildExecStage::SpawnIndeterminateAtReturn;
                                 ConversionStopReason::TimedOutWhileSpawning
                             }
                             SpawnFailure::SpawnErr => ConversionStopReason::SpawnFailed,
@@ -3817,7 +3910,7 @@ fn run_conversion_owned_with_guards(
         join_worker_bounded(reader, deadline, Some(join_tracker));
         if let Some(t) = &trace {
             let mut d = t.data.lock().unwrap_or_else(|p| p.into_inner());
-            d.stop_reason = Some(ConversionStopReason::ChildWaitDeadlineExpired);
+            d.stop_reason = Some(ConversionStopReason::PreWaitDeadlineExpired);
             d.t_return = Some(Instant::now());
         }
         reap_res?;
@@ -5463,6 +5556,7 @@ mod tests {
         //    so `pcryoxy-reaper-recovery` retries independently without new traffic.
         ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2))
             .unwrap_or_else(|_| panic!("recovery driver should start"));
+        let fail_before = REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire);
         REAP_KILL_FAULT.store(true, Ordering::Release);
         REAPER_SPAWN_FAULT.store(true, Ordering::Release);
         let c1 = direct_sleeper(60).spawn().expect("c1 spawns");
@@ -5471,6 +5565,7 @@ mod tests {
         let t1 = Instant::now();
         assert!(matches!(reap(c1, d1), Err(CoreError::Unavailable)));
         assert!(t1.elapsed() < Duration::from_millis(200));
+        let _ = wait_for_reaper_recovery_backoff(fail_before + 1, Duration::from_secs(2));
         let snap1 = reaper_snapshot_for(Some(p1));
         assert_eq!(snap1.pending_reaps, 1);
         assert!(snap1.pid_in_pending);
@@ -7346,30 +7441,65 @@ mod tests {
     fn buffer_lifetime_delayed_reader_holds_cap_across_return_and_recovers() {
         use std::sync::Arc;
 
+        struct GateSendersGuard(Vec<std::sync::mpsc::Sender<()>>);
+        impl GateSendersGuard {
+            fn release_one(&mut self) {
+                if !self.0.is_empty() {
+                    let tx = self.0.remove(0);
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl Drop for GateSendersGuard {
+            fn drop(&mut self) {
+                clear_reader_pause_gates();
+                for tx in self.0.drain(..) {
+                    let _ = tx.send(());
+                }
+                wait_reaper_idle(Duration::from_secs(5));
+            }
+        }
+
         let _lock = conversion_test_lock();
         wait_reaper_idle(Duration::from_secs(5));
         assert_eq!(active_plaintext_buffers_count(), 0);
         assert_eq!(concurrent_conversions_count(), 0);
 
-        // 1. Simulate 32 delayed readers holding GuardedSecretBuf across caller return
-        //    (writer exited, child reaped, request returned). Capacity stays 32!
-        let mut held: Vec<(GuardedSecretBuf, Arc<ReapTrace>)> =
-            Vec::with_capacity(MAX_ACTIVE_PLAINTEXT_BUFFERS);
+        // 1. 32 real timed-out calls whose delayed readers pause inside `read_pipe_bounded`
+        //    across caller return and child reaping. Capacity stays 32!
+        let mut release_guard = GateSendersGuard(Vec::with_capacity(MAX_ACTIVE_PLAINTEXT_BUFFERS));
+        let mut traces = Vec::with_capacity(MAX_ACTIVE_PLAINTEXT_BUFFERS);
         for _ in 0..MAX_ACTIVE_PLAINTEXT_BUFFERS {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            push_reader_pause_gate((entered_tx, release_rx));
+            release_guard.0.push(release_tx);
             let t = ReapTrace::new(Instant::now());
-            let guarded = run_conversion_owned(
-                OwnedSpawnCommand {
-                    _executable_handle: None,
-                    command: controlled(
-                        "cat >/dev/null; printf 'delayed-reader-secret' >&2; exit 0",
-                    ),
-                },
-                b"{}",
-                Instant::now() + Duration::from_secs(5),
-                Some(Arc::clone(&t)),
-            )
-            .unwrap_or_else(|_| panic!("conversion within 32 should succeed"));
-            held.push((guarded, t));
+            let t_c = Arc::clone(&t);
+            let h = thread::spawn(move || {
+                run_conversion_owned(
+                    OwnedSpawnCommand {
+                        _executable_handle: None,
+                        command: controlled("cat >/dev/null; sleep 5"),
+                    },
+                    b"{}",
+                    Instant::now() + Duration::from_millis(60),
+                    Some(t_c),
+                )
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("delayed reader entered pause gate");
+            assert!(matches!(h.join().unwrap(), Err(CoreError::Unavailable)));
+            traces.push(t);
+        }
+        let reap_bound = Instant::now() + Duration::from_secs(5);
+        while pending_reaps_len() > 0 || in_flight_reaps_count() > 0 {
+            assert!(
+                Instant::now() < reap_bound,
+                "32 timed-out children did not finish reaping while readers paused"
+            );
+            thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
             active_plaintext_buffers_count(),
@@ -7378,11 +7508,7 @@ mod tests {
         assert_eq!(concurrent_conversions_count(), 0);
 
         // 2. 33rd conversion via convert_parsed_traced is immediately refused with
-        //    PlaintextBufferCapRejected (0 re-hash, zero child created, zero 33rd SecretBuf).
-        let dir_id = random_id().ok().unwrap();
-        let dir = std::env::temp_dir().join(format!("pc08a-bufcap-{dir_id}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("should-not-spawn");
+        //    PlaintextBufferCapRejected (0 re-hash, 0 enqueue, 0 spawn, 0 33rd SecretBuf).
         let dummy_file = sealed_memfd::create_memfd(
             (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
         )
@@ -7397,6 +7523,8 @@ mod tests {
             },
         );
         REHASH_CALL_COUNT.store(0, Ordering::Release);
+        SPAWNER_ENQUEUE_COUNT.store(0, Ordering::Release);
+        SPAWNER_SPAWN_COUNT.store(0, Ordering::Release);
         let trace_33 = ReapTrace::new(Instant::now());
         let res_33 = convert_parsed_traced(
             &dummy_core,
@@ -7410,7 +7538,16 @@ mod tests {
             0,
             "full buffer cap must refuse before rehash"
         );
-        assert!(!marker.exists(), "full buffer cap must refuse before spawn");
+        assert_eq!(
+            SPAWNER_ENQUEUE_COUNT.load(Ordering::Acquire),
+            0,
+            "full buffer cap must refuse before enqueue"
+        );
+        assert_eq!(
+            SPAWNER_SPAWN_COUNT.load(Ordering::Acquire),
+            0,
+            "full buffer cap must refuse before spawn"
+        );
         assert_eq!(
             active_plaintext_buffers_count(),
             MAX_ACTIVE_PLAINTEXT_BUFFERS
@@ -7427,14 +7564,16 @@ mod tests {
 
         // 3. Release strictly 1 held buffer -> 31 remain, 34th succeeds while 31 stay held,
         //    then release remaining 31 -> 0!
-        let (first_buf, first_trace) = held.remove(0);
-        drop(first_buf);
-        assert_eq!(
-            active_plaintext_buffers_count(),
-            MAX_ACTIVE_PLAINTEXT_BUFFERS - 1
-        );
+        release_guard.release_one();
+        let one_bound = Instant::now() + Duration::from_secs(5);
+        while active_plaintext_buffers_count() != MAX_ACTIVE_PLAINTEXT_BUFFERS - 1
+            || traces[0].data.lock().unwrap().t_workers_joined.is_none()
         {
-            let d = first_trace.data.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(Instant::now() < one_bound, "releasing 1st reader timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let d = traces[0].data.lock().unwrap_or_else(|p| p.into_inner());
             assert_eq!(d.buffer_disposition, BufferDisposition::ZeroizedAndReleased);
             assert!(d.t_buffer_released.is_some());
         }
@@ -7448,14 +7587,15 @@ mod tests {
             active_plaintext_buffers_count(),
             MAX_ACTIVE_PLAINTEXT_BUFFERS - 1
         );
-        for (buf, t) in held {
-            drop(buf);
+        drop(release_guard);
+        wait_reaper_idle(Duration::from_secs(5));
+        for t in &traces {
             let d = t.data.lock().unwrap_or_else(|p| p.into_inner());
             assert_eq!(d.buffer_disposition, BufferDisposition::ZeroizedAndReleased);
             assert!(d.t_buffer_released.is_some());
+            assert!(d.t_workers_joined.is_some());
         }
         assert_eq!(active_plaintext_buffers_count(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7467,6 +7607,7 @@ mod tests {
                 THREAD_SPAWN_FAULT.store(0, Ordering::Release);
                 PAUSE_AFTER_PARSE_MS.store(0, Ordering::Release);
                 clear_reader_pause_gates();
+                clear_parse_pause_gate();
                 clear_spawner_before_spawn_hook();
                 wait_reaper_idle(Duration::from_secs(5));
             }
@@ -7564,20 +7705,22 @@ mod tests {
         clear_spawner_after_pop_hook();
         let _ = std::fs::remove_dir_all(&pop_dir);
 
-        // 2. Writer early exit while reader is paused holding SecretBuf, plus parse pause
-        //    releasing slot on unwind/completion -> returns to 0.
+        // 2. Writer early exit (128 KiB stdin -> BrokenPipe) while reader is paused holding
+        //    SecretBuf, plus real convert_parsed_traced parse-pause holding both request & buffer!
+        let baseline_workers = conversion_workers_in_flight();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         push_reader_pause_gate((entered_tx, release_rx));
         let t_writer_exit = ReapTrace::new(Instant::now());
         let t_writer_exit_c = std::sync::Arc::clone(&t_writer_exit);
         let writer_exit_h = thread::spawn(move || {
+            let big_input = vec![b' '; 131_072];
             run_conversion_owned(
                 OwnedSpawnCommand {
                     _executable_handle: None,
                     command: controlled("exec 0<&-; printf 'partial' >&2; exit 0"),
                 },
-                b"{}",
+                &big_input,
                 Instant::now() + Duration::from_secs(2),
                 Some(t_writer_exit_c),
             )
@@ -7585,12 +7728,74 @@ mod tests {
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("reader paused holding SecretBuf");
+        let w_bound = Instant::now() + Duration::from_secs(2);
+        while conversion_workers_in_flight() > baseline_workers + 1 {
+            assert!(
+                Instant::now() < w_bound,
+                "writer did not exit while reader held SecretBuf"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(active_plaintext_buffers_count(), 1);
         assert_eq!(concurrent_conversions_count(), 1);
         let _ = release_tx.send(());
-        let _ = writer_exit_h.join().unwrap();
+        let writer_res = writer_exit_h.join().unwrap();
+        assert!(matches!(writer_res, Err(CoreError::InvalidConfig)));
+        assert_eq!(
+            t_writer_exit.data.lock().unwrap().stop_reason,
+            Some(ConversionStopReason::RuntimeWriterBrokenPipe)
+        );
         assert_eq!(active_plaintext_buffers_count(), 0);
         assert_eq!(concurrent_conversions_count(), 0);
+
+        // Real convert_parsed_traced parse pause: both CONCURRENT_CONVERSIONS == 1 and
+        // ACTIVE_PLAINTEXT_BUFFERS == 1 while paused inside parse_product_within_deadline!
+        let script_bytes = b"#!/bin/sh\ncat >/dev/null\nprintf 'x' >&2\nexit 0\n";
+        let mut exec_memfd = sealed_memfd::create_memfd(
+            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+        )
+        .unwrap();
+        exec_memfd.write_all(script_bytes).unwrap();
+        exec_memfd
+            .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let exec_hash: [u8; 32] = Sha256::digest(script_bytes).into();
+        let exec_core = VerifiedCore::from_parts_for_test(
+            Path::new("/bin/sh"),
+            None,
+            exec_memfd,
+            CorePin {
+                size: script_bytes.len() as u64,
+                sha256: exec_hash,
+            },
+        );
+        let (p_entered_tx, p_entered_rx) = std::sync::mpsc::channel();
+        let (p_release_tx, p_release_rx) = std::sync::mpsc::channel();
+        set_parse_pause_gate((p_entered_tx, p_release_rx));
+        let t_parse_pause = ReapTrace::new(Instant::now());
+        let t_parse_pause_c = std::sync::Arc::clone(&t_parse_pause);
+        let parse_h = thread::spawn(move || {
+            convert_parsed_traced(
+                &exec_core,
+                b"{}",
+                Duration::from_secs(2),
+                Some(t_parse_pause_c),
+            )
+        });
+        p_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("convert_parsed_traced entered parse pause");
+        assert_eq!(concurrent_conversions_count(), 1);
+        assert_eq!(active_plaintext_buffers_count(), 1);
+        let _ = p_release_tx.send(());
+        let parse_res = parse_h.join().unwrap();
+        assert!(matches!(parse_res, Err(CoreError::InvalidConfig)));
+        assert_eq!(
+            t_parse_pause.data.lock().unwrap().stop_reason,
+            Some(ConversionStopReason::ParseInvalidConfig)
+        );
+        assert_eq!(concurrent_conversions_count(), 0);
+        assert_eq!(active_plaintext_buffers_count(), 0);
 
         // 2b. Timed-out delayed reader: caller returns Err(Unavailable) while reader is still
         //     paused -> t_workers_joined stays None until parked worker actually joins!
@@ -7922,10 +8127,25 @@ mod tests {
             RecoveryDriverState::Running
         );
 
+        // 0b. Regression: consume_reaper_spawn_fail_count never underflows on 0,
+        //     and 2 -> 1 -> 0 -> false cleanly without panic.
+        let zero_counter = AtomicUsize::new(0);
+        assert!(!consume_reaper_spawn_fail_count(&zero_counter));
+        assert_eq!(zero_counter.load(Ordering::Acquire), 0);
+        let two_counter = AtomicUsize::new(2);
+        assert!(consume_reaper_spawn_fail_count(&two_counter));
+        assert_eq!(two_counter.load(Ordering::Acquire), 1);
+        assert!(consume_reaper_spawn_fail_count(&two_counter));
+        assert_eq!(two_counter.load(Ordering::Acquire), 0);
+        assert!(!consume_reaper_spawn_fail_count(&two_counter));
+        assert_eq!(two_counter.load(Ordering::Acquire), 0);
+
         ensure_recovery_driver_running(Instant::now() + Duration::from_secs(2))
             .unwrap_or_else(|_| panic!("recovery driver should start"));
 
         // 1. pending = 1, zero new traffic -> self-heals to 0 & Stopped (auto-retry via count).
+        let fail_before_1 = REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire);
+        let gen_before_1 = reaper_sync().0.lock().unwrap().reaper_gen;
         REAPER_SPAWN_FAIL_COUNT.store(2, Ordering::Release);
         REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
         let c1 = direct_sleeper(60).spawn().unwrap();
@@ -7934,9 +8154,17 @@ mod tests {
             reap(c1, Instant::now() - Duration::from_millis(1)),
             Err(CoreError::Unavailable)
         ));
-        assert!(reaper_snapshot_for(Some(p1)).is_recovery_backoff);
+        let (gen_after_1, _) =
+            wait_for_reaper_recovery_backoff(fail_before_1 + 2, Duration::from_secs(2));
+        assert!(gen_after_1 > gen_before_1);
+        assert_eq!(REAPER_SPAWN_FAIL_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(
+            REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire),
+            fail_before_1 + 2
+        );
         REAP_TRY_WAIT_FAULT.store(false, Ordering::Release);
         wait_reaper_idle(Duration::from_secs(5));
+        assert!(reaper_is_stopped());
         assert!(!Path::new(&format!("/proc/{p1}")).exists());
 
         // 1b. pending = 63, zero new traffic -> self-heals to 0 & Stopped.
@@ -7961,6 +8189,7 @@ mod tests {
 
         // 2 & 3. pending = 64 full cap + 100 acquire rejections (0 admitted, 0 65th child),
         //        then zero-traffic self-healing to 0 & Stopped, followed by service recovery.
+        let fail_before_2 = REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire);
         REAPER_SPAWN_FAULT.store(true, Ordering::Release);
         REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
         let mut pids_64 = Vec::with_capacity(MAX_PENDING_REAPS);
@@ -7973,7 +8202,7 @@ mod tests {
             ));
         }
         assert_eq!(outstanding_children_count(), MAX_PENDING_REAPS);
-        assert!(reaper_snapshot_for(None).is_recovery_backoff);
+        let _ = wait_for_reaper_recovery_backoff(fail_before_2 + 1, Duration::from_secs(2));
         for _ in 0..100 {
             assert!(matches!(
                 ConversionReaperGuard::acquire(Instant::now() + Duration::from_millis(1)),
@@ -7993,13 +8222,16 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
         );
         assert!(matches!(ok, Ok(ref p) if p.as_slice() == b"ok"));
+        wait_reaper_idle(Duration::from_secs(5));
+        assert!(reaper_is_stopped());
 
         // 4. Only pending_joins (pending == 0) + zero new traffic -> drains to 0 & Stopped.
+        let fail_before_4 = REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire);
         REAPER_SPAWN_FAULT.store(true, Ordering::Release);
         let before_joins = joined_workers_count();
         let w = thread::spawn(|| thread::sleep(Duration::from_millis(20)));
         park_worker_join(w);
-        assert!(reaper_snapshot_for(None).is_recovery_backoff);
+        let _ = wait_for_reaper_recovery_backoff(fail_before_4 + 1, Duration::from_secs(2));
         REAPER_SPAWN_FAULT.store(false, Ordering::Release);
         wait_reaper_idle(Duration::from_secs(5));
         assert_eq!(joined_workers_count(), before_joins + 1);
@@ -8038,9 +8270,18 @@ mod tests {
         assert!(!Path::new(&format!("/proc/{p6}")).exists());
         clear_reaper_in_poll_hook();
 
-        // 7. Resident thread baseline: at most 1 spawner + 1 recovery driver across runs.
-        assert!(SPAWNER_ALIVE.load(Ordering::Acquire) <= 1);
-        assert!(REAPER_RECOVERY_ALIVE.load(Ordering::Acquire) <= 1);
+        // 7. Resident thread baseline: exact 1 spawner + 1 recovery driver across runs.
+        assert_eq!(SPAWNER_ALIVE.load(Ordering::Acquire), 1);
+        assert_eq!(REAPER_RECOVERY_ALIVE.load(Ordering::Acquire), 1);
+        let ok_res = run_conversion(
+            controlled("cat >/dev/null; printf 'ok' >&2; exit 0"),
+            b"{}",
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(matches!(ok_res, Ok(ref p) if p.as_slice() == b"ok"));
+        wait_reaper_idle(Duration::from_secs(5));
+        assert_eq!(SPAWNER_ALIVE.load(Ordering::Acquire), 1);
+        assert_eq!(REAPER_RECOVERY_ALIVE.load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -8106,7 +8347,7 @@ mod tests {
         let r_wait = run_conversion_owned(
             OwnedSpawnCommand {
                 _executable_handle: None,
-                command: controlled("cat >/dev/null; printf 'x' >&2; exec 2>&-; sleep 5"),
+                command: controlled("cat >/dev/null; printf 'x' >&2; exec 2>&-; exec sleep 5"),
             },
             b"{}",
             Instant::now() + Duration::from_millis(200),
@@ -8208,6 +8449,168 @@ mod tests {
         target_env = "gnu",
         target_pointer_width = "64"
     ))]
+    fn reap_all_adopted_bounded(bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        loop {
+            let mut status: libc::c_int = 0;
+            let w = waitpid_any_nohang(&mut status);
+            if w > 0 {
+                continue;
+            }
+            if w == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn read_exact_bounded<R: std::io::Read + Send + 'static>(
+        mut reader: R,
+        len: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, &'static str> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = vec![0u8; len];
+            let res = reader.read_exact(&mut buf).map(|()| buf);
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(buf)) => Ok(buf),
+            Ok(Err(_)) => Err("eof_or_io_error"),
+            Err(_) => Err("timed_out"),
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn run_child_bounded(cmd: &mut Command, timeout: Duration) -> std::process::ExitStatus {
+        let mut child = cmd.spawn().expect("isolated child spawns");
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait().expect("try_wait child") {
+                Some(st) => return st,
+                None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("isolated child exceeded {timeout:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    struct ObserverChildGuard {
+        p: Option<Child>,
+        passed: bool,
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    impl ObserverChildGuard {
+        fn new(p: Child) -> Self {
+            Self {
+                p: Some(p),
+                passed: false,
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    impl Drop for ObserverChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut p) = self.p.take() {
+                let _ = p.kill();
+                let _ = p.wait();
+            }
+            if !self.passed {
+                let _ = reap_all_adopted_bounded(Duration::from_secs(3));
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn spawn_via_spawner(cmd: Command, deadline: Instant) -> ManagedChild {
+        let reaper_guard = ConversionReaperGuard::acquire(deadline)
+            .unwrap_or_else(|_| panic!("spawner test reaper guard"));
+        ensure_spawner_running().unwrap_or_else(|_| panic!("spawner running"));
+        let slot = Arc::new((Mutex::new(SpawnSlot::Queued), Condvar::new()));
+        {
+            let (q_mutex, q_cvar) = spawner_sync();
+            let mut q = q_mutex.lock().unwrap_or_else(|p| p.into_inner());
+            let id = q.next_id;
+            q.next_id = q.next_id.wrapping_add(1);
+            q.queue.push_back(SpawnRequest {
+                id,
+                owned: OwnedSpawnCommand {
+                    _executable_handle: None,
+                    command: cmd,
+                },
+                guard: reaper_guard,
+                deadline,
+                slot: Arc::clone(&slot),
+                trace: None,
+            });
+            q_cvar.notify_one();
+        }
+        let (s_mutex, s_cvar) = &*slot;
+        let mut s = s_mutex.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let SpawnSlot::Ready(_) = *s {
+                let taken = std::mem::replace(&mut *s, SpawnSlot::Taken);
+                break match taken {
+                    SpawnSlot::Ready(Ok(mc)) => mc,
+                    _ => panic!("spawn_via_spawner failed"),
+                };
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "spawn_via_spawner wait timed out");
+            let (next, _) = s_cvar
+                .wait_timeout(s, rem)
+                .unwrap_or_else(|p| p.into_inner());
+            s = next;
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
     fn read_pcry_msg_bounded<R: std::io::Read + Send + 'static>(
         stdout: R,
         timeout: Duration,
@@ -8235,12 +8638,7 @@ mod tests {
             Err(_) => {
                 let _ = p.kill();
                 let _ = p.wait();
-                loop {
-                    let mut status: libc::c_int = 0;
-                    if waitpid_any_nohang(&mut status) <= 0 {
-                        break;
-                    }
-                }
+                let _ = reap_all_adopted_bounded(Duration::from_secs(3));
                 panic!("timed out waiting for PCRY_MSG from P");
             }
         }
@@ -8287,7 +8685,8 @@ mod tests {
                             &mut cmd,
                             std::process::id() as libc::pid_t,
                         );
-                        let mut child = cmd.spawn().expect("s2b_1 spawns");
+                        let mc = spawn_via_spawner(cmd, Instant::now() + Duration::from_secs(5));
+                        let (mut child, _guard, _) = mc.into_parts();
                         let mut ready = [0u8; 1];
                         let mut stderr = child.stderr.take().unwrap();
                         stderr.read_exact(&mut ready).expect("s2b_1 ready byte");
@@ -8314,7 +8713,9 @@ mod tests {
                     }
                     "s1" | "s3_coreless" | "s4" => {
                         let script = match scenario.as_str() {
-                            "s1" => "printf '{\"partial\":1\\n' >&2; cat >/dev/null; sleep 60",
+                            "s1" => {
+                                "IFS= read -r line; [ \"$line\" = '{\"partial\":1' ] || exit 42; printf 'READY_S1\\n' >&2; exec sleep 60"
+                            }
                             "s4" => "trap '' PIPE TERM; printf 'HEAD_' >&2; while :; do :; done",
                             _ => "IFS= read -r _; exec head -c 2097152 /dev/zero >&2",
                         };
@@ -8329,11 +8730,11 @@ mod tests {
                         let c_start = read_proc_starttime(c_pid).expect("proc starttime");
                         let mut pipe_cap = 0i32;
                         let first_len;
-                        let _stdin_hold = child.stdin.take();
+                        let mut _stdin_hold = child.stdin.take();
                         let stderr = child.stderr.take().unwrap();
                         if scenario == "s3_coreless" || scenario == "s4" {
                             if scenario == "s3_coreless"
-                                && let Some(mut stdin) = _stdin_hold
+                                && let Some(mut stdin) = _stdin_hold.take()
                             {
                                 let _ = stdin.write_all(b"go\n");
                                 drop(stdin);
@@ -8362,19 +8763,24 @@ mod tests {
                             let _ = child.wait();
                             drop(r);
                         } else {
-                            let mut part = [0u8; 64];
-                            let mut r = stderr;
-                            first_len = r.read(&mut part).unwrap_or(0);
-                            assert!(
-                                first_len > 0 && part[..first_len].starts_with(b"{\"partial\":1\n")
-                            );
+                            let mut stdin = _stdin_hold.take().expect("s1 stdin");
+                            stdin
+                                .write_all(b"{\"partial\":1\n")
+                                .expect("s1 write partial");
+                            stdin.flush().expect("s1 flush partial");
+                            let mut r = std::io::BufReader::new(stderr);
+                            let mut ready_line = String::new();
+                            let n = std::io::BufRead::read_line(&mut r, &mut ready_line)
+                                .expect("s1 read READY_S1");
+                            assert!(n > 0 && ready_line == "READY_S1\n", "s1 got {ready_line:?}");
+                            first_len = n;
                             let msg = format!(
                                 "PCRY_MSG:PID={c_pid};START={c_start};CAP={pipe_cap};FIRST={first_len}\n"
                             );
                             let _ = std::io::stdout().write_all(msg.as_bytes());
                             let _ = std::io::stdout().flush();
                             let _ = child.wait();
-                            drop(_stdin_hold);
+                            drop(stdin);
                             drop(r);
                         }
                     }
@@ -8417,11 +8823,11 @@ mod tests {
                         .stdin(Stdio::from(rel_r))
                         .stdout(Stdio::null())
                         .stderr(Stdio::from(fork_w));
-                    let mut p = cmd_p.spawn().unwrap();
-                    let mut f_byte = [0u8; 1];
-                    let mut fork_r = fork_r;
-                    fork_r.read_exact(&mut f_byte).expect("C forked signal");
-                    assert_eq!(f_byte[0], b'F');
+                    let mut p_guard = ObserverChildGuard::new(cmd_p.spawn().unwrap());
+                    let f_byte = read_exact_bounded(fork_r, 1, Duration::from_secs(5))
+                        .expect("C forked signal within bound");
+                    assert_eq!(f_byte, vec![b'F']);
+                    let mut p = p_guard.p.take().unwrap();
                     let _ = p.kill();
                     let p_status = p.wait().unwrap();
                     assert_eq!(
@@ -8453,17 +8859,23 @@ mod tests {
                         adopted_127 >= 1,
                         "s2b_2 must adopt and reap >=1 child with _exit(127)"
                     );
+                    p_guard.passed = true;
                     std::process::exit(0);
                 }
 
                 cmd_p.stdout(Stdio::piped());
-                let mut p = cmd_p.spawn().unwrap();
-                let p_pid = p.id();
-                let msg =
-                    read_pcry_msg_bounded(p.stdout.take().unwrap(), Duration::from_secs(5), &mut p);
+                let mut p_guard = ObserverChildGuard::new(cmd_p.spawn().unwrap());
+                let p_pid = p_guard.p.as_ref().unwrap().id();
+                let stdout = p_guard.p.as_mut().unwrap().stdout.take().unwrap();
+                let msg = {
+                    let p_ref = p_guard.p.as_mut().unwrap();
+                    read_pcry_msg_bounded(stdout, Duration::from_secs(5), p_ref)
+                };
                 if scenario == "s2a" {
+                    let mut p = p_guard.p.take().unwrap();
                     let st = p.wait().unwrap();
                     assert!(st.success());
+                    p_guard.passed = true;
                     std::process::exit(0);
                 }
                 let mut target_pid: Option<u32> = None;
@@ -8485,6 +8897,7 @@ mod tests {
                     target_pid = Some(c_pid);
                 }
 
+                let mut p = p_guard.p.take().unwrap();
                 let _ = p.kill();
                 let p_status = p.wait().unwrap();
                 assert_eq!(
@@ -8528,6 +8941,7 @@ mod tests {
                     );
                     assert!(!Path::new(&format!("/proc/{cp}")).exists());
                 }
+                p_guard.passed = true;
                 std::process::exit(0);
             }
         }
@@ -8544,16 +8958,15 @@ mod tests {
         let m_s2b2 = dir.join("s2b2.marker");
 
         for scenario in ["s1", "s2a", "s2b_1", "s2b_2", "s3_coreless", "s4"] {
-            let st = Command::new(&exe)
-                .arg("--exact")
+            let mut cmd = Command::new(&exe);
+            cmd.arg("--exact")
                 .arg("supervisor::tests::parent_death_pdeathsig_isolated_topology_s1_to_s6")
                 .arg("--nocapture")
                 .env("PCRY_PARENT_DEATH_ROLE", "observer")
                 .env("PCRY_PARENT_DEATH_SCENARIO", scenario)
                 .env("PCRY_S2A_MARKER", &m_s2a)
-                .env("PCRY_S2B2_MARKER", &m_s2b2)
-                .status()
-                .unwrap();
+                .env("PCRY_S2B2_MARKER", &m_s2b2);
+            let st = run_child_bounded(&mut cmd, Duration::from_secs(30));
             assert!(
                 st.success(),
                 "isolated parent-death scenario {scenario} failed"
@@ -8562,102 +8975,103 @@ mod tests {
         assert!(!m_s2a.exists(), "s2a must _exit(127) before execve");
         assert!(!m_s2b2.exists(), "s2b_2 must _exit(127) before execve");
 
+        // S1 zero-input negative control: keeping stdin open with 0 bytes written must NOT
+        // emit READY_S1 within 150 ms.
+        let mut s1_neg_cmd = controlled(
+            "IFS= read -r line; [ \"$line\" = '{\"partial\":1' ] || exit 42; printf 'READY_S1\\n' >&2; exec sleep 60",
+        );
+        s1_neg_cmd.stderr(Stdio::piped());
+        let mut s1_neg = s1_neg_cmd.spawn().expect("s1_neg spawns");
+        let _s1_neg_stdin = s1_neg.stdin.take().unwrap();
+        let s1_neg_err =
+            read_exact_bounded(s1_neg.stderr.take().unwrap(), 1, Duration::from_millis(150));
+        assert!(
+            matches!(s1_neg_err, Err("timed_out")),
+            "s1 zero-input must not report ready"
+        );
+        drop(_s1_neg_stdin);
+        let _ = s1_neg.kill();
+        let _ = s1_neg.wait();
+
         // S5: Short-lived caller thread submits via real pcryoxy-spawner and exits
-        //     completely while child /proc/<pid> is still alive -> child survives,
-        //     produces `s5_ok`, and exits 0.
-        let s5_reaper_guard =
-            ConversionReaperGuard::acquire(Instant::now() + Duration::from_secs(2))
-                .unwrap_or_else(|_| panic!("s5 reaper guard"));
+        //     completely while child /proc/<pid> is alive at S5_READY -> main thread
+        //     writes GO, reads `s5_ok`, and waits for exit 0.
         let s5_mc = thread::spawn(move || {
-            ensure_spawner_running().unwrap_or_else(|_| panic!("s5 spawner running"));
-            let mut cmd = controlled("sleep 0.25; printf 's5_ok' >&2; exit 0");
+            let mut cmd = controlled(
+                "printf 'S5_READY\\n' >&2; IFS= read -r go; [ \"$go\" = 'GO' ] || exit 42; printf 's5_ok' >&2; exit 0",
+            );
             cmd.stderr(Stdio::piped());
             pdeathsig_spawn::install_pdeathsig(&mut cmd, std::process::id() as libc::pid_t);
-            let slot = Arc::new((Mutex::new(SpawnSlot::Queued), Condvar::new()));
-            let deadline = Instant::now() + Duration::from_secs(2);
-            {
-                let (q_mutex, q_cvar) = spawner_sync();
-                let mut q = q_mutex.lock().unwrap_or_else(|p| p.into_inner());
-                let id = q.next_id;
-                q.next_id = q.next_id.wrapping_add(1);
-                q.queue.push_back(SpawnRequest {
-                    id,
-                    owned: OwnedSpawnCommand {
-                        _executable_handle: None,
-                        command: cmd,
-                    },
-                    guard: s5_reaper_guard,
-                    deadline,
-                    slot: Arc::clone(&slot),
-                    trace: None,
-                });
-                q_cvar.notify_one();
-            }
-            let (s_mutex, s_cvar) = &*slot;
-            let mut s = s_mutex.lock().unwrap_or_else(|p| p.into_inner());
-            loop {
-                if let SpawnSlot::Ready(_) = *s {
-                    let taken = std::mem::replace(&mut *s, SpawnSlot::Taken);
-                    break match taken {
-                        SpawnSlot::Ready(Ok(mc)) => mc,
-                        _ => panic!("s5 spawn via pcryoxy-spawner failed"),
-                    };
-                }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                assert!(!rem.is_zero(), "s5 spawner wait timed out");
-                let (next, _) = s_cvar
-                    .wait_timeout(s, rem)
-                    .unwrap_or_else(|p| p.into_inner());
-                s = next;
-            }
+            spawn_via_spawner(cmd, Instant::now() + Duration::from_secs(2))
         })
         .join()
         .unwrap();
         let (mut s5_child, s5_guard, _) = s5_mc.into_parts();
         let s5_pid = s5_child.id();
+        let s5_stderr = s5_child.stderr.take().expect("s5 stderr");
+        let s5_ready = read_exact_bounded(s5_stderr, "S5_READY\n".len(), Duration::from_secs(2))
+            .expect("s5 READY");
+        assert_eq!(s5_ready, b"S5_READY\n");
         let (_, s5_alive) =
             read_proc_ppid_and_alive(s5_pid).expect("s5 child alive after caller exit");
         assert!(s5_alive, "s5 child must survive caller thread exit");
-        let mut s5_out = Vec::new();
-        s5_child
-            .stderr
-            .take()
-            .expect("s5 stderr")
-            .read_to_end(&mut s5_out)
-            .expect("s5 read stderr");
-        assert_eq!(s5_out, b"s5_ok");
-        assert!(s5_child.wait().expect("s5 wait").success());
+        let mut s5_stdin = s5_child.stdin.take().expect("s5 stdin");
+        s5_stdin.write_all(b"GO\n").expect("s5 write GO");
+        drop(s5_stdin);
+        let st_s5 = s5_child.wait().expect("s5 wait");
+        assert!(st_s5.success());
         drop(s5_guard);
         wait_reaper_idle(Duration::from_secs(5));
 
-        // S6: Barrier-synchronized multi-way concurrent conversions where 1 fails (OverLimit)
-        //     while peers succeed, plus live-parent cancel & early-reader-close check.
-        let s6_barrier = Arc::new(std::sync::Barrier::new(3));
-        let b_ok1 = Arc::clone(&s6_barrier);
-        let b_over = Arc::clone(&s6_barrier);
-        let b_ok2 = Arc::clone(&s6_barrier);
+        // S6: True active-phase 3-way concurrent overlap (markers created after exec) where
+        //     1 fails (RuntimeOverLimit) while peers succeed, plus separate live-parent
+        //     broken-pipe & IO-timeout cancel checks.
+        let m_ok1 = dir.join("s6_ok1.up");
+        let m_over = dir.join("s6_over.up");
+        let m_ok2 = dir.join("s6_ok2.up");
+        let wait_all = format!(
+            "while [ ! -f {} ] || [ ! -f {} ] || [ ! -f {} ]; do sleep 0.01; done",
+            m_ok1.display(),
+            m_over.display(),
+            m_ok2.display()
+        );
+        let s_ok1 = format!(
+            "cat >/dev/null; : > {}; {wait_all}; printf 'p1' >&2; exit 0",
+            m_ok1.display()
+        );
+        let s_over = format!(
+            "cat >/dev/null; : > {}; {wait_all}; head -c 268435457 /dev/zero >&2",
+            m_over.display()
+        );
+        let s_ok2 = format!(
+            "cat >/dev/null; : > {}; {wait_all}; printf 'p2' >&2; exit 0",
+            m_ok2.display()
+        );
+        let t_s6_over = ReapTrace::new(Instant::now());
+        let t_s6_over_c = Arc::clone(&t_s6_over);
         let s6_ok1 = thread::spawn(move || {
-            b_ok1.wait();
             run_conversion(
-                controlled("cat >/dev/null; sleep 0.04; printf 'p1' >&2; exit 0"),
-                b"{}",
-                Instant::now() + Duration::from_secs(2),
-            )
-        });
-        let s6_over = thread::spawn(move || {
-            b_over.wait();
-            run_conversion(
-                controlled("cat >/dev/null; head -c 268435457 /dev/zero >&2"),
+                controlled(&s_ok1),
                 b"{}",
                 Instant::now() + Duration::from_secs(5),
             )
         });
-        let s6_ok2 = thread::spawn(move || {
-            b_ok2.wait();
-            run_conversion(
-                controlled("cat >/dev/null; sleep 0.04; printf 'p2' >&2; exit 0"),
+        let s6_over = thread::spawn(move || {
+            run_conversion_owned(
+                OwnedSpawnCommand {
+                    _executable_handle: None,
+                    command: controlled(&s_over),
+                },
                 b"{}",
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(5),
+                Some(t_s6_over_c),
+            )
+        });
+        let s6_ok2 = thread::spawn(move || {
+            run_conversion(
+                controlled(&s_ok2),
+                b"{}",
+                Instant::now() + Duration::from_secs(5),
             )
         });
         assert!(matches!(s6_ok1.join().unwrap(), Ok(ref p) if p.as_slice() == b"p1"));
@@ -8666,21 +9080,45 @@ mod tests {
             Err(CoreError::InvalidConfig)
         ));
         assert!(matches!(s6_ok2.join().unwrap(), Ok(ref p) if p.as_slice() == b"p2"));
+        wait_reaper_idle(Duration::from_secs(5));
+        {
+            let d = t_s6_over.data.lock().unwrap();
+            assert_eq!(d.stop_reason, Some(ConversionStopReason::RuntimeOverLimit));
+            assert!(d.t_actual_reap_done.is_some());
+        }
 
-        let t_early = ReapTrace::new(Instant::now());
-        let r_early = run_conversion_owned(
+        // Live-parent broken-pipe & live-parent IO-timeout cancellation (separate from S6).
+        let t_bp = ReapTrace::new(Instant::now());
+        let big_bp = vec![b' '; 131_072];
+        let r_bp = run_conversion_owned(
             OwnedSpawnCommand {
                 _executable_handle: None,
-                command: controlled("exec 2>&-; sleep 5"),
+                command: controlled("exec 0<&-; printf 'ok' >&2; exit 0"),
+            },
+            &big_bp,
+            Instant::now() + Duration::from_secs(2),
+            Some(Arc::clone(&t_bp)),
+        );
+        assert!(matches!(r_bp, Err(CoreError::InvalidConfig)));
+        assert_eq!(
+            t_bp.data.lock().unwrap().stop_reason,
+            Some(ConversionStopReason::RuntimeWriterBrokenPipe)
+        );
+
+        let t_io_cancel = ReapTrace::new(Instant::now());
+        let r_io_cancel = run_conversion_owned(
+            OwnedSpawnCommand {
+                _executable_handle: None,
+                command: controlled("cat >/dev/null; sleep 5"),
             },
             b"{}",
-            Instant::now() + Duration::from_millis(120),
-            Some(Arc::clone(&t_early)),
+            Instant::now() + Duration::from_millis(80),
+            Some(Arc::clone(&t_io_cancel)),
         );
-        assert!(matches!(r_early, Err(CoreError::Unavailable)));
+        assert!(matches!(r_io_cancel, Err(CoreError::Unavailable)));
         assert_eq!(
-            t_early.data.lock().unwrap().stop_reason,
-            Some(ConversionStopReason::ChildWaitDeadlineExpired)
+            t_io_cancel.data.lock().unwrap().stop_reason,
+            Some(ConversionStopReason::RuntimeIoDeadlineExpired)
         );
         wait_reaper_idle(Duration::from_secs(5));
         assert_eq!(active_conversions_count(), 0);
@@ -8779,13 +9217,13 @@ mod tests {
                     .arg("--nocapture")
                     .env("PCRY_REAL_S3_ROLE", "parent")
                     .stdout(Stdio::piped());
-                let mut p = cmd_p.spawn().unwrap();
-                let p_pid = p.id();
-                let msg = read_pcry_msg_bounded(
-                    p.stdout.take().unwrap(),
-                    Duration::from_secs(30),
-                    &mut p,
-                );
+                let mut p_guard = ObserverChildGuard::new(cmd_p.spawn().unwrap());
+                let p_pid = p_guard.p.as_ref().unwrap().id();
+                let stdout = p_guard.p.as_mut().unwrap().stdout.take().unwrap();
+                let msg = {
+                    let p_ref = p_guard.p.as_mut().unwrap();
+                    read_pcry_msg_bounded(stdout, Duration::from_secs(30), p_ref)
+                };
                 let mut c_pid = 0u32;
                 let mut c_start = 0u64;
                 let mut pipe_cap = 0usize;
@@ -8812,6 +9250,7 @@ mod tests {
                 let (ppid, alive) = read_proc_ppid_and_alive(c_pid).expect("C alive");
                 assert_eq!(ppid, p_pid);
                 assert!(alive);
+                let mut p = p_guard.p.take().unwrap();
                 let _ = p.kill();
                 let p_status = p.wait().unwrap();
                 assert_eq!(
@@ -8842,19 +9281,20 @@ mod tests {
                 }
                 assert!(target_killed_9);
                 assert!(!Path::new(&format!("/proc/{c_pid}")).exists());
+                p_guard.passed = true;
                 std::process::exit(0);
             }
         }
 
         let exe = std::env::current_exe().unwrap();
-        let st = Command::new(&exe)
+        let mut cmd_o = Command::new(&exe);
+        cmd_o
             .arg("--exact")
             .arg("supervisor::tests::real_core_s3_parent_death_during_output_write_kills_verified_child")
             .arg("--ignored")
             .arg("--nocapture")
-            .env("PCRY_REAL_S3_ROLE", "observer")
-            .status()
-            .unwrap();
+            .env("PCRY_REAL_S3_ROLE", "observer");
+        let st = run_child_bounded(&mut cmd_o, Duration::from_secs(60));
         assert!(st.success());
 
         let path = PathBuf::from(
@@ -8918,6 +9358,15 @@ mod tests {
                     "fast-core Ok exceeded budget: {outer_elapsed:?} > {budget:?}"
                 );
                 assert_eq!(parsed.outbounds.len(), 4000);
+                let tags: std::collections::HashSet<&str> =
+                    parsed.outbounds.iter().map(|o| o.tag()).collect();
+                assert_eq!(tags.len(), 4000, "4000 outbound tags must be unique");
+                for i in 0..4000 {
+                    assert!(
+                        tags.contains(format!("pool/t/{i}").as_str()),
+                        "missing outbound tag pool/t/{i}"
+                    );
+                }
                 let d = cut_trace.data.lock().unwrap_or_else(|p| p.into_inner());
                 assert_eq!(d.stop_reason, Some(ConversionStopReason::CompletedOk));
                 assert_eq!(d.buffer_disposition, BufferDisposition::HandedOffToCaller);
@@ -8925,9 +9374,17 @@ mod tests {
             Err(CoreError::Unavailable) => {
                 let wait_bound = Instant::now() + Duration::from_secs(5);
                 let mut d = cut_trace.data.lock().unwrap_or_else(|p| p.into_inner());
-                while d.child_spawned
+                while (d.child_spawned
+                    || matches!(
+                        d.stop_reason,
+                        Some(ConversionStopReason::TimedOutWhileSpawning)
+                    ))
                     && d.t_actual_reap_done.is_none()
                     && !d.echild_no_waitable_child
+                    && !matches!(
+                        d.exec_stage,
+                        ChildExecStage::ForkedNotExeced | ChildExecStage::SpawnErrorUnknown
+                    )
                 {
                     let rem = wait_bound.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
@@ -8940,26 +9397,97 @@ mod tests {
                     d = guard;
                 }
                 println!(
-                    "REAL_CORE_PHASE_TRACE budget={budget:?} outer_elapsed={outer_elapsed:?} overshoot={overshoot:?} handoff={:?} actual_reap={:?}",
+                    "REAL_CORE_PHASE_TRACE budget={budget:?} outer_elapsed={outer_elapsed:?} overshoot={overshoot:?} stop_reason={:?} exec_stage={:?} return_exec_stage={:?} echild={} handoff={:?} actual_reap={:?}",
+                    d.stop_reason,
+                    d.exec_stage,
+                    d.return_exec_stage,
+                    d.echild_no_waitable_child,
                     d.t_handoff_or_reap_end
                         .map(|t| t.saturating_duration_since(d.t_enter)),
                     d.t_actual_reap_done
                         .map(|t| t.saturating_duration_since(d.t_enter))
                 );
-                assert!(matches!(
-                    d.stop_reason,
+                match d.stop_reason {
                     Some(
-                        ConversionStopReason::TimedOutWhileSpawning
-                            | ConversionStopReason::RuntimeIoDeadlineExpired
-                            | ConversionStopReason::ChildWaitDeadlineExpired
-                            | ConversionStopReason::ChildExitedPastDeadline
-                            | ConversionStopReason::ParseDeadlineExpired
-                            | ConversionStopReason::RehashExpiredBeforeSpawn
-                            | ConversionStopReason::ReaperAcquireExpired
-                    )
-                ));
+                        ConversionStopReason::RuntimeIoDeadlineExpired
+                        | ConversionStopReason::PreWaitDeadlineExpired
+                        | ConversionStopReason::ChildWaitDeadlineExpired
+                        | ConversionStopReason::ChildExitedPastDeadline
+                        | ConversionStopReason::ParseDeadlineExpired,
+                    ) => {
+                        assert!(d.child_spawned);
+                        assert!(
+                            d.t_actual_reap_done.is_some() || d.echild_no_waitable_child,
+                            "spawned child must finish reaping or observe ECHILD"
+                        );
+                    }
+                    Some(ConversionStopReason::TimedOutWhileSpawning) => {
+                        assert!(
+                            d.t_actual_reap_done.is_some()
+                                || d.echild_no_waitable_child
+                                || matches!(
+                                    d.exec_stage,
+                                    ChildExecStage::ForkedNotExeced
+                                        | ChildExecStage::SpawnErrorUnknown
+                                ),
+                            "TimedOutWhileSpawning must reach terminal reap, ECHILD, or spawn error"
+                        );
+                    }
+                    other => panic!("unexpected or pre-spawn stop_reason in cut_trace: {other:?}"),
+                }
             }
             Err(_) => panic!("unexpected error variant in deadlined real-core trace"),
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn cancel_spawn_indeterminate_never_overwrites_terminal_reap_or_error() {
+        // 1. SpawningCallerLeft where reaper finishes FinallyReaped BEFORE caller resumes
+        //    calling record_return_indeterminate(): exec_stage must remain FinallyReaped!
+        let t1 = ReapTrace::new(Instant::now());
+        t1.record_spawn_ok();
+        t1.record_actual_reap_status();
+        t1.record_return_indeterminate();
+        {
+            let d = t1.data.lock().unwrap();
+            assert_eq!(d.exec_stage, ChildExecStage::FinallyReaped);
+            assert_eq!(
+                d.return_exec_stage,
+                Some(ChildExecStage::SpawnIndeterminateAtReturn)
+            );
+        }
+
+        // 2. Reverse order: caller records SpawnIndeterminateAtReturn BEFORE reaper finishes
+        //    FinallyReaped -> final exec_stage transitions cleanly to FinallyReaped.
+        let t2 = ReapTrace::new(Instant::now());
+        t2.record_spawn_ok();
+        t2.record_return_indeterminate();
+        assert_eq!(
+            t2.data.lock().unwrap().exec_stage,
+            ChildExecStage::SpawnIndeterminateAtReturn
+        );
+        t2.record_actual_reap_status();
+        assert_eq!(
+            t2.data.lock().unwrap().exec_stage,
+            ChildExecStage::FinallyReaped
+        );
+
+        // 3. Spawn error (ForkedNotExeced) before caller records return indeterminate:
+        //    exec_stage stays ForkedNotExeced while return_exec_stage preserves return view.
+        let t3 = ReapTrace::new(Instant::now());
+        {
+            let mut d = t3.data.lock().unwrap();
+            d.exec_stage = ChildExecStage::ForkedNotExeced;
+        }
+        t3.record_return_indeterminate();
+        {
+            let d = t3.data.lock().unwrap();
+            assert_eq!(d.exec_stage, ChildExecStage::ForkedNotExeced);
+            assert_eq!(
+                d.return_exec_stage,
+                Some(ChildExecStage::SpawnIndeterminateAtReturn)
+            );
         }
     }
 }
