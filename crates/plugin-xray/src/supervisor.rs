@@ -1814,6 +1814,8 @@ static REAPER_SPAWN_FAIL_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REAPER_SPAWN_FAILURE_TOTAL: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+static REAPER_BACKOFF_ENTERED_TOTAL: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static REHASH_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 static SPAWNER_ENQUEUE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -2179,6 +2181,8 @@ fn reaper_recovery_loop() {
                                 state.recovery_attempts = state.recovery_attempts.saturating_add(1);
                                 state.next_recovery_at = Some(Instant::now() + delay);
                                 state.status = ReaperStatus::RecoveryBackoff;
+                                #[cfg(test)]
+                                REAPER_BACKOFF_ENTERED_TOTAL.fetch_add(1, Ordering::AcqRel);
                                 failed_traces = state
                                     .pending
                                     .iter()
@@ -2479,7 +2483,11 @@ fn park_worker_join(handle: thread::JoinHandle<()>) {
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-fn wait_for_reaper_recovery_backoff(min_failures: usize, bound: Duration) -> (u64, u32) {
+fn wait_for_reaper_recovery_backoff(
+    target_pid: Option<u32>,
+    min_failures: usize,
+    bound: Duration,
+) -> (ReaperSnapshot, u64, u32) {
     let (mutex, cvar) = reaper_sync();
     let deadline = Instant::now() + bound;
     let mut state = mutex
@@ -2490,6 +2498,44 @@ fn wait_for_reaper_recovery_backoff(min_failures: usize, bound: Duration) -> (u6
             && REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire) >= min_failures
             && state.recovery_attempts >= 1
         {
+            let snap = reaper_snapshot_locked(&state, target_pid);
+            return (snap, state.reaper_gen, state.recovery_attempts);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            if std::thread::panicking() {
+                let snap = reaper_snapshot_locked(&state, target_pid);
+                return (snap, state.reaper_gen, state.recovery_attempts);
+            }
+            panic!(
+                "reaper did not enter RecoveryBackoff (status_backoff={}, failures={}, attempts={})",
+                state.status == ReaperStatus::RecoveryBackoff,
+                REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire),
+                state.recovery_attempts
+            );
+        }
+        let (guard, _) = cvar
+            .wait_timeout(state, rem)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = guard;
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn wait_for_reaper_backoff_events(
+    min_failures: usize,
+    min_backoffs: usize,
+    bound: Duration,
+) -> (u64, u32) {
+    let (mutex, cvar) = reaper_sync();
+    let deadline = Instant::now() + bound;
+    let mut state = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire) >= min_failures
+            && REAPER_BACKOFF_ENTERED_TOTAL.load(Ordering::Acquire) >= min_backoffs
+        {
             return (state.reaper_gen, state.recovery_attempts);
         }
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -2498,10 +2544,9 @@ fn wait_for_reaper_recovery_backoff(min_failures: usize, bound: Duration) -> (u6
                 return (state.reaper_gen, state.recovery_attempts);
             }
             panic!(
-                "reaper did not enter RecoveryBackoff (status_backoff={}, failures={}, attempts={})",
-                state.status == ReaperStatus::RecoveryBackoff,
+                "reaper did not record backoff events (failures={}, backoffs={})",
                 REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire),
-                state.recovery_attempts
+                REAPER_BACKOFF_ENTERED_TOTAL.load(Ordering::Acquire)
             );
         }
         let (guard, _) = cvar
@@ -2860,11 +2905,7 @@ impl ReaperSnapshot {
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-fn reaper_snapshot_for(target_pid: Option<u32>) -> ReaperSnapshot {
-    let (mutex, _) = reaper_sync();
-    let state = mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+fn reaper_snapshot_locked(state: &ReaperState, target_pid: Option<u32>) -> ReaperSnapshot {
     let pid_in_pending = target_pid
         .map(|pid| state.pending.iter().any(|entry| entry.child.id() == pid))
         .unwrap_or(false);
@@ -2881,6 +2922,15 @@ fn reaper_snapshot_for(target_pid: Option<u32>) -> ReaperSnapshot {
         recovery_driver_running: state.recovery_driver == RecoveryDriverState::Running,
         pid_in_pending,
     }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn reaper_snapshot_for(target_pid: Option<u32>) -> ReaperSnapshot {
+    let (mutex, _) = reaper_sync();
+    let state = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reaper_snapshot_locked(&state, target_pid)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -5565,8 +5615,8 @@ mod tests {
         let t1 = Instant::now();
         assert!(matches!(reap(c1, d1), Err(CoreError::Unavailable)));
         assert!(t1.elapsed() < Duration::from_millis(200));
-        let _ = wait_for_reaper_recovery_backoff(fail_before + 1, Duration::from_secs(2));
-        let snap1 = reaper_snapshot_for(Some(p1));
+        let (snap1, _, _) =
+            wait_for_reaper_recovery_backoff(Some(p1), fail_before + 1, Duration::from_secs(2));
         assert_eq!(snap1.pending_reaps, 1);
         assert!(snap1.pid_in_pending);
         assert_eq!(snap1.in_flight_reaps, 0);
@@ -7480,7 +7530,7 @@ mod tests {
                 run_conversion_owned(
                     OwnedSpawnCommand {
                         _executable_handle: None,
-                        command: controlled("cat >/dev/null; sleep 5"),
+                        command: controlled("exec sleep 5"),
                     },
                     b"{}",
                     Instant::now() + Duration::from_millis(60),
@@ -7494,12 +7544,21 @@ mod tests {
             traces.push(t);
         }
         let reap_bound = Instant::now() + Duration::from_secs(5);
-        while pending_reaps_len() > 0 || in_flight_reaps_count() > 0 {
+        while {
+            let s = reaper_snapshot_for(None);
+            s.pending_reaps > 0 || s.in_flight_reaps > 0
+        } {
             assert!(
                 Instant::now() < reap_bound,
                 "32 timed-out children did not finish reaping while readers paused"
             );
             thread::sleep(Duration::from_millis(5));
+        }
+        for t in &traces {
+            assert!(
+                t.data.lock().unwrap().t_actual_reap_done.is_some(),
+                "timed-out child must have t_actual_reap_done before buffer release"
+            );
         }
         assert_eq!(
             active_plaintext_buffers_count(),
@@ -7596,6 +7655,59 @@ mod tests {
             assert!(d.t_workers_joined.is_some());
         }
         assert_eq!(active_plaintext_buffers_count(), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn tiny_linux_x86_64_invalid_pb_elf() -> Vec<u8> {
+        let mut elf = vec![0u8; 189];
+        // ELF64 header (64 bytes): ET_EXEC, EM_X86_64, e_entry = 0x400078, e_phoff = 64, e_phnum = 1
+        elf[0..16].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x40_0078u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        // PT_LOAD (56 bytes): PF_R | PF_X (5), offset 0, vaddr/paddr 0x400000, filesz/memsz 189, align 0x1000
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&0u64.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        elf[88..96].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&189u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&189u64.to_le_bytes());
+        elf[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+        // Machine code at offset 120 (0x400078):
+        // sub rsp, 32; drain stdin (retry -EINTR); write(2, [0xff], 1) (retry -EINTR); exit_group(0)
+        const CODE: [u8; 69] = [
+            0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+            0x31, 0xc0, // xor eax, eax (SYS_read = 0)
+            0x31, 0xff, // xor edi, edi (fd = 0)
+            0x48, 0x89, 0xe6, // mov rsi, rsp
+            0xba, 0x20, 0x00, 0x00, 0x00, // mov edx, 32
+            0x0f, 0x05, // syscall
+            0x48, 0x83, 0xf8, 0x00, // cmp rax, 0
+            0x7f, 0xec, // jg -20 (loop)
+            0x48, 0x83, 0xf8, 0xfc, // cmp rax, -4 (-EINTR)
+            0x74, 0xe6, // je -26 (loop)
+            0xc6, 0x04, 0x24, 0xff, // mov byte ptr [rsp], 0xff
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (SYS_write = 1)
+            0xbf, 0x02, 0x00, 0x00, 0x00, // mov edi, 2 (fd = 2)
+            0x48, 0x89, 0xe6, // mov rsi, rsp
+            0xba, 0x01, 0x00, 0x00, 0x00, // mov edx, 1
+            0x0f, 0x05, // syscall
+            0x48, 0x83, 0xf8, 0xfc, // cmp rax, -4 (-EINTR)
+            0x74, 0xe6, // je -26 (retry write)
+            0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, 231 (SYS_exit_group = 231)
+            0x31, 0xff, // xor edi, edi (status = 0)
+            0x0f, 0x05, // syscall
+        ];
+        elf[120..189].copy_from_slice(&CODE);
+        assert_eq!(elf.len(), 189);
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        elf
     }
 
     #[test]
@@ -7748,27 +7860,60 @@ mod tests {
         assert_eq!(active_plaintext_buffers_count(), 0);
         assert_eq!(concurrent_conversions_count(), 0);
 
-        // Real convert_parsed_traced parse pause: both CONCURRENT_CONVERSIONS == 1 and
-        // ACTIVE_PLAINTEXT_BUFFERS == 1 while paused inside parse_product_within_deadline!
-        let script_bytes = b"#!/bin/sh\ncat >/dev/null\nprintf 'x' >&2\nexit 0\n";
-        let mut exec_memfd = sealed_memfd::create_memfd(
-            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
-        )
-        .unwrap();
-        exec_memfd.write_all(script_bytes).unwrap();
-        exec_memfd
-            .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
-        let exec_hash: [u8; 32] = Sha256::digest(script_bytes).into();
-        let exec_core = VerifiedCore::from_parts_for_test(
-            Path::new("/bin/sh"),
-            None,
-            exec_memfd,
-            CorePin {
-                size: script_bytes.len() as u64,
-                sha256: exec_hash,
-            },
+        // Real convert_parsed_traced parse pause using a sealed ELF64 binary (no #!/bin/sh
+        // MFD_CLOEXEC reopen failure): proves exit 0 + non-empty junk reaches parse, then
+        // holds CONCURRENT_CONVERSIONS == 1 and ACTIVE_PLAINTEXT_BUFFERS == 1 at pause!
+        use std::os::unix::fs::PermissionsExt;
+        type ParsedConvertResult =
+            Result<(Zeroizing<Vec<u8>>, crate::rpc::ConvertedConfig), CoreError>;
+        struct ParseJoinGuard {
+            release_tx: Option<std::sync::mpsc::Sender<()>>,
+            handle: Option<thread::JoinHandle<ParsedConvertResult>>,
+            dir: PathBuf,
+        }
+        impl Drop for ParseJoinGuard {
+            fn drop(&mut self) {
+                clear_parse_pause_gate();
+                if let Some(tx) = self.release_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let elf_id = random_id().ok().unwrap();
+        let elf_dir = std::env::temp_dir().join(format!("pc08a-parse-elf-{elf_id}"));
+        std::fs::create_dir_all(&elf_dir).unwrap();
+        let elf_path = elf_dir.join("tiny_invalid_pb");
+        let elf_bytes = tiny_linux_x86_64_invalid_pb_elf();
+        std::fs::write(&elf_path, &elf_bytes).unwrap();
+        std::fs::set_permissions(&elf_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let elf_hash: [u8; 32] = Sha256::digest(&elf_bytes).into();
+        let elf_pin = CorePin {
+            size: elf_bytes.len() as u64,
+            sha256: elf_hash,
+        };
+        let sealed_elf = snapshot_to_anonymous_copy(&elf_path, &elf_pin)
+            .unwrap_or_else(|_| panic!("sealed ELF snapshot"));
+        let exec_core = VerifiedCore::from_parts_for_test(&elf_path, None, sealed_elf, elf_pin);
+
+        // Baseline probe (no pause gate): exits 0 with 0xff -> ParseInvalidConfig.
+        let t_probe = ReapTrace::new(Instant::now());
+        let probe_res = convert_parsed_traced(
+            &exec_core,
+            b"{}",
+            Duration::from_secs(2),
+            Some(std::sync::Arc::clone(&t_probe)),
         );
+        assert!(matches!(probe_res, Err(CoreError::InvalidConfig)));
+        assert_eq!(
+            t_probe.data.lock().unwrap().stop_reason,
+            Some(ConversionStopReason::ParseInvalidConfig)
+        );
+
         let (p_entered_tx, p_entered_rx) = std::sync::mpsc::channel();
         let (p_release_tx, p_release_rx) = std::sync::mpsc::channel();
         set_parse_pause_gate((p_entered_tx, p_release_rx));
@@ -7782,13 +7927,21 @@ mod tests {
                 Some(t_parse_pause_c),
             )
         });
+        let mut parse_guard = ParseJoinGuard {
+            release_tx: Some(p_release_tx),
+            handle: Some(parse_h),
+            dir: elf_dir,
+        };
         p_entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("convert_parsed_traced entered parse pause");
         assert_eq!(concurrent_conversions_count(), 1);
         assert_eq!(active_plaintext_buffers_count(), 1);
-        let _ = p_release_tx.send(());
-        let parse_res = parse_h.join().unwrap();
+        if let Some(tx) = parse_guard.release_tx.take() {
+            let _ = tx.send(());
+        }
+        let parse_res = parse_guard.handle.take().unwrap().join().unwrap();
+        drop(parse_guard);
         assert!(matches!(parse_res, Err(CoreError::InvalidConfig)));
         assert_eq!(
             t_parse_pause.data.lock().unwrap().stop_reason,
@@ -7808,7 +7961,7 @@ mod tests {
             run_conversion_owned(
                 OwnedSpawnCommand {
                     _executable_handle: None,
-                    command: controlled("cat >/dev/null; sleep 5"),
+                    command: controlled("exec sleep 5"),
                 },
                 b"{}",
                 Instant::now() + Duration::from_millis(60),
@@ -8145,6 +8298,7 @@ mod tests {
 
         // 1. pending = 1, zero new traffic -> self-heals to 0 & Stopped (auto-retry via count).
         let fail_before_1 = REAPER_SPAWN_FAILURE_TOTAL.load(Ordering::Acquire);
+        let backoff_before_1 = REAPER_BACKOFF_ENTERED_TOTAL.load(Ordering::Acquire);
         let gen_before_1 = reaper_sync().0.lock().unwrap().reaper_gen;
         REAPER_SPAWN_FAIL_COUNT.store(2, Ordering::Release);
         REAP_TRY_WAIT_FAULT.store(true, Ordering::Release);
@@ -8154,8 +8308,11 @@ mod tests {
             reap(c1, Instant::now() - Duration::from_millis(1)),
             Err(CoreError::Unavailable)
         ));
-        let (gen_after_1, _) =
-            wait_for_reaper_recovery_backoff(fail_before_1 + 2, Duration::from_secs(2));
+        let (gen_after_1, _) = wait_for_reaper_backoff_events(
+            fail_before_1 + 2,
+            backoff_before_1 + 2,
+            Duration::from_secs(2),
+        );
         assert!(gen_after_1 > gen_before_1);
         assert_eq!(REAPER_SPAWN_FAIL_COUNT.load(Ordering::Acquire), 0);
         assert_eq!(
@@ -8202,7 +8359,7 @@ mod tests {
             ));
         }
         assert_eq!(outstanding_children_count(), MAX_PENDING_REAPS);
-        let _ = wait_for_reaper_recovery_backoff(fail_before_2 + 1, Duration::from_secs(2));
+        let _ = wait_for_reaper_recovery_backoff(None, fail_before_2 + 1, Duration::from_secs(2));
         for _ in 0..100 {
             assert!(matches!(
                 ConversionReaperGuard::acquire(Instant::now() + Duration::from_millis(1)),
@@ -8231,7 +8388,7 @@ mod tests {
         let before_joins = joined_workers_count();
         let w = thread::spawn(|| thread::sleep(Duration::from_millis(20)));
         park_worker_join(w);
-        let _ = wait_for_reaper_recovery_backoff(fail_before_4 + 1, Duration::from_secs(2));
+        let _ = wait_for_reaper_recovery_backoff(None, fail_before_4 + 1, Duration::from_secs(2));
         REAPER_SPAWN_FAULT.store(false, Ordering::Release);
         wait_reaper_idle(Duration::from_secs(5));
         assert_eq!(joined_workers_count(), before_joins + 1);
@@ -8473,21 +8630,161 @@ mod tests {
         target_env = "gnu",
         target_pointer_width = "64"
     ))]
-    fn read_exact_bounded<R: std::io::Read + Send + 'static>(
+    fn pgrp_live_pids(pgid: u32) -> Vec<u32> {
+        let mut live = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return live;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let rest: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+            let Some(state_ch) = rest.first().and_then(|s| s.chars().next()) else {
+                continue;
+            };
+            let Some(proc_pgid) = rest.get(2).and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if proc_pgid == pgid && state_ch != 'Z' {
+                live.push(pid);
+            }
+        }
+        live
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn kill_and_verify_pgrp_empty(pgid: u32, bound: Duration) -> bool {
+        let _ = Command::new("/bin/kill")
+            .args(["-9", &format!("-{pgid}")])
+            .status();
+        let deadline = Instant::now() + bound;
+        loop {
+            if pgrp_live_pids(pgid).is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn join_handle_bounded(handle: thread::JoinHandle<()>, bound: Duration) {
+        let deadline = Instant::now() + bound;
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    type ReadKeepResult<R> = Result<(Vec<u8>, R), (&'static str, thread::JoinHandle<()>)>;
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn read_exact_keeping_bounded<R: std::io::Read + Send + 'static>(
         mut reader: R,
         len: usize,
         timeout: Duration,
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> ReadKeepResult<R> {
         let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let mut buf = vec![0u8; len];
-            let res = reader.read_exact(&mut buf).map(|()| buf);
+            let res = reader.read_exact(&mut buf).map(|()| (buf, reader));
             let _ = tx.send(res);
         });
         match rx.recv_timeout(timeout) {
-            Ok(Ok(buf)) => Ok(buf),
-            Ok(Err(_)) => Err("eof_or_io_error"),
-            Err(_) => Err("timed_out"),
+            Ok(Ok((buf, r))) => {
+                let _ = handle.join();
+                Ok((buf, r))
+            }
+            Ok(Err(_)) => {
+                let _ = handle.join();
+                Err(("eof_or_io_error", thread::spawn(|| {})))
+            }
+            Err(_) => Err(("timed_out", handle)),
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn read_to_end_bounded<R: std::io::Read + Send + 'static>(
+        mut reader: R,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, (&'static str, thread::JoinHandle<()>)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = reader.read_to_end(&mut buf).map(|_| buf);
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(buf)) => {
+                let _ = handle.join();
+                Ok(buf)
+            }
+            Ok(Err(_)) => {
+                let _ = handle.join();
+                Err(("eof_or_io_error", thread::spawn(|| {})))
+            }
+            Err(_) => Err(("timed_out", handle)),
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
+    fn wait_child_bounded(
+        child: &mut Child,
+        timeout: Duration,
+    ) -> Result<std::process::ExitStatus, &'static str> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return Ok(st),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => return Err("timed_out"),
+                Err(_) => return Err("wait_error"),
+            }
         }
     }
 
@@ -8498,14 +8795,27 @@ mod tests {
         target_pointer_width = "64"
     ))]
     fn run_child_bounded(cmd: &mut Command, timeout: Duration) -> std::process::ExitStatus {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
         let mut child = cmd.spawn().expect("isolated child spawns");
+        let pgid = child.id();
         let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait().expect("try_wait child") {
-                Some(st) => return st,
+                Some(st) => {
+                    if !st.success() {
+                        let _ = kill_and_verify_pgrp_empty(pgid, Duration::from_secs(3));
+                    } else {
+                        assert!(
+                            pgrp_live_pids(pgid).is_empty(),
+                            "isolated process group {pgid} left live descendants after success"
+                        );
+                    }
+                    return st;
+                }
                 None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
                 None => {
-                    let _ = child.kill();
+                    let _ = kill_and_verify_pgrp_empty(pgid, Duration::from_secs(3));
                     let _ = child.wait();
                     panic!("isolated child exceeded {timeout:?}");
                 }
@@ -8551,8 +8861,8 @@ mod tests {
                 let _ = p.kill();
                 let _ = p.wait();
             }
-            if !self.passed {
-                let _ = reap_all_adopted_bounded(Duration::from_secs(3));
+            if !self.passed && !reap_all_adopted_bounded(Duration::from_secs(3)) {
+                std::process::exit(1);
             }
         }
     }
@@ -8617,7 +8927,7 @@ mod tests {
         p: &mut Child,
     ) -> String {
         let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let mut reader = std::io::BufReader::new(stdout);
             let mut line = String::new();
             loop {
@@ -8634,10 +8944,14 @@ mod tests {
             }
         });
         match rx.recv_timeout(timeout) {
-            Ok(msg) => msg,
+            Ok(msg) => {
+                let _ = handle.join();
+                msg
+            }
             Err(_) => {
                 let _ = p.kill();
                 let _ = p.wait();
+                join_handle_bounded(handle, Duration::from_secs(1));
                 let _ = reap_all_adopted_bounded(Duration::from_secs(3));
                 panic!("timed out waiting for PCRY_MSG from P");
             }
@@ -8824,8 +9138,18 @@ mod tests {
                         .stdout(Stdio::null())
                         .stderr(Stdio::from(fork_w));
                     let mut p_guard = ObserverChildGuard::new(cmd_p.spawn().unwrap());
-                    let f_byte = read_exact_bounded(fork_r, 1, Duration::from_secs(5))
-                        .expect("C forked signal within bound");
+                    let (f_byte, _fork_r) =
+                        match read_exact_keeping_bounded(fork_r, 1, Duration::from_secs(5)) {
+                            Ok(ok) => ok,
+                            Err((reason, handle)) => {
+                                if let Some(mut p) = p_guard.p.take() {
+                                    let _ = p.kill();
+                                    let _ = p.wait();
+                                }
+                                join_handle_bounded(handle, Duration::from_secs(1));
+                                panic!("C forked signal failed: {reason}");
+                            }
+                        };
                     assert_eq!(f_byte, vec![b'F']);
                     let mut p = p_guard.p.take().unwrap();
                     let _ = p.kill();
@@ -8983,19 +9307,40 @@ mod tests {
         s1_neg_cmd.stderr(Stdio::piped());
         let mut s1_neg = s1_neg_cmd.spawn().expect("s1_neg spawns");
         let _s1_neg_stdin = s1_neg.stdin.take().unwrap();
-        let s1_neg_err =
-            read_exact_bounded(s1_neg.stderr.take().unwrap(), 1, Duration::from_millis(150));
-        assert!(
-            matches!(s1_neg_err, Err("timed_out")),
-            "s1 zero-input must not report ready"
+        let s1_neg_res = read_exact_keeping_bounded(
+            s1_neg.stderr.take().unwrap(),
+            1,
+            Duration::from_millis(150),
         );
-        drop(_s1_neg_stdin);
-        let _ = s1_neg.kill();
-        let _ = s1_neg.wait();
+        let s1_neg_err = match s1_neg_res {
+            Ok((_, r)) => {
+                drop(r);
+                let _ = s1_neg.kill();
+                let _ = s1_neg.wait();
+                panic!("s1 zero-input unexpectedly reported ready");
+            }
+            Err((reason, handle)) => {
+                drop(_s1_neg_stdin);
+                let _ = s1_neg.kill();
+                let _ = s1_neg.wait();
+                join_handle_bounded(handle, Duration::from_secs(1));
+                reason
+            }
+        };
+        assert_eq!(s1_neg_err, "timed_out");
 
         // S5: Short-lived caller thread submits via real pcryoxy-spawner and exits
         //     completely while child /proc/<pid> is alive at S5_READY -> main thread
-        //     writes GO, reads `s5_ok`, and waits for exit 0.
+        //     keeps sole stderr read-end open across GO, reads `s5_ok`, and waits exit 0.
+        struct ChildKillGuard(Option<Child>);
+        impl Drop for ChildKillGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
         let s5_mc = thread::spawn(move || {
             let mut cmd = controlled(
                 "printf 'S5_READY\\n' >&2; IFS= read -r go; [ \"$go\" = 'GO' ] || exit 42; printf 's5_ok' >&2; exit 0",
@@ -9006,26 +9351,55 @@ mod tests {
         })
         .join()
         .unwrap();
-        let (mut s5_child, s5_guard, _) = s5_mc.into_parts();
-        let s5_pid = s5_child.id();
-        let s5_stderr = s5_child.stderr.take().expect("s5 stderr");
-        let s5_ready = read_exact_bounded(s5_stderr, "S5_READY\n".len(), Duration::from_secs(2))
-            .expect("s5 READY");
+        let (s5_child, s5_guard, _) = s5_mc.into_parts();
+        let mut s5_kill = ChildKillGuard(Some(s5_child));
+        let s5_pid = s5_kill.0.as_ref().unwrap().id();
+        let s5_stderr = s5_kill
+            .0
+            .as_mut()
+            .unwrap()
+            .stderr
+            .take()
+            .expect("s5 stderr");
+        let (s5_ready, s5_stderr) =
+            match read_exact_keeping_bounded(s5_stderr, "S5_READY\n".len(), Duration::from_secs(2))
+            {
+                Ok(ok) => ok,
+                Err((reason, handle)) => {
+                    drop(s5_kill);
+                    join_handle_bounded(handle, Duration::from_secs(1));
+                    panic!("s5 READY failed: {reason}");
+                }
+            };
         assert_eq!(s5_ready, b"S5_READY\n");
         let (_, s5_alive) =
             read_proc_ppid_and_alive(s5_pid).expect("s5 child alive after caller exit");
         assert!(s5_alive, "s5 child must survive caller thread exit");
-        let mut s5_stdin = s5_child.stdin.take().expect("s5 stdin");
+        let mut s5_stdin = s5_kill.0.as_mut().unwrap().stdin.take().expect("s5 stdin");
         s5_stdin.write_all(b"GO\n").expect("s5 write GO");
         drop(s5_stdin);
-        let st_s5 = s5_child.wait().expect("s5 wait");
+        let s5_out = match read_to_end_bounded(s5_stderr, Duration::from_secs(2)) {
+            Ok(out) => out,
+            Err((reason, handle)) => {
+                drop(s5_kill);
+                join_handle_bounded(handle, Duration::from_secs(1));
+                panic!("s5 read s5_ok failed: {reason}");
+            }
+        };
+        assert_eq!(s5_out, b"s5_ok");
+        let mut s5_child = s5_kill.0.take().unwrap();
+        let st_s5 = wait_child_bounded(&mut s5_child, Duration::from_secs(2)).unwrap_or_else(|e| {
+            let _ = s5_child.kill();
+            let _ = s5_child.wait();
+            panic!("s5 wait failed: {e}");
+        });
         assert!(st_s5.success());
         drop(s5_guard);
         wait_reaper_idle(Duration::from_secs(5));
 
         // S6: True active-phase 3-way concurrent overlap (markers created after exec) where
         //     1 fails (RuntimeOverLimit) while peers succeed, plus separate live-parent
-        //     broken-pipe & IO-timeout cancel checks.
+        //     broken-pipe, early output read-end close, & IO-timeout cancel checks.
         let m_ok1 = dir.join("s6_ok1.up");
         let m_over = dir.join("s6_over.up");
         let m_ok2 = dir.join("s6_ok2.up");
@@ -9040,7 +9414,7 @@ mod tests {
             m_ok1.display()
         );
         let s_over = format!(
-            "cat >/dev/null; : > {}; {wait_all}; head -c 268435457 /dev/zero >&2",
+            "cat >/dev/null; : > {}; {wait_all}; exec head -c 268435457 /dev/zero >&2",
             m_over.display()
         );
         let s_ok2 = format!(
@@ -9087,7 +9461,7 @@ mod tests {
             assert!(d.t_actual_reap_done.is_some());
         }
 
-        // Live-parent broken-pipe & live-parent IO-timeout cancellation (separate from S6).
+        // Live-parent writer broken-pipe, early output read-end close, & IO-timeout cancel.
         let t_bp = ReapTrace::new(Instant::now());
         let big_bp = vec![b' '; 131_072];
         let r_bp = run_conversion_owned(
@@ -9105,11 +9479,36 @@ mod tests {
             Some(ConversionStopReason::RuntimeWriterBrokenPipe)
         );
 
+        let mut early_cmd = controlled("cat >/dev/null; exec head -c 2097152 /dev/zero >&2");
+        early_cmd.stderr(Stdio::piped());
+        let mut early_kill = ChildKillGuard(Some(early_cmd.spawn().expect("early close child")));
+        drop(early_kill.0.as_mut().unwrap().stdin.take());
+        let early_stderr = early_kill.0.as_mut().unwrap().stderr.take().unwrap();
+        let (_, early_stderr) =
+            match read_exact_keeping_bounded(early_stderr, 1, Duration::from_secs(2)) {
+                Ok(ok) => ok,
+                Err((reason, handle)) => {
+                    drop(early_kill);
+                    join_handle_bounded(handle, Duration::from_secs(1));
+                    panic!("early close read 1 failed: {reason}");
+                }
+            };
+        // Close output read-end while parent stays alive -> child receives SIGPIPE.
+        drop(early_stderr);
+        let mut early_child = early_kill.0.take().unwrap();
+        let early_st =
+            wait_child_bounded(&mut early_child, Duration::from_secs(2)).unwrap_or_else(|e| {
+                let _ = early_child.kill();
+                let _ = early_child.wait();
+                panic!("early close wait failed: {e}");
+            });
+        assert!(!early_st.success());
+
         let t_io_cancel = ReapTrace::new(Instant::now());
         let r_io_cancel = run_conversion_owned(
             OwnedSpawnCommand {
                 _executable_handle: None,
-                command: controlled("cat >/dev/null; sleep 5"),
+                command: controlled("exec sleep 5"),
             },
             b"{}",
             Instant::now() + Duration::from_millis(80),
