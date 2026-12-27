@@ -9414,6 +9414,560 @@ mod tests {
         target_env = "gnu",
         target_pointer_width = "64"
     ))]
+    mod parent_death_obs {
+        use super::*;
+        use std::collections::VecDeque;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum DecodedWaitStatus {
+            Exited(i32),
+            Signaled(i32),
+            Stopped(i32),
+            Other(libc::c_int),
+        }
+
+        pub(super) fn decode_wait_status(raw: libc::c_int) -> DecodedWaitStatus {
+            if libc::WIFEXITED(raw) {
+                DecodedWaitStatus::Exited(libc::WEXITSTATUS(raw))
+            } else if libc::WIFSIGNALED(raw) {
+                DecodedWaitStatus::Signaled(libc::WTERMSIG(raw))
+            } else if libc::WIFSTOPPED(raw) {
+                DecodedWaitStatus::Stopped(libc::WSTOPSIG(raw))
+            } else {
+                DecodedWaitStatus::Other(raw)
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) struct AdoptedReapEntry {
+            pub(super) pid: u32,
+            pub(super) raw_status: libc::c_int,
+            pub(super) decoded: DecodedWaitStatus,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum AdoptLoopEnd {
+            Echild,
+            TimedOut,
+            WaitError(Option<i32>),
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum ParentFinalStatus {
+            Reaped {
+                raw_status: libc::c_int,
+                decoded: DecodedWaitStatus,
+            },
+            WaitFailed(&'static str),
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) struct ObserverReapReport {
+            pub(super) scenario: String,
+            pub(super) handshake: String,
+            pub(super) parent_pid: u32,
+            pub(super) parent_final: ParentFinalStatus,
+            pub(super) target_pid: Option<u32>,
+            pub(super) adopted: Vec<AdoptedReapEntry>,
+            pub(super) wait_errors: Vec<Option<i32>>,
+            pub(super) loop_end: AdoptLoopEnd,
+            pub(super) target_proc_gone: Option<bool>,
+        }
+
+        impl ObserverReapReport {
+            pub(super) fn failure_classes(&self) -> Vec<&'static str> {
+                let mut c = Vec::new();
+                if self.handshake.is_empty() {
+                    c.push("empty_handshake");
+                } else if self.scenario == "s2b_1" && self.handshake != "UNREPORTED" {
+                    c.push("s2b_1_unexpected_handshake");
+                }
+                if self.parent_pid == 0 {
+                    c.push("invalid_parent_pid");
+                }
+                match self.parent_final {
+                    ParentFinalStatus::Reaped {
+                        decoded: DecodedWaitStatus::Signaled(s),
+                        ..
+                    } if s == libc::SIGKILL => {}
+                    ParentFinalStatus::Reaped { .. } => c.push("parent_not_sigkill"),
+                    ParentFinalStatus::WaitFailed(_) => c.push("parent_wait_failed"),
+                }
+                match self.loop_end {
+                    AdoptLoopEnd::Echild => {}
+                    AdoptLoopEnd::TimedOut => c.push("adopt_timed_out"),
+                    AdoptLoopEnd::WaitError(_) => c.push("adopt_wait_error"),
+                }
+                if !self.wait_errors.is_empty()
+                    && !matches!(self.loop_end, AdoptLoopEnd::WaitError(_))
+                {
+                    c.push("adopt_wait_error");
+                }
+                let killed_9 = self
+                    .adopted
+                    .iter()
+                    .filter(|e| e.decoded == DecodedWaitStatus::Signaled(libc::SIGKILL))
+                    .count();
+                if self.adopted.is_empty() {
+                    c.push("no_adopted_child");
+                } else if killed_9 == 0 {
+                    if self
+                        .adopted
+                        .iter()
+                        .all(|e| e.decoded == DecodedWaitStatus::Exited(0))
+                    {
+                        c.push("adopted_exited_zero_only");
+                    } else if self
+                        .adopted
+                        .iter()
+                        .all(|e| e.decoded == DecodedWaitStatus::Exited(127))
+                    {
+                        c.push("adopted_exited_127_only");
+                    } else if self.adopted.iter().all(|e| {
+                        matches!(e.decoded, DecodedWaitStatus::Signaled(s) if s != libc::SIGKILL)
+                    }) {
+                        c.push("adopted_other_signal_only");
+                    } else {
+                        c.push("adopted_non_sigkill_only");
+                    }
+                }
+                if let Some(cp) = self.target_pid {
+                    if !self.adopted.iter().any(|e| {
+                        e.pid == cp && e.decoded == DecodedWaitStatus::Signaled(libc::SIGKILL)
+                    }) {
+                        c.push("target_not_sigkill");
+                    }
+                    if self.target_proc_gone != Some(true) {
+                        c.push("target_proc_still_present");
+                    }
+                }
+                c
+            }
+
+            pub(super) fn passed(&self) -> bool {
+                self.failure_classes().is_empty()
+            }
+
+            pub(super) fn summary(&self) -> String {
+                let classes = self.failure_classes();
+                let parent_desc = match self.parent_final {
+                    ParentFinalStatus::Reaped {
+                        raw_status,
+                        decoded,
+                    } => format!("Reaped(raw={raw_status}, decoded={decoded:?})"),
+                    ParentFinalStatus::WaitFailed(e) => format!("WaitFailed({e})"),
+                };
+                let adopted_desc: Vec<String> = self
+                    .adopted
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "(pid={}, raw={}, decoded={:?})",
+                            e.pid, e.raw_status, e.decoded
+                        )
+                    })
+                    .collect();
+                format!(
+                    "scenario={} handshake={:?} parent_pid={} parent_final={} target_pid={:?} adopted=[{}] wait_errors={:?} loop_end={:?} target_proc_gone={:?} classes={:?}",
+                    self.scenario,
+                    self.handshake,
+                    self.parent_pid,
+                    parent_desc,
+                    self.target_pid,
+                    adopted_desc.join(", "),
+                    self.wait_errors,
+                    self.loop_end,
+                    self.target_proc_gone,
+                    classes
+                )
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum AdoptPoll {
+            Reaped { pid: u32, raw_status: libc::c_int },
+            Pending,
+            Echild,
+            Error(Option<i32>),
+        }
+
+        pub(super) trait AdoptWaitOps {
+            fn poll_any_nohang(&mut self) -> AdoptPoll;
+            fn timed_out(&self) -> bool;
+            fn pause(&mut self);
+        }
+
+        pub(super) fn collect_adopted_children<O: AdoptWaitOps>(
+            ops: &mut O,
+        ) -> (Vec<AdoptedReapEntry>, Vec<Option<i32>>, AdoptLoopEnd) {
+            let mut adopted = Vec::new();
+            let mut wait_errors = Vec::new();
+            loop {
+                match ops.poll_any_nohang() {
+                    AdoptPoll::Reaped { pid, raw_status } => {
+                        adopted.push(AdoptedReapEntry {
+                            pid,
+                            raw_status,
+                            decoded: decode_wait_status(raw_status),
+                        });
+                    }
+                    AdoptPoll::Echild => return (adopted, wait_errors, AdoptLoopEnd::Echild),
+                    AdoptPoll::Error(errno) => {
+                        wait_errors.push(errno);
+                        return (adopted, wait_errors, AdoptLoopEnd::WaitError(errno));
+                    }
+                    AdoptPoll::Pending => {
+                        if ops.timed_out() {
+                            return (adopted, wait_errors, AdoptLoopEnd::TimedOut);
+                        }
+                        ops.pause();
+                    }
+                }
+            }
+        }
+
+        struct RealAdoptWaitOps {
+            deadline: Instant,
+        }
+
+        impl AdoptWaitOps for RealAdoptWaitOps {
+            fn poll_any_nohang(&mut self) -> AdoptPoll {
+                let mut status: libc::c_int = 0;
+                let w = waitpid_any_nohang(&mut status);
+                if w > 0 {
+                    AdoptPoll::Reaped {
+                        pid: w as u32,
+                        raw_status: status,
+                    }
+                } else if w == 0 {
+                    AdoptPoll::Pending
+                } else {
+                    let errno = std::io::Error::last_os_error().raw_os_error();
+                    if errno == Some(libc::ECHILD) {
+                        AdoptPoll::Echild
+                    } else {
+                        AdoptPoll::Error(errno)
+                    }
+                }
+            }
+
+            fn timed_out(&self) -> bool {
+                Instant::now() >= self.deadline
+            }
+
+            fn pause(&mut self) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        pub(super) fn collect_adopted_real(
+            bound: Duration,
+        ) -> (Vec<AdoptedReapEntry>, Vec<Option<i32>>, AdoptLoopEnd) {
+            let mut ops = RealAdoptWaitOps {
+                deadline: Instant::now() + bound,
+            };
+            collect_adopted_children(&mut ops)
+        }
+
+        pub(super) fn parent_status_from_wait(
+            res: Result<ExitStatus, &'static str>,
+        ) -> ParentFinalStatus {
+            match res {
+                Ok(st) => {
+                    let raw = st.into_raw();
+                    ParentFinalStatus::Reaped {
+                        raw_status: raw,
+                        decoded: decode_wait_status(raw),
+                    }
+                }
+                Err(e) => ParentFinalStatus::WaitFailed(e),
+            }
+        }
+
+        // ---- Deterministic decision tests: no process is spawned or signalled. ----
+
+        struct ModelAdoptOps {
+            polls: VecDeque<AdoptPoll>,
+            pauses_before_timeout: usize,
+            pauses: usize,
+        }
+
+        impl ModelAdoptOps {
+            fn new(polls: Vec<AdoptPoll>, pauses_before_timeout: usize) -> Self {
+                Self {
+                    polls: polls.into(),
+                    pauses_before_timeout,
+                    pauses: 0,
+                }
+            }
+        }
+
+        impl AdoptWaitOps for ModelAdoptOps {
+            fn poll_any_nohang(&mut self) -> AdoptPoll {
+                self.polls.pop_front().unwrap_or(AdoptPoll::Pending)
+            }
+
+            fn timed_out(&self) -> bool {
+                self.pauses >= self.pauses_before_timeout
+            }
+
+            fn pause(&mut self) {
+                self.pauses += 1;
+            }
+        }
+
+        fn model_s2b1_report(
+            polls: Vec<AdoptPoll>,
+            pauses_before_timeout: usize,
+        ) -> ObserverReapReport {
+            let mut ops = ModelAdoptOps::new(polls, pauses_before_timeout);
+            let (adopted, wait_errors, loop_end) = collect_adopted_children(&mut ops);
+            ObserverReapReport {
+                scenario: "s2b_1".to_owned(),
+                handshake: "UNREPORTED".to_owned(),
+                parent_pid: 4000,
+                parent_final: ParentFinalStatus::Reaped {
+                    raw_status: libc::SIGKILL,
+                    decoded: decode_wait_status(libc::SIGKILL),
+                },
+                target_pid: None,
+                adopted,
+                wait_errors,
+                loop_end,
+                target_proc_gone: None,
+            }
+        }
+
+        #[test]
+        fn observer_s2b1_success_control_reaps_sigkill_until_echild() {
+            let r = model_s2b1_report(
+                vec![
+                    AdoptPoll::Pending,
+                    AdoptPoll::Reaped {
+                        pid: 5001,
+                        raw_status: libc::SIGKILL,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                5,
+            );
+            assert!(r.passed(), "{}", r.summary());
+            assert_eq!(r.adopted.len(), 1);
+            assert_eq!(
+                r.adopted[0].decoded,
+                DecodedWaitStatus::Signaled(libc::SIGKILL)
+            );
+            assert_eq!(r.loop_end, AdoptLoopEnd::Echild);
+        }
+
+        #[test]
+        fn observer_s2b1_no_adopted_child_fails() {
+            let r = model_s2b1_report(vec![AdoptPoll::Echild], 5);
+            assert!(!r.passed());
+            assert_eq!(r.failure_classes(), vec!["no_adopted_child"]);
+            assert_eq!(r.loop_end, AdoptLoopEnd::Echild);
+        }
+
+        #[test]
+        fn observer_s2b1_exited_zero_only_fails_and_preserves_record() {
+            let r = model_s2b1_report(
+                vec![
+                    AdoptPoll::Reaped {
+                        pid: 5002,
+                        raw_status: 0,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                5,
+            );
+            assert!(!r.passed());
+            assert_eq!(r.failure_classes(), vec!["adopted_exited_zero_only"]);
+            assert_eq!(r.adopted.len(), 1);
+            assert_eq!(r.adopted[0].raw_status, 0);
+            assert_eq!(r.adopted[0].decoded, DecodedWaitStatus::Exited(0));
+        }
+
+        #[test]
+        fn observer_s2b1_exited_127_only_fails_and_preserves_record() {
+            let r = model_s2b1_report(
+                vec![
+                    AdoptPoll::Reaped {
+                        pid: 5003,
+                        raw_status: 127 << 8,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                5,
+            );
+            assert!(!r.passed());
+            assert_eq!(r.failure_classes(), vec!["adopted_exited_127_only"]);
+            assert_eq!(r.adopted[0].decoded, DecodedWaitStatus::Exited(127));
+        }
+
+        #[test]
+        fn observer_s2b1_other_signal_only_fails_and_preserves_record() {
+            let r = model_s2b1_report(
+                vec![
+                    AdoptPoll::Reaped {
+                        pid: 5004,
+                        raw_status: libc::SIGTERM,
+                    },
+                    AdoptPoll::Reaped {
+                        pid: 5005,
+                        raw_status: libc::SIGPIPE,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                5,
+            );
+            assert!(!r.passed());
+            assert_eq!(r.failure_classes(), vec!["adopted_other_signal_only"]);
+            assert_eq!(r.adopted.len(), 2);
+            assert_eq!(
+                r.adopted[0].decoded,
+                DecodedWaitStatus::Signaled(libc::SIGTERM)
+            );
+            assert_eq!(
+                r.adopted[1].decoded,
+                DecodedWaitStatus::Signaled(libc::SIGPIPE)
+            );
+        }
+
+        #[test]
+        fn observer_s2b1_timed_out_fails_with_and_without_prior_sigkill() {
+            let r_none = model_s2b1_report(vec![], 2);
+            assert!(!r_none.passed());
+            assert_eq!(
+                r_none.failure_classes(),
+                vec!["adopt_timed_out", "no_adopted_child"]
+            );
+            assert_eq!(r_none.loop_end, AdoptLoopEnd::TimedOut);
+
+            let r_partial = model_s2b1_report(
+                vec![AdoptPoll::Reaped {
+                    pid: 5006,
+                    raw_status: libc::SIGKILL,
+                }],
+                1,
+            );
+            assert!(!r_partial.passed());
+            assert_eq!(r_partial.failure_classes(), vec!["adopt_timed_out"]);
+            assert_eq!(r_partial.adopted.len(), 1);
+            assert_eq!(r_partial.loop_end, AdoptLoopEnd::TimedOut);
+        }
+
+        #[test]
+        fn observer_s2b1_unconfirmable_wait_error_and_parent_status_fail() {
+            let r_err = model_s2b1_report(vec![AdoptPoll::Error(Some(libc::EINVAL))], 5);
+            assert!(!r_err.passed());
+            assert_eq!(
+                r_err.failure_classes(),
+                vec!["adopt_wait_error", "no_adopted_child"]
+            );
+            assert_eq!(r_err.wait_errors, vec![Some(libc::EINVAL)]);
+            assert!(r_err.summary().contains("adopt_wait_error"));
+
+            let mut r_parent_exit = model_s2b1_report(
+                vec![
+                    AdoptPoll::Reaped {
+                        pid: 5007,
+                        raw_status: libc::SIGKILL,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                5,
+            );
+            r_parent_exit.parent_final = ParentFinalStatus::Reaped {
+                raw_status: 0,
+                decoded: DecodedWaitStatus::Exited(0),
+            };
+            assert!(!r_parent_exit.passed());
+            assert_eq!(r_parent_exit.failure_classes(), vec!["parent_not_sigkill"]);
+
+            let mut r_parent_wait = model_s2b1_report(vec![AdoptPoll::Echild], 5);
+            r_parent_wait.parent_final = ParentFinalStatus::WaitFailed("timed_out");
+            assert!(
+                r_parent_wait
+                    .failure_classes()
+                    .contains(&"parent_wait_failed")
+            );
+
+            let r_stopped = model_s2b1_report(
+                vec![
+                    AdoptPoll::Reaped {
+                        pid: 5008,
+                        raw_status: (libc::SIGSTOP << 8) | 0x7f,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                5,
+            );
+            assert_eq!(
+                r_stopped.adopted[0].decoded,
+                DecodedWaitStatus::Stopped(libc::SIGSTOP)
+            );
+            assert_eq!(
+                r_stopped.failure_classes(),
+                vec!["adopted_non_sigkill_only"]
+            );
+
+            let mut r_bad_hs = model_s2b1_report(
+                vec![
+                    AdoptPoll::Reaped {
+                        pid: 5009,
+                        raw_status: libc::SIGKILL,
+                    },
+                    AdoptPoll::Echild,
+                ],
+                5,
+            );
+            r_bad_hs.handshake = "PID=1;START=2".to_owned();
+            assert!(
+                r_bad_hs
+                    .failure_classes()
+                    .contains(&"s2b_1_unexpected_handshake")
+            );
+        }
+
+        #[test]
+        fn observer_targeted_scenario_checks_target_pid_and_proc_gone() {
+            let mut r = ObserverReapReport {
+                scenario: "s1".to_owned(),
+                handshake: "PID=6001;START=123".to_owned(),
+                parent_pid: 4001,
+                parent_final: ParentFinalStatus::Reaped {
+                    raw_status: libc::SIGKILL,
+                    decoded: DecodedWaitStatus::Signaled(libc::SIGKILL),
+                },
+                target_pid: Some(6001),
+                adopted: vec![AdoptedReapEntry {
+                    pid: 6001,
+                    raw_status: libc::SIGKILL,
+                    decoded: DecodedWaitStatus::Signaled(libc::SIGKILL),
+                }],
+                wait_errors: Vec::new(),
+                loop_end: AdoptLoopEnd::Echild,
+                target_proc_gone: Some(true),
+            };
+            assert!(r.passed(), "{}", r.summary());
+
+            r.target_pid = Some(6002);
+            assert_eq!(r.failure_classes(), vec!["target_not_sigkill"]);
+
+            r.target_pid = Some(6001);
+            r.target_proc_gone = Some(false);
+            assert_eq!(r.failure_classes(), vec!["target_proc_still_present"]);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    ))]
     fn spawn_via_spawner(cmd: Command, deadline: Instant) -> ManagedChild {
         let reaper_guard = ConversionReaperGuard::acquire(deadline)
             .unwrap_or_else(|_| panic!("spawner test reaper guard"));
@@ -9489,13 +10043,13 @@ mod tests {
                 let _ = handle.join();
                 msg
             }
-            Err(_) => {
+            Err(err) => {
                 let _ = p.kill();
                 let p_reap = wait_child_bounded(p, Duration::from_secs(3));
                 let reader = join_handle_bounded(handle, Duration::from_secs(1));
                 let adopted_reaped = reap_all_adopted_bounded(Duration::from_secs(3));
                 panic!(
-                    "timed out waiting for PCRY_MSG from P; p_reap={p_reap:?} reader={} adopted_reaped={adopted_reaped}",
+                    "timed out waiting for PCRY_MSG from P ({err:?}); p_reap={p_reap:?} reader={} adopted_reaped={adopted_reaped}",
                     reader.label()
                 );
             }
@@ -9537,7 +10091,10 @@ mod tests {
                         let _ = std::io::stdout().flush();
                     }
                     "s2b_1" => {
-                        let mut cmd = controlled("printf R >&2; exec sleep 60");
+                        // Stable controlled wait after ready byte: no post-ready exec window,
+                        // ignores PIPE/TERM and never reads stdin, so pipe closure cannot cause normal exit.
+                        let mut cmd =
+                            controlled("trap '' PIPE TERM; printf 'R' >&2; while :; do :; done");
                         cmd.stderr(Stdio::piped());
                         pdeathsig_spawn::install_pdeathsig(
                             &mut cmd,
@@ -9549,9 +10106,15 @@ mod tests {
                         let mut stderr = child.stderr.take().unwrap();
                         stderr.read_exact(&mut ready).expect("s2b_1 ready byte");
                         assert_eq!(ready, [b'R']);
-                        let _ = std::io::stdout().write_all(b"PCRY_MSG:UNREPORTED\n");
-                        let _ = std::io::stdout().flush();
-                        let _ = child.wait();
+                        std::io::stdout()
+                            .write_all(b"PCRY_MSG:UNREPORTED\n")
+                            .expect("s2b_1 write UNREPORTED");
+                        std::io::stdout().flush().expect("s2b_1 flush UNREPORTED");
+                        // Block on an independent sync point while keeping all resources alive;
+                        // never wait, poll, or otherwise touch `child`.
+                        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+                        let _ = hold_rx.recv();
+                        drop((hold_tx, stderr, child, _guard));
                     }
                     "s2b_2" => {
                         let marker = std::env::var("PCRY_S2B2_MARKER").unwrap();
@@ -9746,8 +10309,17 @@ mod tests {
                     p_guard.passed = true;
                     std::process::exit(0);
                 }
-                let mut target_pid: Option<u32> = None;
-                if msg != "UNREPORTED" {
+                let target_pid: Option<u32> = if scenario == "s2b_1" {
+                    assert_eq!(
+                        msg, "UNREPORTED",
+                        "s2b_1 handshake must be UNREPORTED, got {msg:?}"
+                    );
+                    None
+                } else {
+                    assert_ne!(
+                        msg, "UNREPORTED",
+                        "{scenario} handshake must report PID and START"
+                    );
                     let mut c_pid = 0u32;
                     let mut c_start = 0u64;
                     for kv in msg.split(';') {
@@ -9762,53 +10334,43 @@ mod tests {
                     let (ppid, alive) = read_proc_ppid_and_alive(c_pid).expect("C alive in /proc");
                     assert_eq!(ppid, p_pid);
                     assert!(alive);
-                    target_pid = Some(c_pid);
-                }
+                    Some(c_pid)
+                };
 
                 let mut p = p_guard.p.take().unwrap();
                 let _ = p.kill();
-                let p_status = p.wait().unwrap();
-                assert_eq!(
-                    std::os::unix::process::ExitStatusExt::signal(&p_status),
-                    Some(libc::SIGKILL)
-                );
-                let bound = Instant::now() + Duration::from_secs(5);
-                let mut killed_9 = 0usize;
-                let mut target_killed_9 = false;
-                loop {
-                    let mut status: libc::c_int = 0;
-                    let w = waitpid_any_nohang(&mut status);
-                    if w > 0 {
-                        if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
-                            killed_9 += 1;
-                            if Some(w as u32) == target_pid {
-                                target_killed_9 = true;
-                            }
-                        }
-                        continue;
-                    }
-                    if w == -1
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
-                    {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < bound,
-                        "observer waitpid timed out for {scenario} p={p_pid}"
-                    );
-                    thread::sleep(Duration::from_millis(10));
-                }
+                let p_wait_res = wait_child_bounded(&mut p, Duration::from_secs(5));
+                let parent_final = parent_death_obs::parent_status_from_wait(p_wait_res);
+                let (adopted, wait_errors, loop_end) = if matches!(
+                    parent_final,
+                    parent_death_obs::ParentFinalStatus::Reaped { .. }
+                ) {
+                    parent_death_obs::collect_adopted_real(Duration::from_secs(5))
+                } else {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        parent_death_obs::AdoptLoopEnd::WaitError(None),
+                    )
+                };
+                let target_proc_gone =
+                    target_pid.map(|cp| !Path::new(&format!("/proc/{cp}")).exists());
+                let report = parent_death_obs::ObserverReapReport {
+                    scenario: scenario.clone(),
+                    handshake: msg,
+                    parent_pid: p_pid,
+                    parent_final,
+                    target_pid,
+                    adopted,
+                    wait_errors,
+                    loop_end,
+                    target_proc_gone,
+                };
                 assert!(
-                    killed_9 >= 1,
-                    "{scenario} must reap >=1 child killed by SIGKILL(9)"
+                    report.passed(),
+                    "observer parent-death check failed: {}",
+                    report.summary()
                 );
-                if let Some(cp) = target_pid {
-                    assert!(
-                        target_killed_9,
-                        "{scenario} target {cp} must exit by SIGKILL(9)"
-                    );
-                    assert!(!Path::new(&format!("/proc/{cp}")).exists());
-                }
                 p_guard.passed = true;
                 std::process::exit(0);
             }
