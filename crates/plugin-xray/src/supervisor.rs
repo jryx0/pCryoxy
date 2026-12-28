@@ -10390,6 +10390,530 @@ mod tests {
             let outer_ok_report = drive_isolated_group(&mut outer_ok);
             assert!(outer_ok_report.passed());
         }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum StageState {
+            NotReached,
+            ObservedOk,
+            Failed(&'static str),
+        }
+
+        impl StageState {
+            pub(super) fn label(self) -> String {
+                match self {
+                    Self::NotReached => "not_reached".to_owned(),
+                    Self::ObservedOk => "observed_ok".to_owned(),
+                    Self::Failed(reason) => format!("failed({reason})"),
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) struct RealCoreS3StageRecord {
+            pub(super) subreaper: StageState,
+            pub(super) handshake: StageState,
+            pub(super) target_identity: StageState,
+            pub(super) parent_kill_reap: StageState,
+            pub(super) adopted_reap: StageState,
+            pub(super) target_proc_gone: StageState,
+            pub(super) observer_verdict: StageState,
+            pub(super) parent_final: Option<ParentFinalStatus>,
+            pub(super) loop_end: Option<AdoptLoopEnd>,
+            pub(super) adopted_count: usize,
+            pub(super) wait_error_count: usize,
+            pub(super) failure_classes: Vec<&'static str>,
+        }
+
+        impl RealCoreS3StageRecord {
+            pub(super) fn new() -> Self {
+                Self {
+                    subreaper: StageState::NotReached,
+                    handshake: StageState::NotReached,
+                    target_identity: StageState::NotReached,
+                    parent_kill_reap: StageState::NotReached,
+                    adopted_reap: StageState::NotReached,
+                    target_proc_gone: StageState::NotReached,
+                    observer_verdict: StageState::NotReached,
+                    parent_final: None,
+                    loop_end: None,
+                    adopted_count: 0,
+                    wait_error_count: 0,
+                    failure_classes: Vec::new(),
+                }
+            }
+
+            pub(super) fn apply_report(&mut self, report: &ObserverReapReport) {
+                self.parent_final = Some(report.parent_final);
+                self.loop_end = Some(report.loop_end);
+                self.adopted_count = report.adopted.len();
+                self.wait_error_count = report.wait_errors.len();
+                self.failure_classes = report.failure_classes();
+
+                self.parent_kill_reap = match report.parent_final {
+                    ParentFinalStatus::Reaped {
+                        decoded: DecodedWaitStatus::Signaled(s),
+                        ..
+                    } if s == libc::SIGKILL => StageState::ObservedOk,
+                    ParentFinalStatus::TimedOutReaped { .. }
+                    | ParentFinalStatus::WaitFailed("timed_out") => {
+                        StageState::Failed("parent_timed_out")
+                    }
+                    ParentFinalStatus::Reaped { .. } => StageState::Failed("parent_not_sigkill"),
+                    ParentFinalStatus::WaitFailed(e) => StageState::Failed(e),
+                };
+
+                self.adopted_reap = if report.loop_end == AdoptLoopEnd::SkippedParentUnreaped {
+                    StageState::NotReached
+                } else if report.loop_end == AdoptLoopEnd::TimedOut {
+                    StageState::Failed("adopt_timed_out")
+                } else if matches!(report.loop_end, AdoptLoopEnd::WaitError(_))
+                    || !report.wait_errors.is_empty()
+                {
+                    StageState::Failed("adopt_wait_error")
+                } else if report.failure_classes().iter().any(|c| {
+                    *c == "target_not_sigkill"
+                        || *c == "no_adopted_child"
+                        || c.starts_with("adopted_")
+                }) {
+                    StageState::Failed("target_sigkill_missing")
+                } else {
+                    StageState::ObservedOk
+                };
+
+                self.target_proc_gone = match report.target_proc_gone {
+                    Some(true) => StageState::ObservedOk,
+                    Some(false) => StageState::Failed("target_proc_still_present"),
+                    None => StageState::NotReached,
+                };
+
+                self.observer_verdict = if report.passed() {
+                    StageState::ObservedOk
+                } else {
+                    StageState::Failed("observer_reap_failed")
+                };
+            }
+
+            pub(super) fn format_sanitized(&self) -> String {
+                let parent_str = match self.parent_final {
+                    None => "not_reached".to_owned(),
+                    Some(ParentFinalStatus::Reaped {
+                        raw_status,
+                        decoded,
+                    }) => format!("Reaped(raw={raw_status}, decoded={decoded:?})"),
+                    Some(ParentFinalStatus::TimedOutReaped {
+                        raw_status,
+                        decoded,
+                    }) => format!("TimedOutReaped(raw={raw_status}, decoded={decoded:?})"),
+                    Some(ParentFinalStatus::WaitFailed(e)) => format!("WaitFailed({e})"),
+                };
+                let loop_str = match self.loop_end {
+                    None => "not_reached".to_owned(),
+                    Some(e) => format!("{e:?}"),
+                };
+                format!(
+                    "subreaper={} handshake={} target_identity={} parent_kill_reap={} adopted_reap={} target_proc_gone={} observer_verdict={} parent_final={} loop_end={} adopted_count={} wait_error_count={} classes={:?}",
+                    self.subreaper.label(),
+                    self.handshake.label(),
+                    self.target_identity.label(),
+                    self.parent_kill_reap.label(),
+                    self.adopted_reap.label(),
+                    self.target_proc_gone.label(),
+                    self.observer_verdict.label(),
+                    parent_str,
+                    loop_str,
+                    self.adopted_count,
+                    self.wait_error_count,
+                    self.failure_classes
+                )
+            }
+        }
+
+        pub(super) struct S3StageFlushGuard {
+            pub(super) record: RealCoreS3StageRecord,
+            summary_path: Option<PathBuf>,
+        }
+
+        impl S3StageFlushGuard {
+            pub(super) fn new(summary_path: Option<PathBuf>) -> Self {
+                Self {
+                    record: RealCoreS3StageRecord::new(),
+                    summary_path,
+                }
+            }
+
+            pub(super) fn flush(&self) {
+                if let Some(path) = &self.summary_path {
+                    let _ = std::fs::write(path, self.record.format_sanitized());
+                }
+            }
+        }
+
+        impl Drop for S3StageFlushGuard {
+            fn drop(&mut self) {
+                self.flush();
+            }
+        }
+
+        #[test]
+        fn observer_real_core_s3_deadline_and_error_matrix() {
+            struct S3ClockAdoptOps {
+                now_ms: u64,
+                budget_ms: u64,
+                steps: VecDeque<(u64, AdoptPoll)>,
+            }
+            impl AdoptWaitOps for S3ClockAdoptOps {
+                fn poll_any_nohang(&mut self) -> AdoptPoll {
+                    let (settle_ms, poll) = self
+                        .steps
+                        .pop_front()
+                        .unwrap_or((self.now_ms, AdoptPoll::Pending));
+                    self.now_ms = self.now_ms.max(settle_ms);
+                    poll
+                }
+                fn timed_out(&self) -> bool {
+                    self.now_ms >= self.budget_ms
+                }
+                fn pause(&mut self) {
+                    self.now_ms += 10;
+                }
+            }
+            let run_s3 = |start_ms: u64,
+                          steps: Vec<(u64, AdoptPoll)>,
+                          parent_final: ParentFinalStatus,
+                          target_pid: Option<u32>| {
+                let (adopted, wait_errors, loop_end) = match parent_final {
+                    ParentFinalStatus::Reaped { .. } | ParentFinalStatus::TimedOutReaped { .. } => {
+                        let mut ops = S3ClockAdoptOps {
+                            now_ms: start_ms,
+                            budget_ms: 5000,
+                            steps: steps.into(),
+                        };
+                        collect_adopted_children(&mut ops)
+                    }
+                    ParentFinalStatus::WaitFailed(_) => {
+                        (Vec::new(), Vec::new(), AdoptLoopEnd::SkippedParentUnreaped)
+                    }
+                };
+                ObserverReapReport {
+                    scenario: "real_core_s3".to_owned(),
+                    handshake: "verified_real_core_s3".to_owned(),
+                    parent_pid: 4100,
+                    parent_final,
+                    target_pid,
+                    adopted,
+                    wait_errors,
+                    loop_end,
+                    target_proc_gone: Some(true),
+                }
+            };
+            let clean_parent = ParentFinalStatus::Reaped {
+                raw_status: libc::SIGKILL,
+                decoded: decode_wait_status(libc::SIGKILL),
+            };
+
+            // 1. 4998 ms target SIGKILL(9), 4999 ms ECHILD -> PASS.
+            let r_ok = run_s3(
+                4990,
+                vec![
+                    (
+                        4998,
+                        AdoptPoll::Reaped {
+                            pid: 7001,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (4999, AdoptPoll::Echild),
+                ],
+                clean_parent,
+                Some(7001),
+            );
+            assert!(r_ok.passed(), "{}", r_ok.summary());
+            assert_eq!(r_ok.loop_end, AdoptLoopEnd::Echild);
+            assert_eq!(r_ok.adopted.len(), 1);
+            assert_eq!(r_ok.adopted[0].pid, 7001);
+            assert_eq!(
+                r_ok.adopted[0].decoded,
+                DecodedWaitStatus::Signaled(libc::SIGKILL)
+            );
+
+            // 2. 4990 ms Pending -> pause to exact 5000 ms -> late target 9 & ECHILD -> REJECT.
+            let r_exact_to = run_s3(
+                4990,
+                vec![
+                    (4990, AdoptPoll::Pending),
+                    (
+                        5000,
+                        AdoptPoll::Reaped {
+                            pid: 7001,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (5000, AdoptPoll::Echild),
+                ],
+                clean_parent,
+                Some(7001),
+            );
+            assert!(!r_exact_to.passed());
+            assert_eq!(r_exact_to.loop_end, AdoptLoopEnd::TimedOut);
+            assert!(r_exact_to.adopted.is_empty());
+            assert!(r_exact_to.failure_classes().contains(&"adopt_timed_out"));
+
+            // 3. 4980 ms target 9, 4991 ms Pending -> pause to 5001 ms -> late ECHILD -> REJECT & PRESERVE REAP.
+            let r_preserve = run_s3(
+                4980,
+                vec![
+                    (
+                        4980,
+                        AdoptPoll::Reaped {
+                            pid: 7001,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (4991, AdoptPoll::Pending),
+                    (5001, AdoptPoll::Echild),
+                ],
+                clean_parent,
+                Some(7001),
+            );
+            assert!(!r_preserve.passed());
+            assert_eq!(r_preserve.loop_end, AdoptLoopEnd::TimedOut);
+            assert_eq!(r_preserve.adopted.len(), 1);
+            assert_eq!(r_preserve.adopted[0].raw_status, libc::SIGKILL);
+            assert_eq!(
+                r_preserve.adopted[0].decoded,
+                DecodedWaitStatus::Signaled(libc::SIGKILL)
+            );
+            assert!(r_preserve.failure_classes().contains(&"adopt_timed_out"));
+
+            // 4a. Single-poll boundary crossing on Reaped (4995 -> 5010 ms).
+            let r_cross_reap = run_s3(
+                4995,
+                vec![
+                    (
+                        5010,
+                        AdoptPoll::Reaped {
+                            pid: 7001,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (5010, AdoptPoll::Echild),
+                ],
+                clean_parent,
+                Some(7001),
+            );
+            assert!(!r_cross_reap.passed());
+            assert_eq!(r_cross_reap.loop_end, AdoptLoopEnd::TimedOut);
+            assert_eq!(r_cross_reap.adopted.len(), 1);
+            assert!(r_cross_reap.failure_classes().contains(&"adopt_timed_out"));
+
+            // 4b. Single-poll boundary crossing on ECHILD (4999 -> 5001 ms).
+            let r_cross_echild = run_s3(
+                4995,
+                vec![
+                    (
+                        4999,
+                        AdoptPoll::Reaped {
+                            pid: 7001,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (5001, AdoptPoll::Echild),
+                ],
+                clean_parent,
+                Some(7001),
+            );
+            assert!(!r_cross_echild.passed());
+            assert_eq!(r_cross_echild.loop_end, AdoptLoopEnd::TimedOut);
+            assert_eq!(r_cross_echild.adopted.len(), 1);
+            assert!(
+                r_cross_echild
+                    .failure_classes()
+                    .contains(&"adopt_timed_out")
+            );
+
+            // 5. Wait error at 30 ms followed by 45 ms target 9 & 46 ms ECHILD -> REJECT & PRESERVE ERROR.
+            let r_wait_err = run_s3(
+                0,
+                vec![
+                    (30, AdoptPoll::Error(Some(libc::EINVAL))),
+                    (
+                        45,
+                        AdoptPoll::Reaped {
+                            pid: 7001,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (46, AdoptPoll::Echild),
+                ],
+                clean_parent,
+                Some(7001),
+            );
+            assert!(!r_wait_err.passed());
+            assert_eq!(
+                r_wait_err.loop_end,
+                AdoptLoopEnd::WaitError(Some(libc::EINVAL))
+            );
+            assert_eq!(r_wait_err.wait_errors, vec![Some(libc::EINVAL)]);
+            assert!(r_wait_err.adopted.is_empty());
+            assert!(r_wait_err.failure_classes().contains(&"adopt_wait_error"));
+
+            // 6. Non-target PID SIGKILL(9) only -> REJECT.
+            let r_other_pid = run_s3(
+                0,
+                vec![
+                    (
+                        10,
+                        AdoptPoll::Reaped {
+                            pid: 7002,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (15, AdoptPoll::Echild),
+                ],
+                clean_parent,
+                Some(7001),
+            );
+            assert!(!r_other_pid.passed());
+            assert_eq!(r_other_pid.failure_classes(), vec!["target_not_sigkill"]);
+
+            // 7. Parent wait failure / timeout-reaped -> REJECT.
+            let r_parent_fail = run_s3(
+                0,
+                vec![],
+                ParentFinalStatus::WaitFailed("timed_out"),
+                Some(7001),
+            );
+            assert!(!r_parent_fail.passed());
+            assert!(
+                r_parent_fail
+                    .failure_classes()
+                    .contains(&"parent_timed_out")
+            );
+            assert!(
+                r_parent_fail
+                    .failure_classes()
+                    .contains(&"parent_wait_failed")
+            );
+            assert!(
+                r_parent_fail
+                    .failure_classes()
+                    .contains(&"adopt_skipped_parent_unreaped")
+            );
+
+            let r_parent_to_reap = run_s3(
+                4990,
+                vec![
+                    (
+                        4998,
+                        AdoptPoll::Reaped {
+                            pid: 7001,
+                            raw_status: libc::SIGKILL,
+                        },
+                    ),
+                    (4999, AdoptPoll::Echild),
+                ],
+                ParentFinalStatus::TimedOutReaped {
+                    raw_status: libc::SIGKILL,
+                    decoded: decode_wait_status(libc::SIGKILL),
+                },
+                Some(7001),
+            );
+            assert!(!r_parent_to_reap.passed());
+            assert_eq!(r_parent_to_reap.failure_classes(), vec!["parent_timed_out"]);
+        }
+
+        #[test]
+        fn observer_real_core_s3_stage_summary_and_cleanup_non_override() {
+            use super::isolated_group::{
+                IsolatedGroupOps, KillCmd, PgrpScan, drive_isolated_group,
+            };
+
+            struct OuterCleanOps {
+                exit_code: i32,
+            }
+            impl IsolatedGroupOps for OuterCleanOps {
+                fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()> {
+                    Ok(Some(ExitStatus::from_raw(self.exit_code << 8)))
+                }
+                fn timed_out(&self) -> bool {
+                    false
+                }
+                fn pause(&mut self) {}
+                fn scan(&mut self) -> PgrpScan {
+                    PgrpScan::Empty
+                }
+                fn kill_group(&mut self, _deadline: Instant) -> KillCmd {
+                    KillCmd::Exited(Some(0))
+                }
+                fn reap_direct_bounded(
+                    &mut self,
+                    _bound: Duration,
+                ) -> Result<ExitStatus, &'static str> {
+                    Ok(ExitStatus::from_raw(libc::SIGKILL))
+                }
+                fn verify_empty(&mut self, _deadline: Instant) -> PgrpScan {
+                    PgrpScan::Empty
+                }
+                fn reap_sentinel(&mut self, _bound: Duration) -> Result<ExitStatus, &'static str> {
+                    Ok(ExitStatus::from_raw(libc::SIGKILL))
+                }
+            }
+
+            let mut early = RealCoreS3StageRecord::new();
+            early.subreaper = StageState::ObservedOk;
+            early.handshake = StageState::Failed("handshake_incomplete");
+            let early_fmt = early.format_sanitized();
+            assert!(early_fmt.contains("subreaper=observed_ok"));
+            assert!(early_fmt.contains("handshake=failed(handshake_incomplete)"));
+            assert!(early_fmt.contains("adopted_reap=not_reached"));
+            assert!(!early_fmt.contains("PCRY_MSG"));
+
+            let to_report = ObserverReapReport {
+                scenario: "real_core_s3".to_owned(),
+                handshake: "verified_real_core_s3".to_owned(),
+                parent_pid: 4100,
+                parent_final: ParentFinalStatus::Reaped {
+                    raw_status: libc::SIGKILL,
+                    decoded: decode_wait_status(libc::SIGKILL),
+                },
+                target_pid: Some(7001),
+                adopted: vec![AdoptedReapEntry {
+                    pid: 7001,
+                    raw_status: libc::SIGKILL,
+                    decoded: decode_wait_status(libc::SIGKILL),
+                }],
+                wait_errors: Vec::new(),
+                loop_end: AdoptLoopEnd::TimedOut,
+                target_proc_gone: Some(true),
+            };
+            let mut to_rec = RealCoreS3StageRecord::new();
+            to_rec.subreaper = StageState::ObservedOk;
+            to_rec.handshake = StageState::ObservedOk;
+            to_rec.target_identity = StageState::ObservedOk;
+            to_rec.apply_report(&to_report);
+            assert_eq!(to_rec.adopted_reap, StageState::Failed("adopt_timed_out"));
+            assert_eq!(
+                to_rec.observer_verdict,
+                StageState::Failed("observer_reap_failed")
+            );
+            let mut outer_to = OuterCleanOps { exit_code: 101 };
+            let outer_to_report = drive_isolated_group(&mut outer_to);
+            assert!(!outer_to_report.passed());
+            assert_eq!(outer_to_report.failure_classes(), vec!["child_failed"]);
+
+            let ok_report = ObserverReapReport {
+                loop_end: AdoptLoopEnd::Echild,
+                ..to_report
+            };
+            let mut ok_rec = RealCoreS3StageRecord::new();
+            ok_rec.subreaper = StageState::ObservedOk;
+            ok_rec.handshake = StageState::ObservedOk;
+            ok_rec.target_identity = StageState::ObservedOk;
+            ok_rec.apply_report(&ok_report);
+            assert_eq!(ok_rec.observer_verdict, StageState::ObservedOk);
+            let mut outer_ok = OuterCleanOps { exit_code: 0 };
+            assert!(drive_isolated_group(&mut outer_ok).passed());
+        }
     }
 
     #[cfg(all(
@@ -11141,12 +11665,22 @@ mod tests {
                     "PCRY_MSG:PID={c_pid};START={c_start};CAP={pipe_cap};FIRST={first_len};TOTAL={}\n",
                     control.len()
                 );
-                let _ = std::io::stdout().write_all(msg.as_bytes());
-                let _ = std::io::stdout().flush();
-                let _ = child.wait();
-                drop(stderr);
+                std::io::stdout()
+                    .write_all(msg.as_bytes())
+                    .expect("real_core_s3 write handshake");
+                std::io::stdout()
+                    .flush()
+                    .expect("real_core_s3 flush handshake");
+                // Block on an independent sync point while keeping stderr and child alive;
+                // never wait, poll, or otherwise touch `child`.
+                let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+                let _ = hold_rx.recv();
+                drop((hold_tx, stderr, child, owned));
                 std::process::exit(0);
             } else if role == "observer" {
+                let mut stage_guard = parent_death_obs::S3StageFlushGuard::new(
+                    std::env::var_os("PCRY_REAL_S3_SUMMARY_PATH").map(PathBuf::from),
+                );
                 // SAFETY (Plan I isolated R SUBREAPER): runs ONLY inside isolated observer `R`.
                 let rc = unsafe {
                     libc::prctl(
@@ -11157,7 +11691,15 @@ mod tests {
                         0 as libc::c_ulong,
                     )
                 };
-                assert_eq!(rc, 0, "PR_SET_CHILD_SUBREAPER failed");
+                if rc != 0 {
+                    stage_guard.record.subreaper =
+                        parent_death_obs::StageState::Failed("prctl_failed");
+                    stage_guard.flush();
+                    assert_eq!(rc, 0, "PR_SET_CHILD_SUBREAPER failed");
+                }
+                stage_guard.record.subreaper = parent_death_obs::StageState::ObservedOk;
+                stage_guard.flush();
+
                 let exe = std::env::current_exe().unwrap();
                 let mut cmd_p = Command::new(&exe);
                 cmd_p
@@ -11166,10 +11708,14 @@ mod tests {
                     .arg("--ignored")
                     .arg("--nocapture")
                     .env("PCRY_REAL_S3_ROLE", "parent")
+                    .env_remove("PCRY_REAL_S3_SUMMARY_PATH")
                     .stdout(Stdio::piped());
                 let mut p_guard = ObserverChildGuard::new(cmd_p.spawn().unwrap());
                 let p_pid = p_guard.p.as_ref().unwrap().id();
                 let stdout = p_guard.p.as_mut().unwrap().stdout.take().unwrap();
+                stage_guard.record.handshake =
+                    parent_death_obs::StageState::Failed("handshake_incomplete");
+                stage_guard.flush();
                 let msg = {
                     let p_ref = p_guard.p.as_mut().unwrap();
                     read_pcry_msg_bounded(stdout, Duration::from_secs(30), p_ref)
@@ -11192,49 +11738,89 @@ mod tests {
                         total_len = v.parse().unwrap();
                     }
                 }
-                assert!(c_pid > 0 && c_start > 0);
-                assert!(pipe_cap > 0);
-                assert!(first_len > 0 && first_len <= 4096);
-                assert!(total_len > first_len + pipe_cap);
-                assert_eq!(read_proc_starttime(c_pid), Some(c_start));
-                let (ppid, alive) = read_proc_ppid_and_alive(c_pid).expect("C alive");
-                assert_eq!(ppid, p_pid);
-                assert!(alive);
+                if !(c_pid > 0
+                    && c_start > 0
+                    && pipe_cap > 0
+                    && first_len > 0
+                    && first_len <= 4096
+                    && total_len > first_len + pipe_cap)
+                {
+                    stage_guard.record.handshake =
+                        parent_death_obs::StageState::Failed("handshake_bounds_invalid");
+                    stage_guard.flush();
+                    panic!(
+                        "real_core_s3 handshake bounds invalid: cap={pipe_cap} first={first_len} total={total_len}"
+                    );
+                }
+                stage_guard.record.handshake = parent_death_obs::StageState::ObservedOk;
+                stage_guard.flush();
+
+                let start_ok = read_proc_starttime(c_pid) == Some(c_start);
+                let alive_info = read_proc_ppid_and_alive(c_pid);
+                if !(start_ok && matches!(alive_info, Some((ppid, true)) if ppid == p_pid)) {
+                    stage_guard.record.target_identity =
+                        parent_death_obs::StageState::Failed("target_identity_or_alive_mismatch");
+                    stage_guard.flush();
+                    panic!(
+                        "real_core_s3 target identity/alive mismatch: start_ok={start_ok} alive_info={alive_info:?} expected_ppid={p_pid}"
+                    );
+                }
+                stage_guard.record.target_identity = parent_death_obs::StageState::ObservedOk;
+                stage_guard.flush();
+
                 let mut p = p_guard.p.take().unwrap();
                 let _ = p.kill();
-                let p_status = p.wait().unwrap();
-                assert_eq!(
-                    std::os::unix::process::ExitStatusExt::signal(&p_status),
-                    Some(libc::SIGKILL)
+                let parent_final =
+                    parent_death_obs::wait_parent_real(&mut p, Duration::from_secs(5));
+                let (adopted, wait_errors, loop_end) = match parent_final {
+                    parent_death_obs::ParentFinalStatus::Reaped { .. }
+                    | parent_death_obs::ParentFinalStatus::TimedOutReaped { .. } => {
+                        parent_death_obs::collect_adopted_real(Duration::from_secs(5))
+                    }
+                    parent_death_obs::ParentFinalStatus::WaitFailed(_) => {
+                        p_guard.p = Some(p);
+                        (
+                            Vec::new(),
+                            Vec::new(),
+                            parent_death_obs::AdoptLoopEnd::SkippedParentUnreaped,
+                        )
+                    }
+                };
+                let target_proc_gone = Some(!Path::new(&format!("/proc/{c_pid}")).exists());
+                let report = parent_death_obs::ObserverReapReport {
+                    scenario: "real_core_s3".to_owned(),
+                    handshake: "verified_real_core_s3".to_owned(),
+                    parent_pid: p_pid,
+                    parent_final,
+                    target_pid: Some(c_pid),
+                    adopted,
+                    wait_errors,
+                    loop_end,
+                    target_proc_gone,
+                };
+                stage_guard.record.apply_report(&report);
+                stage_guard.flush();
+                assert!(
+                    report.passed(),
+                    "real_core_s3 observer parent-death check failed: {}",
+                    report.summary()
                 );
-                let bound = Instant::now() + Duration::from_secs(5);
-                let mut target_killed_9 = false;
-                loop {
-                    let mut status: libc::c_int = 0;
-                    let w = waitpid_any_nohang(&mut status);
-                    if w > 0 {
-                        if w as u32 == c_pid
-                            && libc::WIFSIGNALED(status)
-                            && libc::WTERMSIG(status) == libc::SIGKILL
-                        {
-                            target_killed_9 = true;
-                        }
-                        continue;
-                    }
-                    if w == -1
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
-                    {
-                        break;
-                    }
-                    assert!(Instant::now() < bound, "real_core_s3 waitpid timed out");
-                    thread::sleep(Duration::from_millis(10));
-                }
-                assert!(target_killed_9);
-                assert!(!Path::new(&format!("/proc/{c_pid}")).exists());
                 p_guard.passed = true;
                 std::process::exit(0);
             }
         }
+
+        let s3_dir_id = random_id().ok().unwrap();
+        let s3_dir = std::env::temp_dir().join(format!("pc08a-real-s3-{s3_dir_id}"));
+        std::fs::create_dir_all(&s3_dir).unwrap();
+        struct S3SummaryDirGuard(PathBuf);
+        impl Drop for S3SummaryDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _s3_dir_guard = S3SummaryDirGuard(s3_dir.clone());
+        let summary_path = s3_dir.join("s3_observer_summary.txt");
 
         let exe = std::env::current_exe().unwrap();
         let mut cmd_o = Command::new(&exe);
@@ -11243,22 +11829,57 @@ mod tests {
             .arg("supervisor::tests::real_core_s3_parent_death_during_output_write_kills_verified_child")
             .arg("--ignored")
             .arg("--nocapture")
-            .env("PCRY_REAL_S3_ROLE", "observer");
+            .env("PCRY_REAL_S3_ROLE", "observer")
+            .env("PCRY_REAL_S3_SUMMARY_PATH", &summary_path);
         let report = run_child_bounded(&mut cmd_o, Duration::from_secs(60));
+        let obs_summary = std::fs::read_to_string(&summary_path).ok();
+        if !report.passed() {
+            println!(
+                "real_core_s3 summary: observer=[{}] outer_group=failed({:?}) post_small_conversion=not_reached",
+                obs_summary.as_deref().unwrap_or("not_observed"),
+                report.failure_classes()
+            );
+            assert!(
+                report.passed(),
+                "real-core S3 isolated topology failed: classes={:?} observer=[{}] report={report:?}",
+                report.failure_classes(),
+                obs_summary.as_deref().unwrap_or("not_observed")
+            );
+        }
+        let obs_text = obs_summary.unwrap_or_else(|| {
+            println!(
+                "real_core_s3 summary: observer=[not_observed] outer_group=observed_ok post_small_conversion=not_reached"
+            );
+            panic!("real-core S3 observer summary missing after clean exit");
+        });
         assert!(
-            report.passed(),
-            "real-core S3 isolated topology failed: classes={:?} report={report:?}",
-            report.failure_classes()
+            obs_text.contains("observer_verdict=observed_ok"),
+            "real-core S3 observer summary did not confirm pass: {obs_text}"
         );
 
         let path = PathBuf::from(
             std::env::var("PC07_XRAY_BIN").expect("PC07_XRAY_BIN must name the pinned core"),
         );
-        let core = VerifiedCore::verify(&path, None)
-            .unwrap_or_else(|_| panic!("post-s3 core verification failed"));
-        let post = convert_to_protobuf(&core, b"{}", Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("post-s3 small conversion failed"));
-        assert!(!post.is_empty());
+        let post_state = match VerifiedCore::verify(&path, None) {
+            Err(_) => parent_death_obs::StageState::Failed("post_core_verify_failed"),
+            Ok(core) => match convert_to_protobuf(&core, b"{}", Duration::from_secs(10)) {
+                Err(_) => parent_death_obs::StageState::Failed("post_small_conversion_failed"),
+                Ok(post) if post.is_empty() => {
+                    parent_death_obs::StageState::Failed("post_small_conversion_empty")
+                }
+                Ok(_) => parent_death_obs::StageState::ObservedOk,
+            },
+        };
+        println!(
+            "real_core_s3 summary: observer=[{obs_text}] outer_group=observed_ok post_small_conversion={}",
+            post_state.label()
+        );
+        assert_eq!(
+            post_state,
+            parent_death_obs::StageState::ObservedOk,
+            "post-s3 verification/small conversion failed: {}",
+            post_state.label()
+        );
     }
 
     #[test]
