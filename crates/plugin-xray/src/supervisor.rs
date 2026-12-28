@@ -8672,6 +8672,14 @@ mod tests {
             Unavailable(&'static str),
         }
 
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) struct ProcIdentity {
+            pub(super) state: char,
+            pub(super) ppid: u32,
+            pub(super) pgid: u32,
+            pub(super) starttime: u64,
+        }
+
         /// Returns `(state, ppid, pgid)` from a `/proc/<pid>/stat` line.
         pub(super) fn parse_proc_stat(stat: &str) -> Option<(char, u32, u32)> {
             let rparen = stat.rfind(')')?;
@@ -8680,6 +8688,28 @@ mod tests {
             let ppid = rest.next()?.parse().ok()?;
             let pgid = rest.next()?.parse().ok()?;
             Some((state, ppid, pgid))
+        }
+
+        /// Parses `state`, `ppid`, `pgid`, and `starttime` (field 22) from `/proc/<pid>/stat`.
+        pub(super) fn parse_proc_stat_identity(stat: &str) -> Option<ProcIdentity> {
+            let rparen = stat.rfind(')')?;
+            let mut rest = stat.get(rparen + 1..)?.split_whitespace();
+            let state = rest.next()?.chars().next()?;
+            let ppid = rest.next()?.parse().ok()?;
+            let pgid = rest.next()?.parse().ok()?;
+            let starttime = rest.nth(16)?.parse().ok()?;
+            Some(ProcIdentity {
+                state,
+                ppid,
+                pgid,
+                starttime,
+            })
+        }
+
+        fn read_proc_stat_identity_at(proc_root: &Path, pid: u32) -> Option<ProcIdentity> {
+            let stat =
+                std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+            parse_proc_stat_identity(&stat)
         }
 
         /// Members of `pgid` under `proc_root`, excluding the pinning `sentinel`.
@@ -8731,8 +8761,112 @@ mod tests {
             }
         }
 
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum GroupKillRejectReason {
+            SpecialOrZeroPgid,
+            PgidOutOfRepresentableRange,
+            VerificationUnavailable,
+            MatchesCallerGroup,
+            SentinelIdentityMismatch,
+            SentinelGroupMismatch,
+        }
+
+        impl GroupKillRejectReason {
+            pub(super) fn label(self) -> &'static str {
+                match self {
+                    Self::SpecialOrZeroPgid => "special_or_zero_pgid",
+                    Self::PgidOutOfRepresentableRange => "pgid_out_of_representable_range",
+                    Self::VerificationUnavailable => "verification_unavailable",
+                    Self::MatchesCallerGroup => "matches_caller_group",
+                    Self::SentinelIdentityMismatch => "sentinel_identity_mismatch",
+                    Self::SentinelGroupMismatch => "sentinel_group_mismatch",
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) struct GroupKillValidationInput {
+            pub(super) pgid: u64,
+            pub(super) sentinel_pid: u64,
+            pub(super) expected_caller_pid: u32,
+            pub(super) expected_sentinel_start: Option<u64>,
+            pub(super) sentinel_proc: Option<ProcIdentity>,
+            pub(super) caller_proc: Option<ProcIdentity>,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) struct GroupKillSpec {
+            program: &'static str,
+            args: [String; 4],
+        }
+
+        impl GroupKillSpec {
+            /// Direct execve command (never via shell) with explicit `--` option terminator.
+            pub(super) fn to_command(&self) -> Command {
+                let mut cmd = Command::new(self.program);
+                cmd.args(&self.args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                cmd
+            }
+        }
+
+        pub(super) fn validate_and_build_group_kill_spec(
+            input: &GroupKillValidationInput,
+        ) -> Result<GroupKillSpec, GroupKillRejectReason> {
+            if input.pgid <= 1 {
+                return Err(GroupKillRejectReason::SpecialOrZeroPgid);
+            }
+            let Ok(pgid_i32) = i32::try_from(input.pgid) else {
+                return Err(GroupKillRejectReason::PgidOutOfRepresentableRange);
+            };
+            if !pgid_i32.checked_neg().is_some_and(|n| n < -1) {
+                return Err(GroupKillRejectReason::PgidOutOfRepresentableRange);
+            }
+            let pgid_u32 = pgid_i32 as u32;
+            if input.sentinel_pid != input.pgid {
+                return Err(GroupKillRejectReason::SentinelIdentityMismatch);
+            }
+            if input.expected_caller_pid == 0 {
+                return Err(GroupKillRejectReason::VerificationUnavailable);
+            }
+            let Some(expected_start) = input.expected_sentinel_start.filter(|s| *s > 0) else {
+                return Err(GroupKillRejectReason::VerificationUnavailable);
+            };
+            let Some(caller_id) = input.caller_proc else {
+                return Err(GroupKillRejectReason::VerificationUnavailable);
+            };
+            let Some(sentinel_id) = input.sentinel_proc else {
+                return Err(GroupKillRejectReason::VerificationUnavailable);
+            };
+            if caller_id.pgid == 0 || caller_id.pgid == pgid_u32 {
+                return Err(GroupKillRejectReason::MatchesCallerGroup);
+            }
+            if sentinel_id.ppid != input.expected_caller_pid
+                || sentinel_id.starttime != expected_start
+                || sentinel_id.state == 'Z'
+            {
+                return Err(GroupKillRejectReason::SentinelIdentityMismatch);
+            }
+            if sentinel_id.pgid != pgid_u32 {
+                return Err(GroupKillRejectReason::SentinelGroupMismatch);
+            }
+            Ok(GroupKillSpec {
+                program: "/bin/kill",
+                args: [
+                    "-s".to_owned(),
+                    "KILL".to_owned(),
+                    "--".to_owned(),
+                    format!("-{pgid_u32}"),
+                ],
+            })
+        }
+
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub(super) enum KillCmd {
+            SkippedCleanEmpty,
+            Rejected(GroupKillRejectReason),
             Exited(Option<i32>),
             SpawnFailed,
             TimedOut,
@@ -8764,6 +8898,8 @@ mod tests {
         impl IsolatedRunReport {
             pub(super) fn failure_classes(&self) -> Vec<&'static str> {
                 let mut c = Vec::new();
+                let clean_empty_success = matches!(&self.exit, DirectExit::Exited(st) if st.success())
+                    && self.before_cleanup == PgrpScan::Empty;
                 match &self.exit {
                     DirectExit::Exited(st) if st.success() => {}
                     DirectExit::Exited(_) => c.push("child_failed"),
@@ -8783,6 +8919,12 @@ mod tests {
                     PgrpScan::Unavailable(_) => c.push("scan_unavailable"),
                 }
                 match &self.cleanup.kill {
+                    KillCmd::SkippedCleanEmpty => {
+                        if !clean_empty_success {
+                            c.push("kill_cmd_skipped_unexpectedly");
+                        }
+                    }
+                    KillCmd::Rejected(_) => c.push("kill_cmd_rejected"),
                     KillCmd::Exited(Some(0)) => {}
                     KillCmd::Exited(_) => c.push("kill_cmd_nonzero"),
                     KillCmd::SpawnFailed | KillCmd::TimedOut | KillCmd::WaitError => {
@@ -8804,6 +8946,55 @@ mod tests {
             pub(super) fn passed(&self) -> bool {
                 self.failure_classes().is_empty()
             }
+
+            /// Strictly sanitized stage conclusions (zero raw PIDs, PGIDs, argv, or IDs).
+            pub(super) fn sanitized_summary(&self) -> String {
+                let exit_stage = match &self.exit {
+                    DirectExit::Exited(st) if st.success() => "ok".to_owned(),
+                    DirectExit::Exited(st) => match st.code() {
+                        Some(code) => format!("failed_exit({code})"),
+                        None => "failed_signaled".to_owned(),
+                    },
+                    DirectExit::TimedOut => "timed_out".to_owned(),
+                    DirectExit::WaitError => "wait_error".to_owned(),
+                };
+                let fmt_scan = |s: &PgrpScan| match s {
+                    PgrpScan::Empty => "empty".to_owned(),
+                    PgrpScan::Residual { live, unreaped } => {
+                        format!("residual(live={},unreaped={})", live.len(), unreaped.len())
+                    }
+                    PgrpScan::Unavailable(why) => format!("unavailable({why})"),
+                };
+                let kill_stage = match &self.cleanup.kill {
+                    KillCmd::SkippedCleanEmpty => "skipped_clean_empty".to_owned(),
+                    KillCmd::Rejected(r) => format!("rejected({})", r.label()),
+                    KillCmd::Exited(Some(0)) => "launched_exited_0".to_owned(),
+                    KillCmd::Exited(Some(code)) => format!("launched_exited_nonzero({code})"),
+                    KillCmd::Exited(None) => "launched_signaled".to_owned(),
+                    KillCmd::SpawnFailed => "spawn_failed".to_owned(),
+                    KillCmd::TimedOut => "timed_out".to_owned(),
+                    KillCmd::WaitError => "wait_error".to_owned(),
+                };
+                let direct_stage = match &self.cleanup.direct {
+                    None => "not_needed",
+                    Some(Ok(_)) => "reaped",
+                    Some(Err(e)) => e,
+                };
+                let sentinel_stage = match &self.cleanup.sentinel {
+                    Ok(_) => "reaped",
+                    Err(e) => e,
+                };
+                format!(
+                    "exit={} before_scan={} group_kill={} direct_reap={} after_verify={} sentinel_reap={} classes={:?}",
+                    exit_stage,
+                    fmt_scan(&self.before_cleanup),
+                    kill_stage,
+                    direct_stage,
+                    fmt_scan(&self.cleanup.after),
+                    sentinel_stage,
+                    self.failure_classes()
+                )
+            }
         }
 
         /// System operations behind [`drive_isolated_group`]; replaced by a deterministic
@@ -8813,15 +9004,28 @@ mod tests {
             fn timed_out(&self) -> bool;
             fn pause(&mut self);
             fn scan(&mut self) -> PgrpScan;
-            fn kill_group(&mut self, deadline: Instant) -> KillCmd;
+            fn kill_validation_input(&self) -> GroupKillValidationInput;
+            fn launch_group_kill(&mut self, spec: &GroupKillSpec, deadline: Instant) -> KillCmd;
             fn reap_direct_bounded(&mut self, bound: Duration) -> Result<ExitStatus, &'static str>;
             fn verify_empty(&mut self, deadline: Instant) -> PgrpScan;
             fn reap_sentinel(&mut self, bound: Duration) -> Result<ExitStatus, &'static str>;
         }
 
-        fn cleanup_group<O: IsolatedGroupOps>(ops: &mut O, direct_unreaped: bool) -> PgrpCleanup {
+        fn cleanup_group<O: IsolatedGroupOps>(
+            ops: &mut O,
+            need_group_kill: bool,
+            direct_unreaped: bool,
+        ) -> PgrpCleanup {
             let deadline = Instant::now() + CLEANUP_BOUND;
-            let kill = ops.kill_group(deadline);
+            let kill = if !need_group_kill {
+                KillCmd::SkippedCleanEmpty
+            } else {
+                let input = ops.kill_validation_input();
+                match validate_and_build_group_kill_spec(&input) {
+                    Ok(spec) => ops.launch_group_kill(&spec, deadline),
+                    Err(reason) => KillCmd::Rejected(reason),
+                }
+            };
             let direct = direct_unreaped.then(|| ops.reap_direct_bounded(REAP_BOUND));
             let after = ops.verify_empty(deadline);
             let sentinel = ops.reap_sentinel(REAP_BOUND);
@@ -8845,7 +9049,9 @@ mod tests {
                     Err(()) => (DirectExit::WaitError, true),
                 };
                 let before_cleanup = ops.scan();
-                let cleanup = cleanup_group(ops, direct_unreaped);
+                let need_group_kill = !matches!(&exit, DirectExit::Exited(st) if st.success())
+                    || before_cleanup != PgrpScan::Empty;
+                let cleanup = cleanup_group(ops, need_group_kill, direct_unreaped);
                 return IsolatedRunReport {
                     exit,
                     before_cleanup,
@@ -8899,6 +9105,8 @@ mod tests {
             child: Child,
             sentinel: Child,
             pgid: u32,
+            sentinel_start: Option<u64>,
+            caller_pid: u32,
             deadline: Instant,
         }
 
@@ -8919,14 +9127,20 @@ mod tests {
                 pgrp_scan_at(Path::new("/proc"), self.pgid, self.pgid)
             }
 
-            fn kill_group(&mut self, deadline: Instant) -> KillCmd {
-                // The unreaped sentinel pins `pgid`; see the module docs.
-                let spawned = Command::new("/bin/kill")
-                    .args(["-9", &format!("-{}", self.pgid)])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+            fn kill_validation_input(&self) -> GroupKillValidationInput {
+                let proc_root = Path::new("/proc");
+                GroupKillValidationInput {
+                    pgid: u64::from(self.pgid),
+                    sentinel_pid: u64::from(self.sentinel.id()),
+                    expected_caller_pid: self.caller_pid,
+                    expected_sentinel_start: self.sentinel_start,
+                    sentinel_proc: read_proc_stat_identity_at(proc_root, self.sentinel.id()),
+                    caller_proc: read_proc_stat_identity_at(proc_root, self.caller_pid),
+                }
+            }
+
+            fn launch_group_kill(&mut self, spec: &GroupKillSpec, deadline: Instant) -> KillCmd {
+                let spawned = spec.to_command().spawn();
                 let Ok(mut k) = spawned else {
                     return KillCmd::SpawnFailed;
                 };
@@ -8934,7 +9148,7 @@ mod tests {
                 {
                     Ok(st) => KillCmd::Exited(st.code()),
                     Err(e) => {
-                        let _ = reap_child_bounded(&mut k, Duration::from_secs(1));
+                        let _ = kill_reap_bounded(&mut k, Duration::from_secs(1));
                         if e == "timed_out" {
                             KillCmd::TimedOut
                         } else {
@@ -8961,7 +9175,7 @@ mod tests {
             }
 
             fn reap_sentinel(&mut self, bound: Duration) -> Result<ExitStatus, &'static str> {
-                reap_child_bounded(&mut self.sentinel, bound)
+                kill_reap_bounded(&mut self.sentinel, bound)
             }
         }
 
@@ -8977,11 +9191,13 @@ mod tests {
                 .spawn()
                 .expect("process group sentinel spawns");
             let pgid = sentinel.id();
+            let sentinel_start =
+                read_proc_stat_identity_at(Path::new("/proc"), pgid).map(|id| id.starttime);
             let pgid_i32 = i32::try_from(pgid).expect("pgid fits i32");
             let child = match cmd.process_group(pgid_i32).spawn() {
                 Ok(c) => c,
                 Err(_) => {
-                    let sentinel_reap = reap_child_bounded(&mut sentinel, REAP_BOUND);
+                    let sentinel_reap = kill_reap_bounded(&mut sentinel, REAP_BOUND);
                     panic!("isolated child failed to spawn; sentinel={sentinel_reap:?}");
                 }
             };
@@ -8989,6 +9205,8 @@ mod tests {
                 child,
                 sentinel,
                 pgid,
+                sentinel_start,
+                caller_pid: std::process::id(),
                 deadline: Instant::now() + timeout,
             };
             drive_isolated_group(&mut ops)
@@ -9106,10 +9324,33 @@ mod tests {
             scan: PgrpScan,
             verify: PgrpScan,
             direct: Result<ExitStatus, &'static str>,
+            validation_input: GroupKillValidationInput,
+            launched_commands: Vec<(std::ffi::OsString, Vec<std::ffi::OsString>)>,
             calls: Vec<&'static str>,
         }
 
         impl ModelOps {
+            fn default_validation_input() -> GroupKillValidationInput {
+                GroupKillValidationInput {
+                    pgid: 42420,
+                    sentinel_pid: 42420,
+                    expected_caller_pid: 10000,
+                    expected_sentinel_start: Some(987654),
+                    sentinel_proc: Some(ProcIdentity {
+                        state: 'S',
+                        ppid: 10000,
+                        pgid: 42420,
+                        starttime: 987654,
+                    }),
+                    caller_proc: Some(ProcIdentity {
+                        state: 'R',
+                        ppid: 1,
+                        pgid: 10000,
+                        starttime: 111111,
+                    }),
+                }
+            }
+
             fn new(waits: Vec<Result<Option<ExitStatus>, ()>>) -> Self {
                 Self {
                     waits: waits.into(),
@@ -9118,6 +9359,8 @@ mod tests {
                     scan: PgrpScan::Empty,
                     verify: PgrpScan::Empty,
                     direct: Ok(model_signal(libc::SIGKILL)),
+                    validation_input: Self::default_validation_input(),
+                    launched_commands: Vec::new(),
                     calls: Vec::new(),
                 }
             }
@@ -9146,8 +9389,16 @@ mod tests {
                 self.scan.clone()
             }
 
-            fn kill_group(&mut self, _deadline: Instant) -> KillCmd {
-                self.calls.push("kill_group");
+            fn kill_validation_input(&self) -> GroupKillValidationInput {
+                self.validation_input
+            }
+
+            fn launch_group_kill(&mut self, spec: &GroupKillSpec, _deadline: Instant) -> KillCmd {
+                self.calls.push("launch_group_kill");
+                let cmd = spec.to_command();
+                let args = cmd.get_args().map(ToOwned::to_owned).collect();
+                self.launched_commands
+                    .push((cmd.get_program().to_owned(), args));
                 KillCmd::Exited(Some(0))
             }
 
@@ -9178,7 +9429,7 @@ mod tests {
             std::os::unix::process::ExitStatusExt::from_raw(sig)
         }
 
-        const CLEANUP_SEQ: [&str; 4] = ["scan", "kill_group", "verify", "reap_sentinel"];
+        const CLEANUP_SEQ: [&str; 4] = ["scan", "launch_group_kill", "verify", "reap_sentinel"];
 
         #[test]
         fn isolated_group_success_with_residual_is_cleaned_then_fails() {
@@ -9190,7 +9441,19 @@ mod tests {
             let report = drive_isolated_group(&mut m);
             assert!(!report.passed());
             assert_eq!(report.failure_classes(), vec!["residual_live"]);
-            assert_eq!(m.count("kill_group"), 1);
+            assert_eq!(m.count("launch_group_kill"), 1);
+            assert_eq!(
+                m.launched_commands,
+                vec![(
+                    std::ffi::OsString::from("/bin/kill"),
+                    vec![
+                        std::ffi::OsString::from("-s"),
+                        std::ffi::OsString::from("KILL"),
+                        std::ffi::OsString::from("--"),
+                        std::ffi::OsString::from("-42420"),
+                    ]
+                )]
+            );
             assert_eq!(&m.calls[1..], &CLEANUP_SEQ);
             assert_eq!(report.cleanup.after, PgrpScan::Empty);
         }
@@ -9208,8 +9471,9 @@ mod tests {
                 report.failure_classes(),
                 vec!["child_failed", "cleanup_failed"]
             );
-            assert_eq!(m.count("kill_group"), 1);
+            assert_eq!(m.count("launch_group_kill"), 1);
             assert_eq!(m.count("reap_direct"), 0);
+            assert_eq!(m.count("reap_sentinel"), 1);
         }
 
         #[test]
@@ -9240,13 +9504,14 @@ mod tests {
                 &m.calls[3..],
                 &[
                     "scan",
-                    "kill_group",
+                    "launch_group_kill",
                     "reap_direct",
                     "verify",
                     "reap_sentinel"
                 ]
             );
             assert_eq!(m.count("reap_direct"), 1);
+            assert_eq!(m.count("reap_sentinel"), 1);
         }
 
         #[test]
@@ -9254,8 +9519,9 @@ mod tests {
             let mut m = ModelOps::new(vec![Err(())]);
             let report = drive_isolated_group(&mut m);
             assert_eq!(report.failure_classes(), vec!["wait_error"]);
-            assert_eq!(m.count("kill_group"), 1);
+            assert_eq!(m.count("launch_group_kill"), 1);
             assert_eq!(m.count("reap_direct"), 1);
+            assert_eq!(m.count("reap_sentinel"), 1);
         }
 
         #[test]
@@ -9264,14 +9530,268 @@ mod tests {
             m.scan = PgrpScan::Unavailable("proc_root_unreadable");
             let report = drive_isolated_group(&mut m);
             assert_eq!(report.failure_classes(), vec!["scan_unavailable"]);
+            assert_eq!(m.count("launch_group_kill"), 1);
+            assert!(
+                report
+                    .sanitized_summary()
+                    .contains("before_scan=unavailable(proc_root_unreadable)")
+            );
         }
 
         #[test]
         fn isolated_group_clean_success_passes() {
             let mut m = ModelOps::new(vec![Ok(None), Ok(Some(model_exit(0)))]);
             let report = drive_isolated_group(&mut m);
-            assert!(report.passed(), "{report:?}");
-            assert_eq!(&m.calls[2..], &CLEANUP_SEQ);
+            assert!(report.passed(), "{}", report.sanitized_summary());
+            assert_eq!(report.cleanup.kill, KillCmd::SkippedCleanEmpty);
+            assert_eq!(m.count("launch_group_kill"), 0);
+            assert_eq!(&m.calls[2..], &["scan", "verify", "reap_sentinel"]);
+            assert!(
+                report
+                    .sanitized_summary()
+                    .contains("group_kill=skipped_clean_empty")
+            );
+        }
+
+        #[test]
+        fn group_kill_spec_validation_and_command_construction_matrix() {
+            let base = ModelOps::default_validation_input();
+
+            // Multi-digit valid PGIDs & upper boundary i32::MAX (construct-only, never spawned).
+            for pgid in [2u64, 42420, 4_194_304, i32::MAX as u64] {
+                let mut input = base;
+                input.pgid = pgid;
+                input.sentinel_pid = pgid;
+                input.sentinel_proc = Some(ProcIdentity {
+                    state: 'S',
+                    ppid: 10000,
+                    pgid: pgid as u32,
+                    starttime: 987654,
+                });
+                let spec = validate_and_build_group_kill_spec(&input).expect("valid pgid");
+                let cmd = spec.to_command();
+                assert_eq!(cmd.get_program(), "/bin/kill");
+                let args: Vec<&str> = cmd
+                    .get_args()
+                    .map(|a| a.to_str().expect("utf8 arg"))
+                    .collect();
+                assert_eq!(args.len(), 4);
+                assert_eq!(args[0], "-s");
+                assert_eq!(args[1], "KILL");
+                assert_eq!(args[2], "--");
+                let expected = format!("-{pgid}");
+                assert_eq!(args[3], expected);
+                assert!(args[3].starts_with('-'));
+                assert!(args[3][1..].bytes().all(|b| b.is_ascii_digit()));
+            }
+
+            // Special values 0 and 1.
+            for special in [0u64, 1] {
+                let mut input = base;
+                input.pgid = special;
+                input.sentinel_pid = special;
+                assert_eq!(
+                    validate_and_build_group_kill_spec(&input),
+                    Err(GroupKillRejectReason::SpecialOrZeroPgid)
+                );
+            }
+
+            // Out-of-representable range (> i32::MAX).
+            for oor in [(i32::MAX as u64) + 1, u32::MAX as u64, u64::MAX] {
+                let mut input = base;
+                input.pgid = oor;
+                input.sentinel_pid = oor;
+                assert_eq!(
+                    validate_and_build_group_kill_spec(&input),
+                    Err(GroupKillRejectReason::PgidOutOfRepresentableRange)
+                );
+            }
+
+            // Sentinel identity mismatches & zombie sentinel.
+            let mut wrong_spid = base;
+            wrong_spid.sentinel_pid = 42421;
+            assert_eq!(
+                validate_and_build_group_kill_spec(&wrong_spid),
+                Err(GroupKillRejectReason::SentinelIdentityMismatch)
+            );
+            let mut wrong_ppid = base;
+            wrong_ppid.sentinel_proc = Some(ProcIdentity {
+                ppid: 99999,
+                ..base.sentinel_proc.unwrap()
+            });
+            assert_eq!(
+                validate_and_build_group_kill_spec(&wrong_ppid),
+                Err(GroupKillRejectReason::SentinelIdentityMismatch)
+            );
+            let mut wrong_start = base;
+            wrong_start.sentinel_proc = Some(ProcIdentity {
+                starttime: 111,
+                ..base.sentinel_proc.unwrap()
+            });
+            assert_eq!(
+                validate_and_build_group_kill_spec(&wrong_start),
+                Err(GroupKillRejectReason::SentinelIdentityMismatch)
+            );
+            let mut zombie_sentinel = base;
+            zombie_sentinel.sentinel_proc = Some(ProcIdentity {
+                state: 'Z',
+                ..base.sentinel_proc.unwrap()
+            });
+            assert_eq!(
+                validate_and_build_group_kill_spec(&zombie_sentinel),
+                Err(GroupKillRejectReason::SentinelIdentityMismatch)
+            );
+
+            // Sentinel group mismatch.
+            let mut wrong_sgrp = base;
+            wrong_sgrp.sentinel_proc = Some(ProcIdentity {
+                pgid: 42499,
+                ..base.sentinel_proc.unwrap()
+            });
+            assert_eq!(
+                validate_and_build_group_kill_spec(&wrong_sgrp),
+                Err(GroupKillRejectReason::SentinelGroupMismatch)
+            );
+
+            // Caller same group / zero pgid.
+            let mut same_grp = base;
+            same_grp.caller_proc = Some(ProcIdentity {
+                pgid: 42420,
+                ..base.caller_proc.unwrap()
+            });
+            assert_eq!(
+                validate_and_build_group_kill_spec(&same_grp),
+                Err(GroupKillRejectReason::MatchesCallerGroup)
+            );
+            let mut caller_zero = base;
+            caller_zero.caller_proc = Some(ProcIdentity {
+                pgid: 0,
+                ..base.caller_proc.unwrap()
+            });
+            assert_eq!(
+                validate_and_build_group_kill_spec(&caller_zero),
+                Err(GroupKillRejectReason::MatchesCallerGroup)
+            );
+
+            // Verification unavailable.
+            for unavail in [
+                GroupKillValidationInput {
+                    expected_sentinel_start: None,
+                    ..base
+                },
+                GroupKillValidationInput {
+                    expected_sentinel_start: Some(0),
+                    ..base
+                },
+                GroupKillValidationInput {
+                    sentinel_proc: None,
+                    ..base
+                },
+                GroupKillValidationInput {
+                    caller_proc: None,
+                    ..base
+                },
+                GroupKillValidationInput {
+                    expected_caller_pid: 0,
+                    ..base
+                },
+            ] {
+                assert_eq!(
+                    validate_and_build_group_kill_spec(&unavail),
+                    Err(GroupKillRejectReason::VerificationUnavailable)
+                );
+            }
+
+            // Full 22-field /proc/<pid>/stat parser check.
+            let stat_line = "42420 (sleep (test)) S 10000 42420 10000 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
+            assert_eq!(
+                parse_proc_stat_identity(stat_line),
+                Some(ProcIdentity {
+                    state: 'S',
+                    ppid: 10000,
+                    pgid: 42420,
+                    starttime: 987654,
+                })
+            );
+            assert_eq!(parse_proc_stat_identity("42420 (short) S 1 2 3"), None);
+        }
+
+        #[test]
+        fn isolated_group_rejected_kill_issues_zero_group_ops_and_still_reaps_own_handles() {
+            // 1. Non-zero exit + caller group match.
+            let mut m1 = ModelOps::new(vec![Ok(Some(model_exit(3)))]);
+            m1.validation_input.caller_proc = Some(ProcIdentity {
+                pgid: 42420,
+                ..m1.validation_input.caller_proc.unwrap()
+            });
+            let r1 = drive_isolated_group(&mut m1);
+            assert_eq!(m1.count("launch_group_kill"), 0);
+            assert_eq!(
+                r1.cleanup.kill,
+                KillCmd::Rejected(GroupKillRejectReason::MatchesCallerGroup)
+            );
+            assert!(!r1.passed());
+            assert_eq!(
+                r1.failure_classes(),
+                vec!["child_failed", "kill_cmd_rejected"]
+            );
+            assert_eq!(m1.count("reap_sentinel"), 1);
+
+            // 2. Timeout + verification unavailable -> 0 group ops, direct & sentinel still reaped.
+            let mut m2 = ModelOps::new(vec![]);
+            m2.polls_before_timeout = 1;
+            m2.validation_input.sentinel_proc = None;
+            let r2 = drive_isolated_group(&mut m2);
+            assert_eq!(m2.count("launch_group_kill"), 0);
+            assert_eq!(
+                r2.cleanup.kill,
+                KillCmd::Rejected(GroupKillRejectReason::VerificationUnavailable)
+            );
+            assert!(!r2.passed());
+            assert_eq!(r2.failure_classes(), vec!["timed_out", "kill_cmd_rejected"]);
+            assert_eq!(m2.count("reap_direct"), 1);
+            assert_eq!(m2.count("reap_sentinel"), 1);
+            let s2 = r2.sanitized_summary();
+            assert!(s2.contains("group_kill=rejected(verification_unavailable)"));
+            assert!(!s2.contains("42420"));
+            assert!(!s2.contains("/bin/kill"));
+
+            // 3. Wait error + sentinel identity mismatch.
+            let mut m3 = ModelOps::new(vec![Err(())]);
+            m3.validation_input.sentinel_pid = 99999;
+            let r3 = drive_isolated_group(&mut m3);
+            assert_eq!(m3.count("launch_group_kill"), 0);
+            assert_eq!(
+                r3.cleanup.kill,
+                KillCmd::Rejected(GroupKillRejectReason::SentinelIdentityMismatch)
+            );
+            assert!(!r3.passed());
+            assert_eq!(
+                r3.failure_classes(),
+                vec!["wait_error", "kill_cmd_rejected"]
+            );
+            assert_eq!(m3.count("reap_direct"), 1);
+            assert_eq!(m3.count("reap_sentinel"), 1);
+
+            // 4. Exited(0) with residual + special pgid.
+            let mut m4 = ModelOps::new(vec![Ok(Some(model_exit(0)))]);
+            m4.scan = PgrpScan::Residual {
+                live: vec![42421],
+                unreaped: vec![],
+            };
+            m4.validation_input.pgid = 1;
+            let r4 = drive_isolated_group(&mut m4);
+            assert_eq!(m4.count("launch_group_kill"), 0);
+            assert_eq!(
+                r4.cleanup.kill,
+                KillCmd::Rejected(GroupKillRejectReason::SpecialOrZeroPgid)
+            );
+            assert!(!r4.passed());
+            assert_eq!(
+                r4.failure_classes(),
+                vec!["residual_live", "kill_cmd_rejected"]
+            );
+            assert_eq!(m4.count("reap_sentinel"), 1);
         }
 
         #[test]
@@ -10324,7 +10844,8 @@ mod tests {
         #[test]
         fn observer_timeout_is_not_overwritten_by_subsequent_cleanup() {
             use super::isolated_group::{
-                IsolatedGroupOps, KillCmd, PgrpScan, drive_isolated_group,
+                GroupKillSpec, GroupKillValidationInput, IsolatedGroupOps, KillCmd, PgrpScan,
+                ProcIdentity, drive_isolated_group,
             };
 
             struct OuterCleanOps {
@@ -10341,7 +10862,32 @@ mod tests {
                 fn scan(&mut self) -> PgrpScan {
                     PgrpScan::Empty
                 }
-                fn kill_group(&mut self, _deadline: Instant) -> KillCmd {
+                fn kill_validation_input(&self) -> GroupKillValidationInput {
+                    GroupKillValidationInput {
+                        pgid: 42420,
+                        sentinel_pid: 42420,
+                        expected_caller_pid: 10000,
+                        expected_sentinel_start: Some(987654),
+                        sentinel_proc: Some(ProcIdentity {
+                            state: 'S',
+                            ppid: 10000,
+                            pgid: 42420,
+                            starttime: 987654,
+                        }),
+                        caller_proc: Some(ProcIdentity {
+                            state: 'R',
+                            ppid: 1,
+                            pgid: 10000,
+                            starttime: 111111,
+                        }),
+                    }
+                }
+                fn launch_group_kill(
+                    &mut self,
+                    spec: &GroupKillSpec,
+                    _deadline: Instant,
+                ) -> KillCmd {
+                    assert_eq!(spec.to_command().get_program(), "/bin/kill");
                     KillCmd::Exited(Some(0))
                 }
                 fn reap_direct_bounded(
@@ -10825,7 +11371,8 @@ mod tests {
         #[test]
         fn observer_real_core_s3_stage_summary_and_cleanup_non_override() {
             use super::isolated_group::{
-                IsolatedGroupOps, KillCmd, PgrpScan, drive_isolated_group,
+                GroupKillSpec, GroupKillValidationInput, IsolatedGroupOps, KillCmd, PgrpScan,
+                ProcIdentity, drive_isolated_group,
             };
 
             struct OuterCleanOps {
@@ -10842,7 +11389,32 @@ mod tests {
                 fn scan(&mut self) -> PgrpScan {
                     PgrpScan::Empty
                 }
-                fn kill_group(&mut self, _deadline: Instant) -> KillCmd {
+                fn kill_validation_input(&self) -> GroupKillValidationInput {
+                    GroupKillValidationInput {
+                        pgid: 42420,
+                        sentinel_pid: 42420,
+                        expected_caller_pid: 10000,
+                        expected_sentinel_start: Some(987654),
+                        sentinel_proc: Some(ProcIdentity {
+                            state: 'S',
+                            ppid: 10000,
+                            pgid: 42420,
+                            starttime: 987654,
+                        }),
+                        caller_proc: Some(ProcIdentity {
+                            state: 'R',
+                            ppid: 1,
+                            pgid: 10000,
+                            starttime: 111111,
+                        }),
+                    }
+                }
+                fn launch_group_kill(
+                    &mut self,
+                    spec: &GroupKillSpec,
+                    _deadline: Instant,
+                ) -> KillCmd {
+                    assert_eq!(spec.to_command().get_program(), "/bin/kill");
                     KillCmd::Exited(Some(0))
                 }
                 fn reap_direct_bounded(
@@ -11362,8 +11934,8 @@ mod tests {
             let report = run_child_bounded(&mut cmd, Duration::from_secs(30));
             assert!(
                 report.passed(),
-                "isolated parent-death scenario {scenario} failed: classes={:?} report={report:?}",
-                report.failure_classes()
+                "isolated parent-death scenario {scenario} failed: {}",
+                report.sanitized_summary()
             );
         }
         assert!(!m_s2a.exists(), "s2a must _exit(127) before execve");
@@ -11841,9 +12413,9 @@ mod tests {
             );
             assert!(
                 report.passed(),
-                "real-core S3 isolated topology failed: classes={:?} observer=[{}] report={report:?}",
-                report.failure_classes(),
-                obs_summary.as_deref().unwrap_or("not_observed")
+                "real-core S3 isolated topology failed: observer=[{}] {}",
+                obs_summary.as_deref().unwrap_or("not_observed"),
+                report.sanitized_summary()
             );
         }
         let obs_text = obs_summary.unwrap_or_else(|| {
